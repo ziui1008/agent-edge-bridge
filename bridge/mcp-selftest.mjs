@@ -1,0 +1,112 @@
+// mcp-selftest.mjs — Stdio MCP Server 端到端自检（连真实 Edge）
+//
+//   node mcp-selftest.mjs
+
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+let fails = 0;
+const ok = (m) => console.log('  \u2713 ' + m);
+const bad = (m) => {
+  console.error('  \u2717 ' + m);
+  fails++;
+};
+const assert = (cond, msg, extra = '') => (cond ? ok(msg + (extra ? ` (${extra})` : '')) : bad(msg + (extra ? `: ${extra}` : '')));
+
+const child = spawn(process.execPath, [join(HERE, 'mcp-server.mjs')], {
+  cwd: HERE,
+  stdio: ['pipe', 'pipe', 'pipe'],
+});
+
+let buf = '';
+let stderrLog = '';
+const waiters = new Map();
+
+child.stderr.on('data', (d) => (stderrLog += d.toString()));
+child.stdout.on('data', (chunk) => {
+  buf += chunk.toString('utf8');
+  const lines = buf.split(/\r?\n/);
+  buf = lines.pop() ?? '';
+  for (const line of lines) {
+    const s = line.trim();
+    if (!s) continue;
+    let msg;
+    try {
+      msg = JSON.parse(s);
+    } catch (e) {
+      bad(`MCP stdout 非法 JSON: ${s.slice(0, 120)}`);
+      continue;
+    }
+    if (msg.id != null && waiters.has(msg.id)) {
+      const { resolve, timer } = waiters.get(msg.id);
+      clearTimeout(timer);
+      waiters.delete(msg.id);
+      resolve(msg);
+    }
+  }
+});
+
+let nextId = 1;
+function request(method, params = {}, timeoutMs = 12000) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      waiters.delete(id);
+      reject(new Error(`MCP 请求超时 ${timeoutMs}ms: ${method}`));
+    }, timeoutMs);
+    waiters.set(id, { resolve, timer });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+}
+
+function notify(method, params = {}) {
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+}
+
+try {
+  console.log('\n[MCP Stdio E2E]');
+  const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
+  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.4\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.4.x');
+  notify('notifications/initialized', {});
+
+  const list = await request('tools/list', {});
+  const names = (list.result?.tools || []).map((t) => t.name);
+  const expected = ['edge_tabs', 'edge_read', 'edge_eval', 'edge_act', 'edge_shot', 'edge_net', 'edge_rpc'];
+  assert(expected.every((n) => names.includes(n)) && names.length === 7, 'tools/list 暴露全部 7 个高内聚工具', names.join(', '));
+
+  await request('tools/call', { name: 'edge_tabs', arguments: { action: 'detach_all' } });
+
+  const tabsRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'list' } });
+  const tabs = JSON.parse(tabsRes.result?.content?.[0]?.text || '[]');
+  assert(!tabsRes.result?.isError && Array.isArray(tabs) && tabs.length > 0, 'edge_tabs(list) 返回实时标签页', `${tabs.length} 个`);
+
+  const snapRes = await request('tools/call', { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5 } });
+  const snap = JSON.parse(snapRes.result?.content?.[0]?.text || '{}');
+  assert(!snapRes.result?.isError && Array.isArray(snap.items), 'edge_read(snapshot) 返回可交互元素', `${snap.items?.length || 0} 个`);
+
+  const statusRes = await request('tools/call', { name: 'edge_rpc', arguments: { method: 'status.get', params: {} } });
+  const status = JSON.parse(statusRes.result?.content?.[0]?.text || '{}');
+  assert(!statusRes.result?.isError && Array.isArray(status.attachedTabs) && status.attachedTabs.length === 0, 'MCP edge_read 全程零黄条 (attachedTabs=[])');
+
+  child.stdin.end();
+  const exitCode = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('MCP server 退出超时')), 3000);
+    child.once('exit', (code) => {
+      clearTimeout(t);
+      resolve(code);
+    });
+  });
+  assert(exitCode === 0, 'stdin 关闭后优雅退出 code=0');
+} finally {
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* ignore */
+  }
+}
+
+if (stderrLog.trim()) console.log('stderr:', stderrLog.trim());
+console.log(fails ? `\n✗ MCP 自检失败：${fails} 项` : '\n✓ MCP 自检全部通过');
+process.exit(fails ? 1 : 0);

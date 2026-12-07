@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "edge-bridge": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_AGENT_EDGE_BRIDGE>/bridge/mcp-server.mjs"
+      ]
+    }
+  }
+}

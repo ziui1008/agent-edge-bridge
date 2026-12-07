@@ -1,0 +1,710 @@
+#!/usr/bin/env node
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.4.0）
+//
+// 仅暴露 7 个高内聚懒加载工具：
+//   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc
+// 所有调试信息只能写 stderr；stdout 严格只输出换行分隔的 JSON-RPC 2.0 消息。
+
+import { writeFileSync } from 'node:fs';
+import {
+  sleep,
+  rpc,
+  health,
+  ensureReady,
+  closeHttpPool,
+  listTabs,
+  resolveTab,
+  evaluate,
+  domRead,
+  snapshot,
+  shot,
+  printPdf,
+  focus,
+  hover,
+  hoverRef,
+  hoverSelector,
+  click,
+  clickRef,
+  clickSelector,
+  clickText,
+  typeText,
+  fill,
+  fillRef,
+  selectOption,
+  uploadFiles,
+  drag,
+  press,
+  scroll,
+  navigate,
+  goBack,
+  goForward,
+  reload,
+  netStart,
+  netStop,
+  netList,
+  netBody,
+  consoleStart,
+  consoleStop,
+  consoleList,
+  pageFetch,
+  dialogConfig,
+  dialogStatus,
+  dialogHandle,
+  storageGet,
+  storageSet,
+  cookiesGet,
+  createTabAt,
+  closeTabs,
+  closeBlankTabs,
+  detach,
+  detachAll,
+  waitFor,
+  waitDom,
+} from './client.mjs';
+
+const SERVER_INFO = { name: 'edge-bridge', version: '1.4.0' };
+const HEALTH_CACHE_MS = 30_000;
+let lastReadyAt = 0;
+
+async function ensureReadyFast() {
+  if (Date.now() - lastReadyAt < HEALTH_CACHE_MS) return;
+  await ensureReady({ autoStart: true, waitSec: 6 });
+  lastReadyAt = Date.now();
+}
+
+async function resolveTabFast(spec) {
+  if (typeof spec === 'number' && Number.isFinite(spec) && spec > 0) return spec;
+  if (spec == null || spec === '' || spec === 'active' || spec === '--active') return 'active';
+  if (typeof spec === 'string' && /^\d+$/.test(spec.trim())) return Number(spec.trim());
+  return await resolveTab(spec);
+}
+
+const TOOLS = [
+  {
+    name: 'edge_tabs',
+    description:
+      'Manage real, logged-in Microsoft Edge tabs, history (back/forward/reload), and bridge status. Automatically starts the local bridge if offline (except action="health" with autoStart=false).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'health', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all'],
+          description: 'Defaults to "list". Use "detach_all" to remove all yellow debugging bars.',
+        },
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active", or "url:<regex>".' },
+        tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close".' },
+        url: { type: 'string', description: 'URL for action="open".' },
+        background: { type: 'boolean', description: 'Open tab in background for action="open".' },
+        ignoreCache: { type: 'boolean', description: 'Bypass cache for action="reload".' },
+        autoStart: { type: 'boolean', description: 'For action="health", whether to auto-start bridge if offline (default false).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_read',
+    description:
+      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text, "snapshot" interactive elements (penetrates same-origin iframes & Shadow DOM, returning ref e1/e2...), "fetch" logged-in same-origin URL, "storage" (localStorage/sessionStorage), or "cookies" (metadata).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        mode: { type: 'string', enum: ['read', 'snapshot', 'fetch', 'storage', 'cookies'], description: 'Defaults to "read".' },
+        selector: { type: 'string', description: 'Optional CSS selector when mode="read".' },
+        rootSelector: { type: 'string', description: 'Optional container CSS selector to scope mode="snapshot".' },
+        maxChars: { type: 'integer', description: 'Max text/body length for read/fetch (default 4000/8000).' },
+        maxItems: { type: 'integer', description: 'Max interactive items for snapshot (default 80).' },
+        viewportOnly: { type: 'boolean', description: 'Only include visible viewport items in snapshot.' },
+        filter: { type: 'string', description: 'Case-insensitive keyword filter for snapshot.' },
+        url: { type: 'string', description: 'Target URL for mode="fetch" or mode="cookies".' },
+        domain: { type: 'string', description: 'Optional domain substring filter for mode="cookies".' },
+        all: { type: 'boolean', description: 'Return all browser cookies instead of active tab URL when mode="cookies".' },
+        method: { type: 'string', description: 'HTTP method for mode="fetch" (default GET).' },
+        headers: { type: 'object', description: 'Optional request headers for mode="fetch".' },
+        body: { type: ['string', 'object'], description: 'Optional request body for mode="fetch".' },
+        area: { type: 'string', enum: ['local', 'session'], description: 'Storage area for mode="storage" (default local).' },
+        key: { type: 'string', description: 'Optional specific key for mode="storage".' },
+        includeValues: { type: 'boolean', description: 'Include truncated values when listing storage keys (default false).' },
+        maxKeys: { type: 'integer', description: 'Max keys for mode="storage" (default 100).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_eval',
+    description: 'Evaluate JavaScript in a live Edge tab with real user session cookies (no PowerShell quoting issues).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        expression: { type: 'string', description: 'JavaScript expression or IIFE to evaluate.' },
+        timeoutMs: { type: 'integer', description: 'Optional timeout in ms (default 20000).' },
+      },
+      required: ['expression'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_act',
+    description:
+      'Perform one interaction or a sequential batch (steps[]) in a live Edge tab: nav, hover, hover_ref, hover_sel, click, click_ref, click_sel, click_text, fill, fill_ref, select, upload, drag, type, press, scroll, wait, sleep, dialog_config, dialog_status, dialog_handle, storage_set, detach.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        action: {
+          type: 'string',
+          enum: [
+            'nav', 'hover', 'hover_ref', 'hover_sel', 'click', 'click_ref', 'click_sel', 'click_text', 'fill', 'fill_ref',
+            'select', 'upload', 'drag', 'type', 'press', 'scroll', 'wait', 'sleep',
+            'dialog_config', 'dialog_status', 'dialog_handle', 'storage_set', 'detach',
+          ],
+          description: 'Single action to perform (ignored if steps[] is provided).',
+        },
+        ref: { type: 'string', description: 'Element ref from snapshot/shot(mark=true), e.g. "e1".' },
+        url: { type: 'string', description: 'URL for nav, or regex for wait.' },
+        x: { type: 'number', description: 'CSS X coordinate for click/hover/scroll.' },
+        y: { type: 'number', description: 'CSS Y coordinate for click/hover/scroll.' },
+        fromX: { type: 'number' },
+        fromY: { type: 'number' },
+        toX: { type: 'number' },
+        toY: { type: 'number' },
+        durationMs: { type: 'integer' },
+        hover: { type: 'boolean', description: 'Dispatch mouseMoved before click (only set true if hover menu is needed).' },
+        button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button for click* actions (default left).' },
+        clickCount: { type: 'integer', description: 'Click count e.g. 2 for double-click (default 1).' },
+        hidden: { type: 'boolean', description: 'For action="wait" with selector, wait until element disappears or becomes hidden.' },
+        continueOnError: { type: 'boolean', description: 'For steps[] batch, continue remaining steps if one fails.' },
+        selector: { type: 'string', description: 'CSS selector for click_sel, fill, select, upload, or wait.' },
+        text: { type: 'string', description: 'Text for click_text, fill, fill_ref, type, or wait.' },
+        exact: { type: 'boolean', description: 'Exact text match for click_text.' },
+        clear: { type: 'boolean', description: 'Clear existing value before fill/fill_ref (default true).' },
+        value: { type: 'string', description: 'Option value for select, or storage value for storage_set (null to delete).' },
+        label: { type: 'string', description: 'Option label for select.' },
+        index: { type: 'integer', description: 'Option index for select.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Local file paths for action="upload".' },
+        key: { type: 'string', description: 'Key/combo for press ("Enter", "Control+A"), or storage key for storage_set.' },
+        area: { type: 'string', enum: ['local', 'session'], description: 'Storage area for storage_set.' },
+        autoMode: { type: ['string', 'null'], enum: ['accept', 'dismiss', null], description: 'Dialog auto-handling mode for dialog_config.' },
+        accept: { type: 'boolean', description: 'Accept or dismiss dialog for dialog_handle.' },
+        promptText: { type: 'string', description: 'Prompt text for dialog_config / dialog_handle.' },
+        dy: { type: 'number', description: 'Vertical scroll deltaY (default 400).' },
+        dx: { type: 'number', description: 'Horizontal scroll deltaX (default 0).' },
+        js: { type: 'string', description: 'Truthy JS condition for action="wait".' },
+        timeoutMs: { type: 'integer', description: 'Timeout in ms for nav or wait (default 15000).' },
+        ms: { type: 'integer', description: 'Sleep duration in ms for action="sleep".' },
+        steps: {
+          type: 'array',
+          description: 'Optional sequential batch of step objects.',
+          items: { type: 'object' },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_shot',
+    description:
+      'Capture a primer-accelerated screenshot (png/jpeg, optional Set-of-Mark ref badges via mark=true) OR export the page as PDF (format="pdf") to outputPath.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        outputPath: { type: 'string', description: 'Absolute file path to save PNG, JPEG, or PDF.' },
+        format: { type: 'string', enum: ['png', 'jpeg', 'pdf'], description: 'Defaults from outputPath extension or "png".' },
+        quality: { type: 'integer', description: 'JPEG quality 1-100 (default 90).' },
+        fullPage: { type: 'boolean', description: 'Capture beyond viewport (default false).' },
+        mark: { type: 'boolean', description: 'Draw temporary Set-of-Mark ref boxes (e1, e2...) on screenshot and return legend.' },
+        markMax: { type: 'integer', description: 'Max overlay marks when mark=true (default 60).' },
+        filter: { type: 'string', description: 'Optional filter for marks when mark=true.' },
+        selector: { type: 'string', description: 'Optional CSS selector to crop tightly.' },
+        ref: { type: 'string', description: 'Optional snapshot ref (e.g. "e1") to crop tightly around that element.' },
+        scale: { type: 'number', description: 'Scale factor (default 1.5 for shot, 1 for pdf).' },
+        landscape: { type: 'boolean', description: 'Landscape orientation when format="pdf".' },
+        printBackground: { type: 'boolean', description: 'Print background graphics when format="pdf" (default true).' },
+        pageRanges: { type: 'string', description: 'Page ranges e.g. "1-3" when format="pdf".' },
+        clip: {
+          type: 'object',
+          properties: {
+            x: { type: 'number' },
+            y: { type: 'number' },
+            width: { type: 'number' },
+            height: { type: 'number' },
+            scale: { type: 'number' },
+          },
+          required: ['x', 'y', 'width', 'height'],
+          additionalProperties: false,
+        },
+      },
+      required: ['outputPath'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_net',
+    description:
+      'Capture and inspect XHR/Fetch network requests, response bodies, and browser console/exception logs (200-item ring buffer per tab).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        action: {
+          type: 'string',
+          enum: ['net_start', 'net_stop', 'net_list', 'net_body', 'console_start', 'console_stop', 'console_list'],
+          description: 'Capture operation to perform.',
+        },
+        filter: { type: 'string', description: 'URL regex filter for net_list.' },
+        type: { type: 'string', description: 'Resource type filter e.g. XHR, Fetch for net_list.' },
+        requestId: { type: 'string', description: 'Request ID from net_list for net_body.' },
+        level: { type: 'string', description: 'Level filter e.g. error, warn, log for console_list.' },
+        limit: { type: 'integer', description: 'Max items to return (default 100).' },
+        max: { type: 'integer', description: 'Ring buffer size for net_start/console_start (default 200).' },
+        maxChars: { type: 'integer', description: 'Max body length for net_body (default 16000).' },
+        clear: { type: 'boolean', description: 'Clear buffer after listing.' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_rpc',
+    description: 'Low-level escape hatch to call any bridge RPC method or raw CDP command.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        method: { type: 'string', description: 'Bridge RPC method (e.g. "status.get", "cookies.get", "cdp").' },
+        params: { type: 'object', description: 'RPC params object.' },
+        cdpMethod: { type: 'string', description: 'Shortcut: raw CDP method name (e.g. "Input.dispatchKeyEvent").' },
+        cdpParams: { type: 'object', description: 'CDP params when cdpMethod is set.' },
+        tab: { type: ['string', 'number'], description: 'Optional tabId / "active" / "url:<regex>" (auto-injected as tabId if omitted in params).' },
+        timeoutMs: { type: 'integer', description: 'RPC timeout in ms (default 30000).' },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+async function runSingleAction(defaultTab, step) {
+  const action = step.action || step.op || step.cmd;
+  if (!action) throw new Error('edge_act 需要 action（或 steps[]）');
+  const tabSpec = step.tab !== undefined ? step.tab : defaultTab;
+  const tabId = await resolveTabFast(tabSpec);
+
+  switch (action) {
+    case 'nav':
+      if (!step.url) throw new Error('nav 需要 url');
+      return await navigate(tabId, step.url, Number(step.timeoutMs || 30000));
+    case 'hover':
+      if (step.x == null || step.y == null) throw new Error('hover 需要 x 和 y');
+      return await hover(tabId, Number(step.x), Number(step.y));
+    case 'hover_ref':
+    case 'hover-ref':
+      if (!step.ref) throw new Error('hover_ref 需要 ref');
+      return await hoverRef(tabId, step.ref);
+    case 'hover_sel':
+    case 'hover-sel':
+      if (!step.selector) throw new Error('hover_sel 需要 selector');
+      return await hoverSelector(tabId, step.selector);
+    case 'click':
+      if (step.x == null || step.y == null) throw new Error('click 需要 x 和 y');
+      return await click(tabId, Number(step.x), Number(step.y), { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+    case 'click_ref':
+    case 'click-ref':
+      if (!step.ref) throw new Error('click_ref 需要 ref');
+      return await clickRef(tabId, step.ref, { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+    case 'click_sel':
+    case 'click-sel':
+      if (!step.selector) throw new Error('click_sel 需要 selector');
+      return await clickSelector(tabId, step.selector, { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+    case 'click_text':
+    case 'click-text':
+      if (!step.text) throw new Error('click_text 需要 text');
+      return await clickText(tabId, step.text, { exact: !!step.exact, hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+    case 'fill':
+      if (!step.selector) throw new Error('fill 需要 selector');
+      return await fill(tabId, step.selector, step.text ?? '', { clear: step.clear !== false });
+    case 'fill_ref':
+    case 'fill-ref':
+      if (!step.ref) throw new Error('fill_ref 需要 ref');
+      return await fillRef(tabId, step.ref, step.text ?? '', { clear: step.clear !== false });
+    case 'select':
+      if (!step.selector) throw new Error('select 需要 selector');
+      return await selectOption(tabId, step.selector, { value: step.value ?? null, label: step.label ?? null, index: step.index ?? null });
+    case 'upload':
+      if (!step.selector || !step.files) throw new Error('upload 需要 selector 和 files');
+      return await uploadFiles(tabId, step.selector, step.files);
+    case 'drag':
+      if ([step.fromX, step.fromY, step.toX, step.toY].some((v) => v == null)) throw new Error('drag 需要 fromX/fromY/toX/toY');
+      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { durationMs: step.durationMs });
+    case 'type':
+      return await typeText(tabId, String(step.text ?? ''));
+    case 'press':
+      if (!step.key) throw new Error('press 需要 key');
+      return await press(tabId, step.key);
+    case 'scroll':
+      return await scroll(tabId, Number(step.dy ?? 400), { x: Number(step.x ?? 400), y: Number(step.y ?? 400), dx: Number(step.dx ?? 0) });
+    case 'wait': {
+      const timeoutMs = Number(step.timeoutMs || 15000);
+      let w;
+      if (!step.js && (step.selector || step.text || step.url)) {
+        w = await waitDom(tabId, {
+          selector: step.selector || null,
+          hidden: !!step.hidden,
+          text: step.text || null,
+          url: step.url || null,
+          timeoutMs,
+        });
+      } else {
+        w = await waitFor(
+          async () => {
+            if (step.js) return await evaluate(tabId, step.js).then((r) => r.value);
+            return false;
+          },
+          { timeoutMs, intervalMs: 120 },
+        );
+      }
+      if (!w.ok) throw new Error(`wait 超时 (${w.ms}ms, ${w.tries} 次)`);
+      return w;
+    }
+    case 'sleep':
+      await sleep(Number(step.ms || 300));
+      return { slept: Number(step.ms || 300) };
+    case 'dialog_config':
+      return await dialogConfig(tabId, { autoMode: step.autoMode ?? null, promptText: step.promptText || '' });
+    case 'dialog_status':
+      return await dialogStatus(tabId);
+    case 'dialog_handle':
+      return await dialogHandle(tabId, { accept: step.accept !== false, ...(step.promptText !== undefined ? { promptText: step.promptText } : {}) });
+    case 'storage_set':
+      if (!step.key) throw new Error('storage_set 需要 key');
+      return await storageSet(tabId, { area: step.area || 'local', key: step.key, value: step.value ?? null });
+    case 'detach':
+      return await detach(tabId);
+    default:
+      throw new Error(`未知 action: ${action}`);
+  }
+}
+
+async function handleToolCall(name, args = {}) {
+  switch (name) {
+    case 'edge_tabs': {
+      const action = args.action || 'list';
+      if (action === 'health') {
+        if (args.autoStart) return await ensureReady({ autoStart: true, waitSec: 6 });
+        try {
+          const h = await health();
+          if (h && h.extensionConnected) lastReadyAt = Date.now();
+          return h;
+        } catch {
+          lastReadyAt = 0;
+          return { ok: false, running: false, error: 'bridge offline' };
+        }
+      }
+      await ensureReadyFast();
+      if (action === 'list') return await listTabs();
+      if (action === 'open') {
+        if (!args.url) throw new Error('open 需要 url');
+        return { id: await createTabAt(args.url, { active: !args.background }), url: args.url };
+      }
+      if (action === 'close') {
+        const ids = Array.isArray(args.tabIds) ? args.tabIds : args.tab != null ? [await resolveTab(args.tab)] : [];
+        if (!ids.length) throw new Error('close 需要 tab 或 tabIds');
+        return await closeTabs(ids);
+      }
+      if (action === 'close_blanks') {
+        const closed = await closeBlankTabs();
+        return { closed, count: closed.length };
+      }
+      if (action === 'detach_all') return await detachAll();
+
+      const tabId = await resolveTabFast(args.tab);
+      if (action === 'activate') return await rpc('tab.activate', { tabId });
+      if (action === 'focus') {
+        await focus(tabId);
+        return { focused: true, tabId };
+      }
+      if (action === 'back') return await goBack(tabId);
+      if (action === 'forward') return await goForward(tabId);
+      if (action === 'reload') return await reload(tabId, { ignoreCache: !!args.ignoreCache });
+      if (action === 'detach') return await detach(tabId);
+      throw new Error(`未知 edge_tabs action: ${action}`);
+    }
+
+    case 'edge_read': {
+      await ensureReadyFast();
+      const tabId = await resolveTabFast(args.tab);
+      const mode = args.mode || 'read';
+      if (mode === 'snapshot') {
+        return await snapshot(tabId, {
+          max: Number(args.maxItems || 80),
+          viewportOnly: !!args.viewportOnly,
+          filter: args.filter || '',
+          rootSelector: args.rootSelector || null,
+        });
+      }
+      if (mode === 'cookies') {
+        return await cookiesGet(tabId, {
+          url: args.url || null,
+          domain: args.domain || null,
+          all: !!args.all,
+        });
+      }
+      if (mode === 'fetch') {
+        if (!args.url) throw new Error('mode="fetch" 需要 url');
+        return await pageFetch(tabId, args.url, {
+          method: args.method || 'GET',
+          headers: args.headers || null,
+          body: args.body ?? null,
+          maxChars: Number(args.maxChars || 8000),
+        });
+      }
+      if (mode === 'storage') {
+        return await storageGet(tabId, {
+          area: args.area || 'local',
+          key: args.key ?? null,
+          includeValues: !!args.includeValues,
+          maxKeys: Number(args.maxKeys || 100),
+        });
+      }
+      return await domRead(tabId, {
+        selector: args.selector || null,
+        maxChars: Number(args.maxChars || 4000),
+      });
+    }
+
+    case 'edge_eval': {
+      await ensureReadyFast();
+      const tabId = await resolveTabFast(args.tab);
+      const r = await evaluate(tabId, args.expression, { timeoutMs: Number(args.timeoutMs || 20000) });
+      if ('err' in r) throw new Error(r.err);
+      return { tabId, value: r.value };
+    }
+
+    case 'edge_act': {
+      await ensureReadyFast();
+      if (Array.isArray(args.steps) && args.steps.length) {
+        const batchDefaultTab = await resolveTabFast(args.tab ?? 'active');
+        const results = [];
+        for (let i = 0; i < args.steps.length; i++) {
+          const actionName = args.steps[i].action || args.steps[i].op;
+          try {
+            const res = await runSingleAction(batchDefaultTab, args.steps[i]);
+            results.push({ step: i + 1, action: actionName, ok: true, result: res });
+          } catch (err) {
+            if (!args.continueOnError) throw err;
+            results.push({ step: i + 1, action: actionName, ok: false, error: String((err && err.message) || err) });
+          }
+        }
+        return { ok: results.every((r) => r.ok), count: results.length, results };
+      }
+      return await runSingleAction(args.tab ?? 'active', args);
+    }
+
+    case 'edge_shot': {
+      await ensureReadyFast();
+      const tabId = await resolveTabFast(args.tab);
+      const out = args.outputPath;
+      const format = args.format || (/\.pdf$/i.test(out) ? 'pdf' : /\.(jpe?g)$/i.test(out) ? 'jpeg' : 'png');
+      if (format === 'pdf') {
+        const buf = await printPdf(tabId, {
+          landscape: !!args.landscape,
+          printBackground: args.printBackground !== false,
+          pageRanges: args.pageRanges || '',
+          scale: args.scale ? Number(args.scale) : 1,
+        });
+        writeFileSync(out, buf);
+        return { outputPath: out, format: 'pdf', bytes: buf.length, tabId };
+      }
+      const { buf, meta, marks } = await shot(tabId, {
+        format,
+        quality: Number(args.quality || 90),
+        fullPage: !!args.fullPage,
+        clipRect: args.clip || null,
+        scale: Number(args.scale || 1.5),
+        selector: args.selector || null,
+        ref: args.ref || null,
+        mark: !!args.mark,
+        markMax: Number(args.markMax || 60),
+        filter: args.filter || '',
+      });
+      writeFileSync(out, buf);
+      return { outputPath: out, bytes: buf.length, tabId, ...meta, ...(marks ? { marks } : {}) };
+    }
+
+    case 'edge_net': {
+      await ensureReadyFast();
+      const tabId = await resolveTabFast(args.tab);
+      switch (args.action) {
+        case 'net_start':
+          return await netStart(tabId, { max: Number(args.max || 200) });
+        case 'net_stop':
+          return await netStop(tabId);
+        case 'net_list':
+          return await netList(tabId, { filter: args.filter || '', type: args.type || '', limit: Number(args.limit || 100), clear: !!args.clear });
+        case 'net_body':
+          if (!args.requestId) throw new Error('net_body 需要 requestId');
+          return await netBody(tabId, args.requestId, { maxChars: Number(args.maxChars || 16000) });
+        case 'console_start':
+          return await consoleStart(tabId, { max: Number(args.max || 200) });
+        case 'console_stop':
+          return await consoleStop(tabId);
+        case 'console_list':
+          return await consoleList(tabId, { level: args.level || '', limit: Number(args.limit || 100), clear: !!args.clear });
+        default:
+          throw new Error(`未知 edge_net action: ${args.action}`);
+      }
+    }
+
+    case 'edge_rpc': {
+      await ensureReadyFast();
+      const timeoutMs = Number(args.timeoutMs || 30000);
+      if (args.cdpMethod) {
+        const tabId = await resolveTabFast(args.tab);
+        return await rpc('cdp', { tabId, method: args.cdpMethod, params: args.cdpParams || {} }, timeoutMs);
+      }
+      if (!args.method) throw new Error('edge_rpc 需要 method 或 cdpMethod');
+      const params = { ...(args.params || {}) };
+      if (args.tab !== undefined && params.tabId === undefined) {
+        params.tabId = await resolveTabFast(args.tab);
+      }
+      return await rpc(args.method, params, timeoutMs);
+    }
+
+    default:
+      throw new Error(`Unknown tool: ${name}`);
+  }
+}
+
+async function handleToolCallWithRetry(name, args = {}) {
+  try {
+    const out = await handleToolCall(name, args);
+    if (name !== 'edge_tabs' || args.action !== 'health') {
+      lastReadyAt = Date.now();
+    }
+    return out;
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    // 命中健康缓存期间桥或扩展刚重启：清缓存重试一次
+    if (/ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|扩展未连接|扩展连接已断开|已断开/.test(msg)) {
+      lastReadyAt = 0;
+      await ensureReady({ autoStart: true, waitSec: 6 });
+      lastReadyAt = Date.now();
+      return await handleToolCall(name, args);
+    }
+    throw e;
+  }
+}
+
+/* ----------------------------------------------------- Stdio JSON-RPC 2.0 */
+
+function writeMsg(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+async function dispatch(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const { id, method, params } = msg;
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id');
+
+  try {
+    if (method === 'initialize') {
+      if (!hasId) return;
+      return writeMsg({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: (params && params.protocolVersion) || '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: SERVER_INFO,
+        },
+      });
+    }
+    if (method === 'notifications/initialized' || method === 'initialized') return;
+    if (method === 'ping') {
+      if (hasId) writeMsg({ jsonrpc: '2.0', id, result: {} });
+      return;
+    }
+    if (method === 'tools/list') {
+      if (hasId) writeMsg({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+      return;
+    }
+    if (method === 'tools/call') {
+      const toolName = params && params.name;
+      const toolArgs = (params && params.arguments) || {};
+      try {
+        const out = await handleToolCallWithRetry(toolName, toolArgs);
+        if (hasId) {
+          writeMsg({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
+            },
+          });
+        }
+      } catch (e) {
+        if (hasId) {
+          writeMsg({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: String((e && e.message) || e) }],
+              isError: true,
+            },
+          });
+        }
+      }
+      return;
+    }
+    if (hasId) {
+      writeMsg({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+    }
+  } catch (e) {
+    if (hasId) {
+      writeMsg({ jsonrpc: '2.0', id, error: { code: -32603, message: String((e && e.message) || e) } });
+    }
+  }
+}
+
+let buf = '';
+const inflight = new Set();
+let closing = false;
+
+function handleLine(line) {
+  const s = line.trim();
+  if (!s) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    writeMsg({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  const p = dispatch(parsed);
+  inflight.add(p);
+  p.finally(() => inflight.delete(p));
+}
+
+function finishExit() {
+  if (closing) return;
+  closing = true;
+  Promise.allSettled([...inflight]).finally(() => {
+    closeHttpPool();
+    process.exit(0);
+  });
+}
+
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buf += chunk;
+  const lines = buf.split(/\r?\n/);
+  buf = lines.pop() ?? '';
+  for (const line of lines) handleLine(line);
+});
+process.stdin.on('end', () => {
+  if (buf.trim()) handleLine(buf);
+  finishExit();
+});
+process.on('SIGINT', finishExit);
+process.on('SIGTERM', finishExit);

@@ -1,0 +1,214 @@
+# Agent Edge Bridge (v1.4.0)
+
+[English](#english) | [中文](#中文)
+
+---
+
+<a id="english"></a>
+
+## English
+
+**Zero-dependency local browser bridge** (Pure Node.js 18+ + Chromium/Edge MV3 Extension + Stdio MCP Server + `edge-ctl` CLI) that lets AI agents drive your **real, already-logged-in** Microsoft Edge or Chromium browser — without restarting the browser or losing session cookies.
+
+### Highlights
+
+- **Zero External Dependencies**: Pure Node.js standard library (`node >= 18`, no `npm install`), ~60 MB RSS footprint.
+- **Dual-Channel Architecture**:
+  - **Zero-Yellow-Bar Lightweight Channel** (`chrome.scripting` / `chrome.tabs`): `read`, `snapshot` (penetrates same-origin `<iframe>` & Open Shadow DOM, supports `rootSelector`), `wait` (`MutationObserver`-driven, supports `selector`/`hidden`/`text`/`url`), `locateText`, same-origin `fetch`, `storage` — zero `chrome.debugger` attach, zero debugging banner.
+  - **Full CDP Channel** (`chrome.debugger`): `click` (left/right/middle/double-click without slow `mouseMoved` hangs), `hover`, `fill`, `select`, `upload`, `drag`, primer-accelerated `screenshot` & Set-of-Mark (`mark: true`), `printToPDF`, bounded `Network` & `Console` ring buffers, native dialog handling, and `cookies` metadata inspection.
+- **High-Throughput Transport**:
+  - Persistent HTTP Keep-Alive (`65s` server idle > `55s` LIFO pool) with automatic stale-socket retry (`~1.24 ms/RPC` localhost).
+  - Zero-copy WebSocket text framing (`socket.cork` + in-place 32-bit XOR unmasking).
+  - Persistent extension `clientId` + exponential backoff reconnect + multi-profile primary/standby failover.
+- **Security-First Design**:
+  - Loopback-only (`127.0.0.1:9223` WS, `127.0.0.1:9224` HTTP).
+  - Strict `Host` validation (DNS Rebinding defense), `Origin` whitelist (`chrome-extension://` only), CORS preflight rejection, and `POST /rpc` `Content-Type: application/json` enforcement.
+  - Optional `BRIDGE_TOKEN` auth enforced across WS upgrade and `/tabs`, `/shot`, `/rpc`, `/shutdown`.
+
+### Directory Layout
+
+```text
+agent-edge-bridge/
+├── LICENSE                       # MIT License
+├── README.md                     # Bilingual documentation
+├── package.json                  # Zero-dependency ESM package & bin entries
+├── install.ps1                   # Windows one-click installer / uninstaller
+├── mcp-config.example.json       # MCP client configuration template
+├── bridge/
+│   ├── bridge.mjs                # Local WS(:9223) + HTTP(:9224) daemon
+│   ├── ws-lite.mjs               # Minimal RFC 6455 WebSocket server
+│   ├── client.mjs                # Zero-dependency Node.js client library
+│   ├── ctl.mjs                   # CLI entrypoint (edge-ctl)
+│   ├── mcp-server.mjs            # Stdio MCP Server (7 cohesive tools)
+│   ├── start-bridge.ps1          # Windows daemon manager
+│   ├── start-bridge.sh           # macOS / Linux daemon manager
+│   ├── install-autostart.ps1     # Windows user-level Task Scheduler setup
+│   ├── bridge-hidden.vbs         # Windowless Windows launcher
+│   ├── selftest.mjs              # Isolated offline security & protocol suite
+│   ├── mcp-selftest.mjs          # Live MCP stdio end-to-end test
+│   └── smoke.mjs                 # Live browser smoke test
+├── extension/
+│   ├── manifest.json             # MV3 extension manifest
+│   ├── background.js             # Dual-channel extension worker
+│   ├── popup.html
+│   └── popup.js
+└── skill/
+    └── edge-browser-control/
+        └── SKILL.md              # Antigravity / Agent skill definition
+```
+
+### Quick Start
+
+#### Option A: Windows One-Click (Antigravity / CLI)
+
+1. Download and unzip the release (or clone this repo).
+2. Run the installer in PowerShell:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   *(Flags: `-SkipMcp`, `-SkipAutostart`, `-SkipShim`, `-TargetDir "<dir>"`, `-Node "<path>"`, `-Uninstall`)*
+3. Load the unpacked extension in Microsoft Edge:
+   - Open `edge://extensions/`
+   - Enable **Developer mode**
+   - Click **Load unpacked** and select `%USERPROFILE%\.agents\skills\edge-browser-control\runtime\extension` (or `./extension`)
+4. Restart your agent / terminal and verify:
+   ```powershell
+   edge-ctl health
+   edge-ctl tabs
+   ```
+
+#### Option B: macOS / Linux / Other MCP Clients (Claude Code, Cursor, Codex, etc.)
+
+1. Start the local bridge daemon:
+   ```bash
+   chmod +x ./bridge/start-bridge.sh
+   ./bridge/start-bridge.sh start
+   ```
+   *(Optional: run `npm link` inside the repo root to expose `edge-ctl` and `edge-bridge-mcp` globally.)*
+2. Load `./extension` in Chromium / Edge via `chrome://extensions/` (`edge://extensions/`) -> **Developer mode** -> **Load unpacked**.
+3. Register the Stdio MCP Server in your agent config (see `mcp-config.example.json`):
+   ```json
+   {
+     "mcpServers": {
+       "edge-bridge": {
+         "command": "node",
+         "args": ["/abs/path/to/agent-edge-bridge/bridge/mcp-server.mjs"]
+       }
+     }
+   }
+   ```
+
+### MCP Tools (7 Cohesive Tools)
+
+| Tool | Purpose |
+| --- | --- |
+| `edge_tabs` | `list`, `health`, `open`, `close`, `close_blanks`, `activate`, `focus`, `back`, `forward`, `reload`, `detach`, `detach_all` |
+| `edge_read` | Zero-yellow-bar `read`, `snapshot` (with `rootSelector` / `viewportOnly` / `filter`), `fetch`, `storage`, `cookies` |
+| `edge_eval` | Evaluate JavaScript in the active/target tab with live cookies |
+| `edge_act` | Single action or `steps[]` batch (`continueOnError`): `nav`, `hover*`, `click*` (`button`/`clickCount`), `fill*`, `select`, `upload`, `drag`, `type`, `press`, `scroll`, `wait` (`MutationObserver` + `hidden`), `dialog_*`, `storage_set`, `detach` |
+| `edge_shot` | Primer-accelerated screenshot (`png`/`jpeg`, `mark: true` Set-of-Mark, `ref`/`selector`/`clip` crop) or `format: "pdf"` |
+| `edge_net` | Bounded `net_start`/`net_stop`/`net_list`/`net_body` & `console_start`/`console_stop`/`console_list` |
+| `edge_rpc` | Direct bridge RPC or raw CDP command escape hatch |
+
+### CLI Quick Reference (`edge-ctl`)
+
+Target `<tab>` accepts `<tabId>`, `--active`, or `--url <regex>`.
+
+```bash
+edge-ctl health
+edge-ctl tabs
+edge-ctl read --active --max 3000
+edge-ctl snapshot --active --viewport --root "#main"
+edge-ctl wait --active --sel ".loaded" --timeout 10000
+edge-ctl hover-ref --active e2
+edge-ctl click-ref --active e3 --double
+edge-ctl fill-ref --active e4 "hello"
+edge-ctl shot --active out.jpg --mark --jpeg
+edge-ctl shot --active card.png --ref e5
+edge-ctl cookies --active --domain github.com
+edge-ctl detach --all
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BRIDGE_HOST` | `127.0.0.1` | Bind address |
+| `BRIDGE_WS_PORT` | `9223` | Extension WebSocket port |
+| `BRIDGE_HTTP_PORT` | `9224` | Local HTTP RPC port |
+| `BRIDGE_HTTP` | `http://127.0.0.1:9224` | Client/CLI target URL |
+| `BRIDGE_TOKEN` | *(empty)* | Optional Bearer/query auth token for all endpoints |
+| `BRIDGE_CLIENT_ID` | *(empty)* | Route requests to a specific Edge profile `clientId` |
+
+### Verification & Self-Tests
+
+```bash
+npm test       # Isolated offline security, Keep-Alive, token auth & WS framing tests (no browser needed)
+npm run mcp-test   # Live Stdio MCP end-to-end test
+npm run smoke      # Live Edge browser smoke test
+```
+
+---
+
+<a id="中文"></a>
+
+## 中文
+
+**零第三方依赖的本地浏览器控制桥**（纯 Node.js 18+ + Edge/Chromium MV3 扩展 + Stdio MCP Server + `edge-ctl` CLI），让 AI Agent 直接驱动用户**正在使用、已保留真实登录态**的浏览器，无需重启浏览器或重新登录。
+
+### 核心特性
+
+- **零第三方依赖**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`），桥进程常驻内存仅约 **60 MB RSS**。
+- **双通道架构**：
+  - **零黄条轻量通道**（`chrome.scripting` / `chrome.tabs`）：`read`、`snapshot`（穿透同源 `iframe` 与 Open Shadow DOM，支持 `rootSelector` 局部快照）、`wait`（页面内 `MutationObserver` 毫秒级监听，支持 `selector` / `hidden` / `text` / `url`）、`locateText`、带登录态同源 `fetch`、`storage` —— 不挂 `chrome.debugger`、不弹黄色调试条。
+  - **完整 CDP 通道**（`chrome.debugger`）：`click`（支持左/右/中键与双击，避开 `mouseMoved` 5 秒卡顿）、`hover`、`fill`、`select`、`upload`、`drag`、引子加速截图与 Set-of-Mark 编号标注（`mark: true`）、`printToPDF`、有界 `Network` / `Console` 环形抓包、原生弹窗拦截与 `cookies` 元数据读取。
+- **高性能连接与传输**：
+  - 服务端（65s）与客户端 LIFO 连接池（55s）协同 Keep-Alive，并发/连续请求复用 TCP 连接（本地实测均耗 **`~1.24 ms/次`**），并发或空闲瞬断自动重连重试。
+  - 零拷贝 WebSocket 发送（`socket.cork` 分段写）与单帧文本就地 32 位解掩码。
+  - 扩展持久化 `clientId` + 指数退避重连 + 多 Profile 主备平滑切换。
+- **安全默认与鉴权**：
+  - 默认仅监听回环地址 `127.0.0.1:9223`（WS）与 `127.0.0.1:9224`（HTTP）。
+  - 强制 `Host` 校验（防 DNS Rebinding）、`Origin` 白名单（仅放行扩展）、拦截 CORS 预检、`POST /rpc` 强制 `application/json`。
+  - 可选环境变量 `BRIDGE_TOKEN`，对 WS 握手及 `/tabs`、`/shot`、`/rpc`、`/shutdown` 全端点生效。
+
+### 快速开始
+
+#### 方式一：Windows 一键安装（推荐用于 Antigravity / 命令行）
+
+1. 下载并解压发布包（或 `git clone` 本仓库）。
+2. 在 PowerShell 运行一键安装脚本：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   *（可选参数：`-SkipMcp`、`-SkipAutostart`、`-SkipShim`、`-TargetDir`、`-Node`、`-Uninstall`）*
+3. 在 Edge 加载扩展：
+   - 打开 `edge://extensions/`
+   - 开启右上角 **开发人员模式**
+   - 点击 **加载解压缩的扩展**，选择 `%USERPROFILE%\.agents\skills\edge-browser-control\runtime\extension`（或本仓库 `./extension`）
+4. 重启 Antigravity / 新开终端，验证连通性：
+   ```powershell
+   edge-ctl health
+   edge-ctl tabs
+   ```
+
+#### 方式二：macOS / Linux 或其他 MCP 客户端（Claude Code / Cursor / Codex 等）
+
+1. 启动本地桥服务：
+   ```bash
+   chmod +x ./bridge/start-bridge.sh
+   ./bridge/start-bridge.sh start
+   ```
+2. 在 Chrome / Edge 的扩展页开启开发人员模式并加载 `./extension`。
+3. 参考 `mcp-config.example.json`，在你的 Agent MCP 配置中注册 `bridge/mcp-server.mjs`。
+
+### 自检与测试
+
+```bash
+npm test           # 离线安全校验、Keep-Alive 复用、Token 鉴权与 WS 帧回归测试（无需浏览器）
+npm run mcp-test   # Stdio MCP Server 端到端测试（需连真实 Edge）
+npm run smoke      # 实机全链路冒烟测试（需连真实 Edge）
+```
+
+## License
+
+[MIT](./LICENSE) © 2026 [ziui1008](https://github.com/ziui1008)

@@ -1,0 +1,10 @@
+*.log
+*.log.*
+*.pid
+*.zip
+node_modules/
+.DS_Store
+Thumbs.db
+edge-shot-*.png
+edge-shot-*.jpg
+edge-page-*.pdf

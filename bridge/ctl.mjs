@@ -1,0 +1,784 @@
+#!/usr/bin/env node
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.4.0）
+//
+// 支持 <tabId> | --active | --url <regex>
+// 支持 zero-bar 只读 / Snapshot 2.0 (iframe+ShadowDOM+ref+SoM) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
+
+import { readFileSync, writeFileSync } from 'node:fs';
+import {
+  sleep,
+  die,
+  rpc,
+  health,
+  ensureReady,
+  startBridgeDetached,
+  shutdownBridge,
+  closeHttpPool,
+  listTabs,
+  resolveTab,
+  evaluate,
+  domRead,
+  snapshot,
+  shot,
+  printPdf,
+  focus,
+  hover,
+  hoverRef,
+  hoverSelector,
+  click,
+  clickRef,
+  clickSelector,
+  clickText,
+  typeText,
+  fill,
+  fillRef,
+  selectOption,
+  uploadFiles,
+  drag,
+  press,
+  scroll,
+  navigate,
+  goBack,
+  goForward,
+  reload,
+  netStart,
+  netStop,
+  netList,
+  netBody,
+  consoleStart,
+  consoleStop,
+  consoleList,
+  pageFetch,
+  dialogConfig,
+  dialogStatus,
+  dialogHandle,
+  storageGet,
+  storageSet,
+  cookiesGet,
+  createTabAt,
+  closeTabs,
+  closeBlankTabs,
+  detach,
+  detachAll,
+  waitFor,
+  waitDom,
+} from './client.mjs';
+
+const rawArgs = process.argv.slice(2);
+const cmd = rawArgs[0];
+const rest = rawArgs.slice(1);
+
+const VALUE_FLAGS = new Set([
+  'url', 'sel', 'root', 'ref', 'text', 'js', 'clip', 'scale', 'quality', 'max', 'timeout',
+  'x', 'y', 'dx', 'file', 'f', 'filter', 'type', 'level', 'limit', 'method',
+  'body', 'headers', 'value', 'label', 'index', 'area', 'key', 'prompt',
+  'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
+]);
+
+function parseArgs(args) {
+  const pos = [];
+  const flags = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq >= 0) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = args[i + 1];
+        if (next && !next.startsWith('--') && VALUE_FLAGS.has(key)) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (a === '-f' && args[i + 1]) {
+      flags.f = args[++i];
+    } else {
+      pos.push(a);
+    }
+  }
+  return { pos, flags };
+}
+
+function readStdin() {
+  return readFileSync(0, 'utf8');
+}
+
+function parseJsonOrKvArgs(args, flags) {
+  if (flags.f || flags.file) return JSON.parse(readFileSync(flags.f || flags.file, 'utf8'));
+  if (flags.stdin) return JSON.parse(readStdin());
+  if (!args.length) return {};
+  if (args.length === 1 && args[0].trim().startsWith('{')) return JSON.parse(args[0]);
+  if (args.every((a) => a.includes('='))) {
+    const out = {};
+    for (const a of args) {
+      const idx = a.indexOf('=');
+      const k = a.slice(0, idx);
+      const raw = a.slice(idx + 1);
+      if (raw === 'true') out[k] = true;
+      else if (raw === 'false') out[k] = false;
+      else if (raw === 'null') out[k] = null;
+      else if (/^-?\d+(\.\d+)?$/.test(raw)) out[k] = Number(raw);
+      else out[k] = raw;
+    }
+    return out;
+  }
+  return JSON.parse(args.join(' '));
+}
+
+async function resolveTabFromArgs(pos, flags) {
+  if (flags.active) return { tabId: await resolveTab('--active'), restPos: pos };
+  if (flags.url) return { tabId: await resolveTab(`url:${flags.url}`), restPos: pos };
+  if (!pos.length) die('缺少 <tabId>（可用数字 ID、--active 或 --url <regex>）');
+  const tabId = await resolveTab(pos[0]);
+  return { tabId, restPos: pos.slice(1) };
+}
+
+function parseClipStr(s) {
+  const p = String(s).split(',').map((n) => Number(n.trim()));
+  if (p.length < 4 || p.slice(0, 4).some((n) => !Number.isFinite(n))) {
+    die('无效 --clip，格式应为 x,y,w,h[,scale]');
+  }
+  return { x: p[0], y: p[1], width: p[2], height: p[3], ...(p[4] ? { scale: p[4] } : {}) };
+}
+
+async function waitStep(tabId, { sel, hidden, text, url, js, timeout = 15000 }) {
+  const timeoutMs = Number(timeout);
+  let w;
+  if (!js && (sel || text || url)) {
+    w = await waitDom(tabId, { selector: sel || null, hidden: !!hidden, text: text || null, url: url || null, timeoutMs });
+  } else {
+    w = await waitFor(async () => {
+      if (js) return await evaluate(tabId, js).then((r) => r.value);
+      return false;
+    }, { timeoutMs, intervalMs: 120 });
+  }
+  if (!w.ok) throw new Error(`wait 超时 (${w.ms}ms, ${w.tries} 次)`);
+  return w;
+}
+
+async function runStep(step) {
+  const op = step.op || step.cmd || step.action;
+  const tabId = step.tabId ? Number(step.tabId) : await resolveTab(step.tab || '--active');
+  switch (op) {
+    case 'nav':
+      return await navigate(tabId, step.url);
+    case 'back':
+      return await goBack(tabId);
+    case 'forward':
+      return await goForward(tabId);
+    case 'reload':
+      return await reload(tabId, { ignoreCache: !!step.ignoreCache });
+    case 'wait':
+      return await waitStep(tabId, step);
+    case 'click':
+      return await click(tabId, Number(step.x), Number(step.y), { hover: !!step.hover });
+    case 'click-ref':
+    case 'click_ref':
+      return await clickRef(tabId, step.ref, { hover: !!step.hover });
+    case 'click-sel':
+    case 'click_sel':
+      return await clickSelector(tabId, step.sel || step.selector);
+    case 'click-text':
+    case 'click_text':
+      return await clickText(tabId, step.text, { exact: !!step.exact });
+    case 'fill':
+      return await fill(tabId, step.sel || step.selector, step.text ?? '', { clear: step.clear !== false });
+    case 'fill-ref':
+    case 'fill_ref':
+      return await fillRef(tabId, step.ref, step.text ?? '', { clear: step.clear !== false });
+    case 'select':
+      return await selectOption(tabId, step.sel || step.selector, { value: step.value ?? null, label: step.label ?? null, index: step.index ?? null });
+    case 'upload':
+      return await uploadFiles(tabId, step.sel || step.selector, step.files);
+    case 'drag':
+      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { steps: step.steps, durationMs: step.durationMs });
+    case 'type':
+      return await typeText(tabId, String(step.text ?? ''));
+    case 'press':
+      return await press(tabId, step.key);
+    case 'scroll':
+      return await scroll(tabId, Number(step.dy ?? 400), { x: Number(step.x ?? 400), y: Number(step.y ?? 400), dx: Number(step.dx ?? 0) });
+    case 'eval': {
+      const r = await evaluate(tabId, step.js || step.expression);
+      if ('err' in r) throw new Error(r.err);
+      return r.value;
+    }
+    case 'read':
+      return await domRead(tabId, { selector: step.sel || step.selector || null, maxChars: Number(step.max || 4000) });
+    case 'snapshot':
+      return await snapshot(tabId, { max: Number(step.max || 80), viewportOnly: !!step.viewportOnly, filter: step.filter || '' });
+    case 'fetch':
+      return await pageFetch(tabId, step.url, { method: step.method, headers: step.headers, body: step.body, maxChars: step.maxChars });
+    case 'dialog':
+      return step.autoMode !== undefined
+        ? await dialogConfig(tabId, { autoMode: step.autoMode, promptText: step.promptText })
+        : await dialogHandle(tabId, { accept: step.accept !== false, promptText: step.promptText });
+    case 'shot': {
+      const out = step.out || `edge-shot-${tabId}.png`;
+      const { buf, meta, marks } = await shot(tabId, {
+        format: step.format || (out.endsWith('.jpg') || out.endsWith('.jpeg') ? 'jpeg' : 'png'),
+        quality: Number(step.quality || 90),
+        fullPage: !!step.fullPage,
+        selector: step.sel || step.selector || null,
+        scale: Number(step.scale || 1.5),
+        mark: !!step.mark,
+      });
+      writeFileSync(out, buf);
+      return { out, bytes: buf.length, ...meta, ...(marks ? { marks } : {}) };
+    }
+    case 'pdf': {
+      const out = step.out || `edge-page-${tabId}.pdf`;
+      const buf = await printPdf(tabId, { landscape: !!step.landscape, printBackground: step.printBackground !== false, pageRanges: step.pageRanges || '' });
+      writeFileSync(out, buf);
+      return { out, bytes: buf.length };
+    }
+    case 'sleep':
+      await sleep(Number(step.ms || 300));
+      return { slept: Number(step.ms || 300) };
+    case 'detach':
+      return await detach(tabId);
+    default:
+      throw new Error(`batch 不支持的操作: ${op}`);
+  }
+}
+
+const { pos, flags } = parseArgs(rest);
+
+const cmds = {
+  async health() {
+    if (flags.ensure) {
+      console.log(JSON.stringify(await ensureReady({ autoStart: true }), null, 2));
+      return;
+    }
+    try {
+      console.log(JSON.stringify(await health(), null, 2));
+    } catch {
+      console.log(JSON.stringify({ ok: false, running: false, error: 'bridge offline' }, null, 2));
+      process.exitCode = 1;
+    }
+  },
+
+  async start() {
+    try {
+      const cur = await health();
+      console.log(JSON.stringify({ alreadyRunning: true, ...cur }, null, 2));
+      return;
+    } catch {
+      /* start new */
+    }
+    const h = await startBridgeDetached({ waitSec: 6 });
+    if (!h) die('启动桥超时');
+    console.log(JSON.stringify(h, null, 2));
+  },
+
+  async stop() {
+    console.log(JSON.stringify(await shutdownBridge(), null, 2));
+  },
+
+  async restart() {
+    try {
+      await shutdownBridge();
+      await sleep(300);
+    } catch {
+      /* not running */
+    }
+    const h = await startBridgeDetached({ waitSec: 6 });
+    if (!h) die('重启桥失败');
+    console.log(JSON.stringify(h, null, 2));
+  },
+
+  async tabs() {
+    await ensureReady({ autoStart: true });
+    const tabs = await listTabs();
+    if (flags.json) {
+      console.log(JSON.stringify(tabs, null, 2));
+      return;
+    }
+    for (const t of tabs) {
+      console.log(`${String(t.id).padStart(10)}  ${t.active ? '*' : ' '}  ${(t.title || '').slice(0, 48)}`);
+      console.log(`              ${t.url}`);
+    }
+  },
+
+  async open() {
+    await ensureReady({ autoStart: true });
+    const url = pos[0];
+    if (!url) die('用法: edge-ctl open <url> [--bg]');
+    const id = await createTabAt(url, { active: !flags.bg });
+    console.log(JSON.stringify({ id, url }));
+  },
+
+  async close() {
+    await ensureReady({ autoStart: true });
+    if (flags.blanks) {
+      const closed = await closeBlankTabs();
+      console.log(JSON.stringify({ closed, count: closed.length }));
+      return;
+    }
+    const ids = pos.map(Number).filter(Boolean);
+    if (!ids.length) die('用法: edge-ctl close <tabId...> | --blanks');
+    console.log(JSON.stringify(await closeTabs(ids)));
+  },
+
+  async activate() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await rpc('tab.activate', { tabId })));
+  },
+
+  async focus() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    await focus(tabId);
+    console.log(JSON.stringify({ focused: true, tabId }));
+  },
+
+  async detach() {
+    await ensureReady({ autoStart: true });
+    if (flags.all) {
+      console.log(JSON.stringify(await detachAll()));
+      return;
+    }
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await detach(tabId)));
+  },
+
+  async back() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await goBack(tabId)));
+  },
+
+  async forward() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await goForward(tabId)));
+  },
+
+  async reload() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await reload(tabId, { ignoreCache: !!flags.hard })));
+  },
+
+  async read() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const res = await domRead(tabId, {
+      selector: flags.sel || null,
+      maxChars: Number(flags.max || 4000),
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async snapshot() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const snap = await snapshot(tabId, {
+      max: Number(flags.max || 80),
+      viewportOnly: !!flags.viewport,
+      filter: flags.filter || '',
+      rootSelector: flags.root || null,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(snap, null, 2));
+      return;
+    }
+    console.log(`${snap.title} | ${snap.url}`);
+    console.log(`viewport ${snap.viewport.w}x${snap.viewport.h} dpr=${snap.dpr} frames=${snap.frameCount || 0} | items=${snap.items.length}/${snap.totalFound}`);
+    for (const it of snap.items) {
+      const refTag = it.ref || `e${it.idx}`;
+      const label = [it.tag, it.role && `role=${it.role}`, it.type && `type=${it.type}`].filter(Boolean).join(' ');
+      const desc = it.text || it.placeholder || it.value || '';
+      const flagsStr = [
+        it.inFrame ? 'iframe' : '',
+        it.inShadow ? 'shadow' : '',
+        it.inViewport ? '' : 'offscreen',
+        it.disabled ? 'disabled' : '',
+        it.checked ? 'checked' : '',
+      ].filter(Boolean).join(',');
+      console.log(`[${refTag}] ${label} ${desc ? JSON.stringify(desc) : ''} (${it.x},${it.y}) ${it.selector}${flagsStr ? ` [${flagsStr}]` : ''}`);
+    }
+  },
+
+  async eval() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    let expr = '';
+    if (flags.f || flags.file) expr = readFileSync(flags.f || flags.file, 'utf8');
+    else if (flags.stdin) expr = readStdin();
+    else expr = restPos.join(' ');
+    if (!expr.trim()) die('用法: edge-ctl eval <tab> "<js>" | -f <file.js> | --stdin');
+    const r = await evaluate(tabId, expr);
+    if ('err' in r) die(r.err);
+    console.log(typeof r.value === 'string' ? r.value : JSON.stringify(r.value, null, 2));
+  },
+
+  async nav() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const url = restPos[0];
+    if (!url) die('用法: edge-ctl nav <tab> "<url>"');
+    console.log(JSON.stringify(await navigate(tabId, url)));
+  },
+
+  async hover() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const x = Number(restPos[0]);
+    const y = Number(restPos[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) die('用法: edge-ctl hover <tab> <x> <y>');
+    console.log(JSON.stringify(await hover(tabId, x, y)));
+  },
+
+  async 'hover-ref'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const ref = restPos[0];
+    if (!ref) die('用法: edge-ctl hover-ref <tab> <e1|1>');
+    console.log(JSON.stringify(await hoverRef(tabId, ref)));
+  },
+
+  async 'hover-sel'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = flags.sel || restPos.join(' ');
+    if (!sel) die('用法: edge-ctl hover-sel <tab> "<css>"');
+    console.log(JSON.stringify(await hoverSelector(tabId, sel)));
+  },
+
+  async click() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const x = Number(restPos[0]);
+    const y = Number(restPos[1]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) die('用法: edge-ctl click <tab> <x> <y> [--hover] [--right|--double]');
+    const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
+    const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
+    console.log(JSON.stringify(await click(tabId, x, y, { hover: !!flags.hover, button, clickCount })));
+  },
+
+  async 'click-ref'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const ref = restPos[0];
+    if (!ref) die('用法: edge-ctl click-ref <tab> <e1|1> [--hover] [--right|--double]');
+    const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
+    const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
+    console.log(JSON.stringify(await clickRef(tabId, ref, { hover: !!flags.hover, button, clickCount })));
+  },
+
+  async 'click-sel'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = flags.sel || restPos.join(' ');
+    if (!sel) die('用法: edge-ctl click-sel <tab> "<css>" [--hover] [--right|--double]');
+    const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
+    const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
+    console.log(JSON.stringify(await clickSelector(tabId, sel, { hover: !!flags.hover, button, clickCount })));
+  },
+
+  async 'click-text'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const text = flags.text || restPos.join(' ');
+    if (!text) die('用法: edge-ctl click-text <tab> "<文本>" [--exact] [--right|--double]');
+    const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
+    const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
+    console.log(JSON.stringify(await clickText(tabId, text, { exact: !!flags.exact, hover: !!flags.hover, button, clickCount })));
+  },
+
+  async type() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const text = restPos.join(' ');
+    if (text == null) die('用法: edge-ctl type <tab> "<text>"');
+    console.log(JSON.stringify(await typeText(tabId, text)));
+  },
+
+  async fill() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = restPos[0];
+    const text = restPos.slice(1).join(' ');
+    if (!sel) die('用法: edge-ctl fill <tab> "<css>" "<text>" [--no-clear]');
+    console.log(JSON.stringify(await fill(tabId, sel, text, { clear: !flags['no-clear'] })));
+  },
+
+  async 'fill-ref'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const ref = restPos[0];
+    const text = restPos.slice(1).join(' ');
+    if (!ref) die('用法: edge-ctl fill-ref <tab> <e1|1> "<text>" [--no-clear]');
+    console.log(JSON.stringify(await fillRef(tabId, ref, text, { clear: !flags['no-clear'] })));
+  },
+
+  async select() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = flags.sel || restPos[0];
+    if (!sel) die('用法: edge-ctl select <tab> "<css>" --value <v> | --label <文本> | --index <n>');
+    const res = await selectOption(tabId, sel, {
+      value: flags.value ?? null,
+      label: flags.label ?? null,
+      index: flags.index != null ? Number(flags.index) : null,
+    });
+    console.log(JSON.stringify(res));
+  },
+
+  async upload() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = flags.sel || restPos[0];
+    const files = flags.sel ? restPos : restPos.slice(1);
+    if (!sel || !files.length) die('用法: edge-ctl upload <tab> "<input[type=file]>" <file1> [file2...]');
+    console.log(JSON.stringify(await uploadFiles(tabId, sel, files)));
+  },
+
+  async drag() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const [fx, fy, tx, ty] = restPos.map(Number);
+    if (![fx, fy, tx, ty].every(Number.isFinite)) die('用法: edge-ctl drag <tab> <fromX> <fromY> <toX> <toY> [--steps 10] [--duration 240]');
+    console.log(JSON.stringify(await drag(tabId, fx, fy, tx, ty, { steps: Number(flags.steps || 10), durationMs: Number(flags.duration || 240) })));
+  },
+
+  async press() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const key = restPos[0];
+    if (!key) die('用法: edge-ctl press <tab> <key>  (如 Enter / Tab / Control+A)');
+    console.log(JSON.stringify(await press(tabId, key)));
+  },
+
+  async scroll() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const dy = Number(restPos[0] ?? 400);
+    console.log(JSON.stringify(await scroll(tabId, dy, { x: Number(flags.x ?? 400), y: Number(flags.y ?? 400), dx: Number(flags.dx ?? 0) })));
+  },
+
+  async wait() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js) {
+      die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js "<条件>" [--timeout ms]');
+    }
+    console.log(JSON.stringify(await waitStep(tabId, { sel: flags.sel || (typeof flags.hidden === 'string' ? flags.hidden : null), hidden: !!flags.hidden, text: flags.text, url: flags.url, js: flags.js, timeout: flags.timeout || 15000 })));
+  },
+
+  async cookies() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    console.log(JSON.stringify(await cookiesGet(tabId, { url: flags.url || null, domain: flags.domain || null, all: !!flags.all }), null, 2));
+  },
+
+  async shot() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const format = flags.jpeg ? 'jpeg' : flags.png ? 'png' : (restPos[0] && /\.(jpe?g)$/i.test(restPos[0]) ? 'jpeg' : 'png');
+    const ext = format === 'jpeg' ? 'jpg' : 'png';
+    const out = restPos[0] || `edge-shot-${tabId}.${ext}`;
+    const clipRect = flags.clip ? parseClipStr(flags.clip) : null;
+    const { buf, meta, marks } = await shot(tabId, {
+      format,
+      quality: Number(flags.quality || 90),
+      fullPage: !!flags.full,
+      clipRect,
+      scale: Number(flags.scale || 1.5),
+      selector: flags.sel || null,
+      ref: flags.ref || null,
+      mark: !!flags.mark,
+      markMax: Number(flags['mark-max'] || 60),
+      filter: flags.filter || '',
+    });
+    writeFileSync(out, buf);
+    console.log(`${out}  (${(buf.length / 1024).toFixed(0)} KB, ${JSON.stringify(meta)})`);
+    if (marks && marks.length) {
+      for (const m of marks) {
+        console.log(`  [${m.ref}] ${m.tag}${m.role ? ` role=${m.role}` : ''} ${m.text ? JSON.stringify(m.text) : ''} (${m.x},${m.y})${m.inFrame ? ' [iframe]' : ''}`);
+      }
+    }
+  },
+
+  async pdf() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const out = restPos[0] || `edge-page-${tabId}.pdf`;
+    const buf = await printPdf(tabId, {
+      landscape: !!flags.landscape,
+      printBackground: !flags['no-bg'],
+      pageRanges: flags.ranges || '',
+      scale: flags.scale ? Number(flags.scale) : 1,
+    });
+    writeFileSync(out, buf);
+    console.log(`${out}  (${(buf.length / 1024).toFixed(0)} KB)`);
+  },
+
+  async net() {
+    await ensureReady({ autoStart: true });
+    const sub = pos[0];
+    const tabArgs = pos.slice(1);
+    const { tabId, restPos } = await resolveTabFromArgs(tabArgs, flags);
+    if (sub === 'start') {
+      console.log(JSON.stringify(await netStart(tabId, { max: Number(flags.max || 200) })));
+    } else if (sub === 'stop') {
+      console.log(JSON.stringify(await netStop(tabId)));
+    } else if (sub === 'list') {
+      console.log(JSON.stringify(await netList(tabId, { filter: flags.filter || '', type: flags.type || '', limit: Number(flags.limit || 100), clear: !!flags.clear }), null, 2));
+    } else if (sub === 'body') {
+      const requestId = restPos[0];
+      if (!requestId) die('用法: edge-ctl net body <tab> <requestId> [--max N]');
+      console.log(JSON.stringify(await netBody(tabId, requestId, { maxChars: Number(flags.max || 16000) }), null, 2));
+    } else {
+      die('用法: edge-ctl net <start|stop|list|body> <tab> [参数]');
+    }
+  },
+
+  async console() {
+    await ensureReady({ autoStart: true });
+    const sub = pos[0];
+    const tabArgs = pos.slice(1);
+    const { tabId } = await resolveTabFromArgs(tabArgs, flags);
+    if (sub === 'start') {
+      console.log(JSON.stringify(await consoleStart(tabId, { max: Number(flags.max || 200) })));
+    } else if (sub === 'stop') {
+      console.log(JSON.stringify(await consoleStop(tabId)));
+    } else if (sub === 'list') {
+      console.log(JSON.stringify(await consoleList(tabId, { level: flags.level || '', limit: Number(flags.limit || 100), clear: !!flags.clear }), null, 2));
+    } else {
+      die('用法: edge-ctl console <start|stop|list> <tab> [--level error|warn|log]');
+    }
+  },
+
+  async fetch() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const url = restPos[0];
+    if (!url) die('用法: edge-ctl fetch <tab> <url> [--method POST] [--body "..."] [--max N]');
+    const headers = flags.headers ? JSON.parse(flags.headers) : null;
+    console.log(JSON.stringify(await pageFetch(tabId, url, { method: flags.method || 'GET', headers, body: flags.body ?? null, maxChars: Number(flags.max || 8000) }), null, 2));
+  },
+
+  async dialog() {
+    await ensureReady({ autoStart: true });
+    const sub = pos[0];
+    const { tabId } = await resolveTabFromArgs(pos.slice(1), flags);
+    if (sub === 'auto') {
+      const mode = flags.dismiss ? 'dismiss' : flags.off ? null : 'accept';
+      console.log(JSON.stringify(await dialogConfig(tabId, { autoMode: mode, promptText: flags.prompt || '' })));
+    } else if (sub === 'status') {
+      console.log(JSON.stringify(await dialogStatus(tabId), null, 2));
+    } else if (sub === 'accept') {
+      console.log(JSON.stringify(await dialogHandle(tabId, { accept: true, ...(flags.prompt !== undefined ? { promptText: flags.prompt } : {}) })));
+    } else if (sub === 'dismiss') {
+      console.log(JSON.stringify(await dialogHandle(tabId, { accept: false })));
+    } else {
+      die('用法: edge-ctl dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]');
+    }
+  },
+
+  async storage() {
+    await ensureReady({ autoStart: true });
+    const sub = pos[0];
+    const { tabId, restPos } = await resolveTabFromArgs(pos.slice(1), flags);
+    const area = flags.session ? 'session' : flags.area === 'session' ? 'session' : 'local';
+    if (sub === 'get') {
+      const key = flags.key ?? restPos[0] ?? null;
+      console.log(JSON.stringify(await storageGet(tabId, { area, key, includeValues: !!flags.values, maxKeys: Number(flags.max || 100) }), null, 2));
+    } else if (sub === 'set') {
+      const key = restPos[0];
+      const value = restPos.length > 1 ? restPos.slice(1).join(' ') : null;
+      if (!key) die('用法: edge-ctl storage set <tab> <key> [value] [--session]（省略 value 即删除）');
+      console.log(JSON.stringify(await storageSet(tabId, { area, key, value }), null, 2));
+    } else {
+      die('用法: edge-ctl storage <get|set> <tab> ... [--session] [--values]');
+    }
+  },
+
+  async batch() {
+    await ensureReady({ autoStart: true });
+    const src = flags.stdin ? readStdin() : readFileSync(flags.f || flags.file || pos[0], 'utf8');
+    const steps = JSON.parse(src);
+    if (!Array.isArray(steps)) die('batch 输入必须是 JSON 数组');
+    const results = [];
+    for (let i = 0; i < steps.length; i++) {
+      const r = await runStep(steps[i]);
+      results.push({ step: i + 1, op: steps[i].op || steps[i].cmd || steps[i].action, ok: true, result: r });
+    }
+    console.log(JSON.stringify(results, null, 2));
+  },
+
+  async rpc() {
+    await ensureReady({ autoStart: true });
+    const method = pos[0];
+    if (!method) die("用法: edge-ctl rpc <method> '<json>' | key=val | -f file.json | --stdin");
+    const params = parseJsonOrKvArgs(pos.slice(1), flags);
+    console.log(JSON.stringify(await rpc(method, params), null, 2));
+  },
+
+  async cdp() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const method = restPos[0];
+    if (!method) die("用法: edge-ctl cdp <tab> <Method> '<json>' | key=val | -f file.json | --stdin");
+    const params = parseJsonOrKvArgs(restPos.slice(1), flags);
+    console.log(JSON.stringify(await rpc('cdp', { tabId, method, params }, 60000), null, 2));
+  },
+};
+
+const fn = cmds[cmd];
+if (!fn) {
+  console.log(`Agent Edge Bridge CLI (v1.4.0) — 用法: edge-ctl <命令> [参数]
+
+标签页参数 <tab> 支持: <tabId> | --active | --url <regex>
+
+生命周期与历史:
+  health [--ensure] | start | stop | restart
+  tabs [--json] | open <url> [--bg] | close <id...> | --blanks
+  activate <tab> | focus <tab> | detach <tab> | --all
+  back <tab> | forward <tab> | reload <tab> [--hard]
+
+无黄条只读 & Snapshot 2.0 (穿透 iframe / Shadow DOM):
+  read <tab> [--sel <css>] [--max N]
+  snapshot <tab> [--viewport] [--root <css>] [--filter <kw>] [--max N] [--json]
+  fetch <tab> <url> [--method POST] [--body "..."]
+  storage <get|set> <tab> [key] [val] [--session] [--values]
+  cookies <tab> [--domain <d>] [--all]
+
+交互与表单:
+  eval <tab> "<js>" | -f <f> | --stdin
+  nav <tab> <url> | wait <tab> --sel|--hidden|--text|--url|--js "<条件>"
+  hover <tab> <x> <y> | hover-ref <tab> <e1> | hover-sel <tab> "<css>"
+  click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> "<css>" | click-text <tab> "<文本>" [--right|--double]
+  fill <tab> "<css>" "<文本>" | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
+  select <tab> "<css>" --value|--label|--index | upload <tab> "<css>" <files...>
+  drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy>
+  dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]
+
+截图 / PDF / 抓包 / 批量:
+  shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale]
+  pdf <tab> [out.pdf] [--landscape] [--ranges "1-2"]
+  net <start|stop|list|body> <tab> [--filter <re>] [--type XHR]
+  console <start|stop|list> <tab> [--level error]
+  batch <steps.json | --stdin>
+  rpc / cdp`);
+  process.exit(1);
+}
+
+fn().then(
+  () => {
+    closeHttpPool();
+    process.exit(0);
+  },
+  (e) => {
+    closeHttpPool();
+    console.error('错误:', e.message);
+    process.exit(1);
+  },
+);

@@ -1,0 +1,543 @@
+// selftest.mjs — 协议与安全回归测试（无需真实浏览器）
+//
+//   node selftest.mjs                # 自动在隔离端口起停测试桥并跑全套 12 项用例
+//   node selftest.mjs <http> <ws>    # 也可针对外部已启动的测试桥运行协议测试
+
+import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { existsSync, rmSync, statSync } from 'node:fs';
+import http from 'node:http';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let fails = 0;
+const ok = (m) => console.log('  \u2713 ' + m);
+const bad = (m) => {
+  console.error('  \u2717 ' + m);
+  fails++;
+};
+const assert = (cond, msg, extra = '') => (cond ? ok(msg + (extra ? ` (${extra})` : '')) : bad(msg + (extra ? `: ${extra}` : '')));
+
+/* --------------------------------------------------------- 帧编解码 */
+
+function frame(opcode, payload, { fin = true, mask = true } = {}) {
+  const p = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+  const head = [(fin ? 0x80 : 0) | opcode];
+  const m = mask ? 0x80 : 0;
+  if (p.length < 126) head.push(m | p.length);
+  else if (p.length < 65536) head.push(m | 126);
+  else head.push(m | 127);
+  const h = Buffer.from(head);
+  let ext = Buffer.alloc(0);
+  if (p.length >= 126 && p.length < 65536) {
+    ext = Buffer.alloc(2);
+    ext.writeUInt16BE(p.length, 0);
+  } else if (p.length >= 65536) {
+    ext = Buffer.alloc(8);
+    ext.writeBigUInt64BE(BigInt(p.length), 0);
+  }
+  if (!mask) return Buffer.concat([h, ext, p]);
+  const key = randomBytes(4);
+  const masked = Buffer.from(p);
+  for (let i = 0; i < masked.length; i++) masked[i] ^= key[i & 3];
+  return Buffer.concat([h, ext, key, masked]);
+}
+
+function makeParser() {
+  const st = { buf: Buffer.alloc(0), frag: [], fragOp: 0 };
+  return (chunk, onFrame) => {
+    st.buf = st.buf.length ? Buffer.concat([st.buf, chunk]) : chunk;
+    for (;;) {
+      const b = st.buf;
+      if (b.length < 2) return;
+      const fin = (b[0] & 0x80) !== 0;
+      const opcode = b[0] & 0x0f;
+      const masked = (b[1] & 0x80) !== 0;
+      let len = b[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (b.length < off + 2) return;
+        len = b.readUInt16BE(off);
+        off += 2;
+      } else if (len === 127) {
+        if (b.length < off + 8) return;
+        len = Number(b.readBigUInt64BE(off));
+        off += 8;
+      }
+      let key = null;
+      if (masked) {
+        if (b.length < off + 4) return;
+        key = b.subarray(off, off + 4);
+        off += 4;
+      }
+      if (b.length < off + len) return;
+      const payload = Buffer.from(b.subarray(off, off + len));
+      if (key) for (let i = 0; i < payload.length; i++) payload[i] ^= key[i & 3];
+      st.buf = b.subarray(off + len);
+
+      if (opcode === 0x0) {
+        st.frag.push(payload);
+        if (!fin) continue;
+        const full = Buffer.concat(st.frag);
+        const op = st.fragOp;
+        st.frag = [];
+        st.fragOp = 0;
+        onFrame({ opcode: op, payload: full });
+        continue;
+      }
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (!fin) {
+          st.fragOp = opcode;
+          st.frag = [payload];
+          continue;
+        }
+        onFrame({ opcode, payload });
+        continue;
+      }
+      onFrame({ opcode, payload });
+    }
+  };
+}
+
+function httpReq(port, method, path, { headers = {}, body = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method,
+        agent: false,
+        headers: {
+          ...(payload ? { 'content-length': payload.length } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
+  const key = randomBytes(16).toString('base64');
+  const sock = connect(wsPort, '127.0.0.1');
+  const parse = makeParser();
+  const inbox = [];
+  let onMsgHandler = null;
+
+  const head = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('WS 连接超时')), 6000);
+    sock.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    sock.on('connect', () => {
+      const lines = [
+        `GET ${path} HTTP/1.1`,
+        `Host: 127.0.0.1:${wsPort}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Key: ${key}`,
+        'Sec-WebSocket-Version: 13',
+      ];
+      if (origin != null) lines.push(`Origin: ${origin}`);
+      lines.push('', '');
+      sock.write(lines.join('\r\n'));
+    });
+
+    const onFirst = (chunk) => {
+      const s = chunk.toString('latin1');
+      const idx = s.indexOf('\r\n\r\n');
+      if (idx < 0) return;
+      sock.removeListener('data', onFirst);
+      clearTimeout(timer);
+      const h = s.slice(0, idx);
+      if (/^HTTP\/1\.1 101/.test(h)) {
+        const dispatch = (f) => {
+          inbox.push(f);
+          if (onMsgHandler) onMsgHandler(f);
+        };
+        sock.on('data', (c) => parse(c, dispatch));
+        const rest = chunk.subarray(idx + 4);
+        if (rest.length) parse(rest, dispatch);
+      }
+      resolve({ head: h, key });
+    };
+    sock.on('data', onFirst);
+  });
+
+  return {
+    sock,
+    inbox,
+    head: head.head,
+    expectedAccept: createHash('sha1').update(head.key + GUID).digest('base64'),
+    setOnFrame(fn) {
+      onMsgHandler = fn;
+    },
+    sendJson(o) {
+      sock.write(frame(0x1, JSON.stringify(o)));
+    },
+  };
+}
+
+function attachFakeExtHandler(client, label = 'default') {
+  client.setOnFrame((f) => {
+    if (f.opcode !== 0x1) return;
+    let msg;
+    try {
+      msg = JSON.parse(f.payload.toString());
+    } catch {
+      return;
+    }
+    if (msg.type === 'ping') {
+      client.sendJson({ type: 'pong', t: Date.now() });
+      return;
+    }
+    if (!msg.method) return;
+    if (msg.method === 'no.such.method') {
+      client.sendJson({ id: msg.id, ok: false, error: 'unknown method: ' + msg.method });
+    } else if (msg.method === 'hang.forever') {
+      // 故意不回复，用于测试断连立刻失败
+    } else if (msg.method === 'whoami') {
+      client.sendJson({ id: msg.id, ok: true, result: { who: label } });
+    } else if (msg.method === 'echo.len') {
+      const s = String(msg.params?.data || '');
+      client.sendJson({ id: msg.id, ok: true, result: { len: s.length, head: s.slice(0, 8), tail: s.slice(-8) } });
+    } else {
+      client.sendJson({ id: msg.id, ok: true, result: [{ id: 1, url: 'https://selftest.local/' }] });
+    }
+  });
+}
+
+async function spawnBridge(wsPort, httpPort, extraArgs = [], extraEnv = {}) {
+  const child = spawn(process.execPath, [join(HERE, 'bridge.mjs'), '--port', String(wsPort), '--http', String(httpPort), '--no-pid', ...extraArgs], {
+    cwd: HERE,
+    env: { ...process.env, ...extraEnv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let logs = '';
+  child.stdout.on('data', (d) => (logs += d.toString()));
+  child.stderr.on('data', (d) => (logs += d.toString()));
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await httpReq(httpPort, 'GET', '/health');
+      if (r.status === 200) return { child, getLogs: () => logs };
+    } catch {
+      /* wait */
+    }
+    await sleep(100);
+  }
+  child.kill('SIGKILL');
+  throw new Error(`测试桥启动失败:\n${logs}`);
+}
+
+/* --------------------------------------------------------------- 主测试 */
+
+const extHttp = process.argv[2] ? Number(process.argv[2]) : null;
+const extWs = process.argv[3] ? Number(process.argv[3]) : null;
+
+const strictBridge = extHttp ? null : await spawnBridge(19225, 19226);
+const mainBridge = extHttp ? null : await spawnBridge(19223, 19224);
+
+try {
+  const HTTP_PORT = extHttp || 19224;
+  const WS_PORT = extWs || 19223;
+
+  if (strictBridge) {
+    console.log('\n[1] 严格安全校验测试');
+    const rNoOrigin = await wsHandshake(19225);
+    assert(/^HTTP\/1\.1 403/.test(rNoOrigin.head), 'WS 拒绝无 Origin 连接', rNoOrigin.head.split('\r\n')[0]);
+    rNoOrigin.sock.destroy();
+
+    const rEvilOrigin = await wsHandshake(19225, { origin: 'https://evil.example' });
+    assert(/^HTTP\/1\.1 403/.test(rEvilOrigin.head), 'WS 拒绝网页 Origin 连接', rEvilOrigin.head.split('\r\n')[0]);
+    rEvilOrigin.sock.destroy();
+
+    const rExtOrigin = await wsHandshake(19225, { origin: 'chrome-extension://testext123' });
+    assert(/^HTTP\/1\.1 101/.test(rExtOrigin.head), 'WS 放行 chrome-extension:// Origin');
+    rExtOrigin.sock.destroy();
+
+    const httpEvilOrigin = await httpReq(19226, 'POST', '/rpc', {
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      body: { method: 'tabs.list' },
+    });
+    assert(httpEvilOrigin.status === 403, 'HTTP 拒绝网页 Origin 跨站请求', `status=${httpEvilOrigin.status}`);
+
+    const httpBadCt = await httpReq(19226, 'POST', '/rpc', {
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ method: 'tabs.list' }),
+    });
+    assert(httpBadCt.status === 415, 'HTTP /rpc 拒绝 text/plain 防 no-cors 简单请求', `status=${httpBadCt.status}`);
+
+    const httpBadHost = await httpReq(19226, 'GET', '/health', {
+      headers: { host: 'evil.example:19226' },
+    });
+    assert(httpBadHost.status === 403, 'HTTP 拒绝伪造 Host 防 DNS Rebinding', `status=${httpBadHost.status}`);
+  }
+
+  console.log('\n[2] 协议往返与生命周期测试');
+  const c1 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://selftest' });
+  attachFakeExtHandler(c1);
+  assert(/^HTTP\/1\.1 101/.test(c1.head), 'WS 握手 101');
+  assert(c1.head.includes(c1.expectedAccept), 'Sec-WebSocket-Accept 正确');
+
+  c1.sendJson({ type: 'hello', version: '1.2.0-selftest', clientId: 'test1', ua: 'selftest' });
+  await sleep(150);
+
+  let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(h.extensionConnected === true && h.version === '1.4.0', 'health 在线且版本为 1.4.0');
+
+  const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '') =>
+    JSON.parse(
+      (
+        await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json' },
+          body: { method, params, timeoutMs, waitConnectMs, ...(clientId ? { clientId } : {}) },
+        })
+      ).text,
+    );
+
+  const r1 = await rpcCall('tabs.list');
+  assert(r1.ok && Array.isArray(r1.result) && r1.result[0]?.url === 'https://selftest.local/', 'RPC 往返正确');
+
+  const r2 = await rpcCall('no.such.method');
+  assert(r2.ok === false && /unknown method/.test(r2.error || ''), 'ok:false 错误透传正确');
+
+  const beforePong = c1.inbox.filter((f) => f.opcode === 0xa).length;
+  c1.sock.write(frame(0x9, 'hi'));
+  await sleep(150);
+  const afterPong = c1.inbox.filter((f) => f.opcode === 0xa).length;
+  assert(afterPong > beforePong, 'WS ping -> pong');
+
+  // 分片帧拼装
+  const fragPayload = JSON.stringify({ type: 'hello', ua: 'fragtest', version: 'frag' });
+  const bufFrag = Buffer.from(fragPayload, 'utf8');
+  const half = Math.floor(bufFrag.length / 2);
+  c1.sock.write(frame(0x1, bufFrag.subarray(0, half), { fin: false }));
+  c1.sock.write(frame(0x0, bufFrag.subarray(half), { fin: true }));
+  await sleep(150);
+  h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(h.extension && h.extension.ua === 'fragtest', '分片帧拼装正确');
+
+  // 70KB 超长帧
+  const big = 'x'.repeat(70000);
+  c1.sendJson({ type: 'hello', ua: 'big:' + big.length, version: 'big', pad: big });
+  await sleep(250);
+  h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(h.extension && String(h.extension.ua || '').startsWith('big:70000'), '70KB 超长帧（64位长度）解析正常');
+
+  // 2MB 掩码大帧往返（验证 O(N) 分块队列 + 32位 >>> 0 XOR 字节级完整性）
+  const big2m = 'ABCD1234'.repeat(262144); // 2,097,152 bytes
+  const rBig = await rpcCall('echo.len', { data: big2m }, 10000);
+  assert(rBig.ok && rBig.result?.len === 2097152 && rBig.result?.head === 'ABCD1234' && rBig.result?.tail === 'ABCD1234', '2MB 掩码大帧往返完整性校验通过');
+
+  // 优雅 OP.CLOSE 帧：挂起中的 RPC 应立刻失败
+  const tClose0 = Date.now();
+  const pendingPromise = rpcCall('hang.forever', {}, 15000);
+  await sleep(100);
+  c1.sock.write(frame(0x8, Buffer.alloc(0)));
+  const rGraceful = await pendingPromise;
+  const dtGraceful = Date.now() - tClose0;
+  assert(rGraceful.ok === false && dtGraceful < 1500, 'OP.CLOSE 优雅断开后在飞 RPC 立即失败', `${dtGraceful}ms`);
+
+  await sleep(100);
+  h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(h.extensionConnected === false, 'OP.CLOSE 后 health 立刻变为 disconnected');
+  c1.sock.destroy();
+
+  // waitConnectMs：先发 RPC，300ms 后扩展连上
+  const waitRpcPromise = rpcCall('tabs.list', {}, 5000, 3000);
+  await sleep(300);
+  const c2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://selftest' });
+  attachFakeExtHandler(c2);
+  c2.sendJson({ type: 'hello', version: '1.2.0-selftest', clientId: 'test2', ua: 'selftest2' });
+  const rWait = await waitRpcPromise;
+  assert(rWait.ok === true && rWait.result[0]?.url === 'https://selftest.local/', 'waitConnectMs 等扩展重连后自动完成 RPC');
+
+  // 暴力 destroy 断开也立即失败
+  const tKill0 = Date.now();
+  const pHang2 = rpcCall('hang.forever', {}, 15000);
+  await sleep(100);
+  c2.sock.destroy();
+  const rKill = await pHang2;
+  const dtKill = Date.now() - tKill0;
+  assert(rKill.ok === false && dtKill < 1500, '暴力 destroy 断开后在飞 RPC 立即失败', `${dtKill}ms`);
+
+  console.log('\n[3] 边界加固回归测试（多 Profile 零震荡主备切换 + 日志轮转）');
+  const p1 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://profile-a' });
+  attachFakeExtHandler(p1, 'profA');
+  p1.sendJson({ type: 'hello', version: '1.2.1-test', clientId: 'profA', ua: 'edgeA' });
+  await sleep(120);
+
+  const p2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://profile-b' });
+  attachFakeExtHandler(p2, 'profB');
+  p2.sendJson({ type: 'hello', version: '1.2.1-test', clientId: 'profB', ua: 'edgeB' });
+  await sleep(250);
+
+  const hMulti = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(hMulti.extensionCount === 2 && hMulti.multiProfileDetected === true, '双 Profile 共存零互踢 (extensionCount=2)');
+
+  const whoDefault = await rpcCall('whoami');
+  const whoB = await rpcCall('whoami', {}, 5000, 0, 'profB');
+  assert(whoDefault.result?.who === 'profA' && whoB.result?.who === 'profB', '默认走主连接 profA，可按 clientId 路由到 profB');
+
+  // 关闭主连接 p1 -> 备连接 p2 秒级晋升为主连接
+  p1.sock.write(frame(0x8, Buffer.alloc(0)));
+  await sleep(150);
+  p1.sock.destroy();
+
+  const hAfterFailover = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  const whoAfter = await rpcCall('whoami');
+  assert(
+    hAfterFailover.extensionConnected === true && hAfterFailover.extensionCount === 1 && !hAfterFailover.multiProfileDetected && whoAfter.result?.who === 'profB',
+    '主连接断开后备用 profB 秒级晋升为主连接',
+  );
+  p2.sock.destroy();
+  await sleep(100);
+
+  // 日志轮转测试（阈值 400B）
+  const tmpLog = join(tmpdir(), `edge-bridge-rot-${Date.now()}.log`);
+  let rotBridge = null;
+  try {
+    rotBridge = await spawnBridge(19227, 19228, ['--log', tmpLog, '--max-log-bytes', '400']);
+    for (let i = 0; i < 6; i++) {
+      const c = await wsHandshake(19227, { origin: 'chrome-extension://rot' });
+      c.sendJson({ type: 'hello', version: '1.2.1', clientId: 'rot' + i, ua: 'rotation-test-' + 'x'.repeat(40) });
+      await sleep(40);
+      c.sock.destroy();
+    }
+    await sleep(150);
+    const hasBackup = existsSync(`${tmpLog}.1`);
+    const curSize = existsSync(tmpLog) ? statSync(tmpLog).size : 0;
+    assert(hasBackup && curSize < 1200, '日志超阈值自动轮转为 .1 且当前日志体积受控', `cur=${curSize}B`);
+  } finally {
+    if (rotBridge) rotBridge.child.kill('SIGKILL');
+    for (const f of [tmpLog, `${tmpLog}.1`, `${tmpLog}.err`, `${tmpLog}.err.1`]) {
+      try {
+        rmSync(f, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  console.log('\n[4] HTTP Keep-Alive 连接复用与池化测试');
+  const kaExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://keepalive-test' });
+  attachFakeExtHandler(kaExt, 'ka');
+  kaExt.sendJson({ type: 'hello', version: '1.3.1', clientId: 'ka', ua: 'keepalive-test' });
+  await sleep(100);
+
+  const kaHdrRes = await httpReq(HTTP_PORT, 'GET', '/health');
+  const kaBefore = JSON.parse(kaHdrRes.text);
+  assert(
+    String(kaHdrRes.headers['keep-alive'] || '').includes('timeout=65'),
+    'HTTP 响应包含 keep-alive: timeout=65',
+    String(kaHdrRes.headers['keep-alive'] || ''),
+  );
+
+  // 通过子进程加载 client.mjs（指向测试端口）跑 30 次顺序 + 10 次并发 RPC，验证连接复用
+  const clientUrl = new URL('./client.mjs', import.meta.url).href;
+  const kaChildOut = await new Promise((resolve, reject) => {
+    const script = `
+      import { rpc, closeHttpPool } from ${JSON.stringify(clientUrl)};
+      for (let i = 0; i < 30; i++) await rpc('tabs.list');
+      await Promise.all(Array.from({ length: 10 }, () => rpc('tabs.list')));
+      closeHttpPool();
+      console.log('OK_40');
+    `;
+    const ch = spawn(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: HERE,
+      env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}` },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    ch.stdout.on('data', (d) => (out += d.toString()));
+    ch.stderr.on('data', (d) => (err += d.toString()));
+    ch.on('exit', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(err || `exit ${code}`))));
+  });
+  const kaAfter = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  const dReqs = (kaAfter.httpRequests || 0) - (kaBefore.httpRequests || 0);
+  const dConns = (kaAfter.httpConnections || 0) - (kaBefore.httpConnections || 0);
+  assert(
+    kaChildOut === 'OK_40' && dReqs >= 41 && dConns <= 10,
+    'client.mjs Keep-Alive 池复用 TCP 连接完成 40 次顺序+并发 RPC',
+    `dReqs=${dReqs}, dConns=${dConns}`,
+  );
+  kaExt.sock.destroy();
+  await sleep(80);
+
+  console.log('\n[5] 安全鉴权与健壮性测试 (v1.4.0)');
+  const hObs = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(
+    typeof hObs.memoryRssMB === 'number' &&
+      typeof hObs.pendingRpcs === 'number' &&
+      typeof hObs.rpcCount === 'number' &&
+      typeof hObs.httpConnections === 'number' &&
+      typeof hObs.httpRequests === 'number',
+    'health 暴露资源与观测指标',
+    `rss=${hObs.memoryRssMB}MB, rpcs=${hObs.rpcCount}`,
+  );
+
+  let tokBridge = null;
+  try {
+    tokBridge = await spawnBridge(19229, 19230, [], { BRIDGE_TOKEN: 'test-secret-140' });
+
+    const wsNoTok = await wsHandshake(19229, { origin: 'chrome-extension://toktest' });
+    assert(/^HTTP\/1\.1 403/.test(wsNoTok.head), 'Token 模式 WS 无 token 被拒绝 (403)');
+    wsNoTok.sock.destroy();
+
+    const wsOkTok = await wsHandshake(19229, { origin: 'chrome-extension://toktest', path: '/?token=test-secret-140' });
+    attachFakeExtHandler(wsOkTok, 'tok');
+    wsOkTok.sendJson({ type: 'hello', version: '1.4.0', clientId: 'tok', ua: 'toktest' });
+    assert(/^HTTP\/1\.1 101/.test(wsOkTok.head), 'Token 模式 WS 带 ?token= 放行 (101)');
+    await sleep(100);
+
+    const tabsNoTok = await httpReq(19230, 'GET', '/tabs');
+    const shotNoTok = await httpReq(19230, 'GET', '/shot?tabId=1');
+    const rpcNoTok = await httpReq(19230, 'POST', '/rpc', { headers: { 'content-type': 'application/json' }, body: { method: 'tabs.list' } });
+    const sdNoTok = await httpReq(19230, 'POST', '/shutdown', { headers: { 'content-type': 'application/json' }, body: {} });
+    assert(
+      tabsNoTok.status === 401 && shotNoTok.status === 401 && rpcNoTok.status === 401 && sdNoTok.status === 401,
+      'Token 模式 /tabs /shot /rpc /shutdown 全端点未鉴权返回 401',
+    );
+
+    const tabsOk = await httpReq(19230, 'GET', '/tabs', { headers: { authorization: 'Bearer test-secret-140' } });
+    const rpcOk = await httpReq(19230, 'POST', '/rpc', {
+      headers: { authorization: 'Bearer test-secret-140', 'content-type': 'application/json' },
+      body: { method: 'tabs.list' },
+    });
+    assert(tabsOk.status === 200 && rpcOk.status === 200, 'Token 模式 Bearer 鉴权访问 /tabs 与 /rpc 返回 200');
+    wsOkTok.sock.destroy();
+  } finally {
+    if (tokBridge) tokBridge.child.kill('SIGKILL');
+  }
+
+  if (mainBridge) {
+    const sd = await httpReq(HTTP_PORT, 'POST', '/shutdown', {
+      headers: { 'content-type': 'application/json' },
+      body: {},
+    });
+    assert(sd.status === 200, 'POST /shutdown 返回 200');
+  }
+} finally {
+  if (strictBridge) strictBridge.child.kill('SIGKILL');
+  if (mainBridge) mainBridge.child.kill('SIGKILL');
+}
+
+console.log(fails ? `\n✗ 自检失败：${fails} 项` : '\n✓ 全部自检通过');
+process.exit(fails ? 1 : 0);

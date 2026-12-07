@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0; padding: 14px 16px; width: 310px;
+      font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    }
+    h1 { font-size: 13px; margin: 0 0 10px; letter-spacing: .02em; }
+    .row { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; }
+    .k { opacity: .6; white-space: nowrap; }
+    .v { font-variant-numeric: tabular-nums; text-align: right; word-break: break-all; }
+    .ok { color: #128a3d; font-weight: 600; }
+    .bad { color: #c22b2b; font-weight: 600; }
+    .err { margin-top: 8px; padding: 7px 9px; border-radius: 6px; background: #c22b2b14; color: #c22b2b; font-size: 12px; }
+    .hint { margin-top: 10px; font-size: 12px; opacity: .65; line-height: 1.5; }
+    code { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; }
+    .btns { margin-top: 10px; display: flex; gap: 8px; }
+    button {
+      flex: 1; padding: 6px 8px; border-radius: 6px; cursor: pointer;
+      border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+      background: color-mix(in srgb, currentColor 8%, transparent);
+      font: inherit; color: inherit; font-size: 12.5px;
+    }
+    button:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
+    details { margin-top: 10px; font-size: 12px; }
+    summary { cursor: pointer; opacity: .75; user-select: none; }
+    .ws-edit { margin-top: 6px; display: flex; gap: 6px; }
+    input[type="text"] {
+      flex: 1; padding: 4px 6px; border-radius: 5px; font: 12px Consolas, monospace;
+      border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+      background: transparent; color: inherit;
+    }
+    .ws-edit button { flex: 0 0 auto; padding: 4px 10px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Agent Edge Bridge</h1>
+  <div class="row"><span class="k">状态</span><span class="v" id="state">…</span></div>
+  <div class="row"><span class="k">桥地址</span><span class="v" id="ws">…</span></div>
+  <div class="row"><span class="k">扩展版本</span><span class="v" id="ver">…</span></div>
+  <div class="row"><span class="k">已 attach</span><span class="v" id="att">…</span></div>
+  <div id="err" class="err" hidden></div>
+  <div class="btns">
+    <button id="reconnect">重新连接</button>
+    <button id="detachAll">断开调试条</button>
+  </div>
+  <details>
+    <summary>修改桥地址</summary>
+    <div class="ws-edit">
+      <input id="wsInput" type="text" placeholder="ws://127.0.0.1:9223">
+      <button id="saveWs">保存</button>
+    </div>
+  </details>
+  <div class="hint">CLI <code>edge-ctl tabs</code> 会自动拉起本地桥；也可运行 <code>start-bridge.ps1</code> / <code>start-bridge.sh</code>。</div>
+  <script src="popup.js"></script>
+</body>
+</html>
