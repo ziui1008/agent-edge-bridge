@@ -68,7 +68,7 @@ function notify(method, params = {}) {
 try {
   console.log('\n[MCP Stdio E2E]');
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
-  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.4\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.4.x');
+  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.5\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.5.x');
   notify('notifications/initialized', {});
 
   const list = await request('tools/list', {});
@@ -89,6 +89,14 @@ try {
   const statusRes = await request('tools/call', { name: 'edge_rpc', arguments: { method: 'status.get', params: {} } });
   const status = JSON.parse(statusRes.result?.content?.[0]?.text || '{}');
   assert(!statusRes.result?.isError && Array.isArray(status.attachedTabs) && status.attachedTabs.length === 0, 'MCP edge_read 全程零黄条 (attachedTabs=[])');
+
+  const claimRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'claim', tab: 'active', label: 'mcp-selftest' } });
+  const claim = JSON.parse(claimRes.result?.content?.[0]?.text || '{}');
+  const leasesRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'leases' } });
+  const leases = JSON.parse(leasesRes.result?.content?.[0]?.text || '{}');
+  const relRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'release' } });
+  const rel = JSON.parse(relRes.result?.content?.[0]?.text || '{}');
+  assert(!claimRes.result?.isError && claim.claimed && leases.count >= 1 && !relRes.result?.isError && rel.count >= 1, 'edge_tabs claim/leases/release 闭环正常');
 
   child.stdin.end();
   const exitCode = await new Promise((resolve, reject) => {

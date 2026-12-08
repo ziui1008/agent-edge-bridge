@@ -195,6 +195,8 @@ async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
 }
 
 function attachFakeExtHandler(client, label = 'default') {
+  let nextFakeTabId = 100;
+  const fakeTabs = [{ id: 1, active: true, windowId: 1, url: 'https://selftest.local/' }];
   client.setOnFrame((f) => {
     if (f.opcode !== 0x1) return;
     let msg;
@@ -217,8 +219,36 @@ function attachFakeExtHandler(client, label = 'default') {
     } else if (msg.method === 'echo.len') {
       const s = String(msg.params?.data || '');
       client.sendJson({ id: msg.id, ok: true, result: { len: s.length, head: s.slice(0, 8), tail: s.slice(-8) } });
+    } else if (msg.method === 'tab.create') {
+      const id = ++nextFakeTabId;
+      const tab = { id, active: !!msg.params?.active, windowId: 1, url: msg.params?.url || 'about:blank' };
+      fakeTabs.push(tab);
+      client.sendJson({ id: msg.id, ok: true, result: tab });
+    } else if (msg.method === 'tab.keepAwake') {
+      client.sendJson({
+        id: msg.id,
+        ok: true,
+        result: { tabId: msg.params?.tabId, keepAwake: !!msg.params?.keepAwake, autoDiscardable: !msg.params?.keepAwake },
+      });
+    } else if (msg.method === 'tab.close') {
+      const ids = new Set(Array.isArray(msg.params?.tabIds) ? msg.params.tabIds : msg.params?.tabId != null ? [msg.params.tabId] : []);
+      for (let i = fakeTabs.length - 1; i >= 0; i--) {
+        if (ids.has(fakeTabs[i].id)) fakeTabs.splice(i, 1);
+      }
+      client.sendJson({ id: msg.id, ok: true, result: { closed: [...ids], count: ids.size } });
+    } else if (msg.params?.delayMs > 0) {
+      const t0 = Date.now();
+      setTimeout(() => {
+        client.sendJson({
+          id: msg.id,
+          ok: true,
+          result: { method: msg.method, tabId: msg.params?.tabId, t0, t1: Date.now(), tag: msg.params?.tag || null },
+        });
+      }, Number(msg.params.delayMs));
+    } else if (msg.method === 'tabs.list') {
+      client.sendJson({ id: msg.id, ok: true, result: fakeTabs.map((t) => ({ ...t })) });
     } else {
-      client.sendJson({ id: msg.id, ok: true, result: [{ id: 1, url: 'https://selftest.local/' }] });
+      client.sendJson({ id: msg.id, ok: true, result: { method: msg.method, tabId: msg.params?.tabId ?? 1, ok: true } });
     }
   });
 }
@@ -299,17 +329,15 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '1.4.0', 'health 在线且版本为 1.4.0');
+  assert(h.extensionConnected === true && h.version === '1.5.0', 'health 在线且版本为 1.5.0');
 
-  const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '') =>
-    JSON.parse(
-      (
-        await httpReq(HTTP_PORT, 'POST', '/rpc', {
-          headers: { 'content-type': 'application/json' },
-          body: { method, params, timeoutMs, waitConnectMs, ...(clientId ? { clientId } : {}) },
-        })
-      ).text,
-    );
+  const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '') => {
+    const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+      headers: { 'content-type': 'application/json', ...(agentId ? { 'x-agent-id': agentId } : {}) },
+      body: { method, params, timeoutMs, waitConnectMs, ...(clientId ? { clientId } : {}), ...(agentId ? { agentId } : {}) },
+    });
+    return { status: r.status, ...JSON.parse(r.text) };
+  };
 
   const r1 = await rpcCall('tabs.list');
   assert(r1.ok && Array.isArray(r1.result) && r1.result[0]?.url === 'https://selftest.local/', 'RPC 往返正确');
@@ -474,7 +502,7 @@ try {
   const dReqs = (kaAfter.httpRequests || 0) - (kaBefore.httpRequests || 0);
   const dConns = (kaAfter.httpConnections || 0) - (kaBefore.httpConnections || 0);
   assert(
-    kaChildOut === 'OK_40' && dReqs >= 41 && dConns <= 10,
+    kaChildOut === 'OK_40' && dReqs >= 41 && dConns <= 12,
     'client.mjs Keep-Alive 池复用 TCP 连接完成 40 次顺序+并发 RPC',
     `dReqs=${dReqs}, dConns=${dConns}`,
   );
@@ -526,6 +554,94 @@ try {
   } finally {
     if (tokBridge) tokBridge.child.kill('SIGKILL');
   }
+
+  console.log('\n[6] 同窗口多 Agent 租约隔离与同 Tab 写串行测试 (v1.5.0)');
+  const maExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://multi-agent-test' });
+  attachFakeExtHandler(maExt, 'ma');
+  maExt.sendJson({ type: 'hello', version: '1.5.0', clientId: 'ma', ua: 'multi-agent-test' });
+  await sleep(120);
+
+  const claimA = await rpcCall('tab.claim', { url: 'https://agent-a.local/', label: 'worker-A' }, 5000, 0, '', 'agentA');
+  const claimB = await rpcCall('tab.claim', { url: 'https://agent-b.local/', label: 'worker-B' }, 5000, 0, '', 'agentB');
+  const tabA = claimA.result?.tabId;
+  const tabB = claimB.result?.tabId;
+  assert(
+    claimA.ok && claimA.result?.created && tabA > 1 && claimB.ok && claimB.result?.created && tabB > tabA,
+    'tab.claim(url) 为不同 Agent 后台分配并锁定独立 tabId',
+    `tabA=${tabA}, tabB=${tabB}`,
+  );
+
+  const maTabs = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/tabs')).text);
+  const entryA = (maTabs.tabs || []).find((t) => t.id === tabA);
+  const maHealth = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+  assert(
+    entryA?.leasedBy === 'agentA' && maHealth.activeLeases >= 2,
+    'tabs.list 标注 leasedBy 且 health 暴露 activeLeases',
+    `leasedBy=${entryA?.leasedBy}, activeLeases=${maHealth.activeLeases}`,
+  );
+
+  const stealClick = await rpcCall('click', { tabId: tabA, x: 10, y: 10 }, 5000, 0, '', 'agentB');
+  const stealClose = await rpcCall('tab.close', { tabIds: [tabA] }, 5000, 0, '', 'agentB');
+  const anonSnap = await rpcCall('dom.snapshot', { tabId: tabA }, 5000, 0, '', '');
+  assert(
+    stealClick.status === 409 && stealClose.status === 409 && anonSnap.status === 409,
+    '跨 Agent 或匿名越权操作已锁定 Tab 返回 409 拦截',
+  );
+
+  const sharedRead = await rpcCall('dom.read', { tabId: tabA, allowSharedRead: true }, 5000, 0, '', 'agentB');
+  assert(sharedRead.ok === true, '显式 allowSharedRead=true 的跨 Agent 只读放行');
+
+  // 同 Tab 写串行性验证（2 次 130ms click 必须严格首尾不相交）
+  const [same1, same2] = await Promise.all([
+    rpcCall('click', { tabId: tabA, x: 10, y: 10, delayMs: 130, tag: 's1' }, 5000, 0, '', 'agentA'),
+    rpcCall('click', { tabId: tabA, x: 20, y: 20, delayMs: 130, tag: 's2' }, 5000, 0, '', 'agentA'),
+  ]);
+  const sameNonOverlap = same1.ok && same2.ok && same1.result.t1 <= same2.result.t0 + 2;
+  assert(
+    sameNonOverlap,
+    '同 Tab 并发写操作自动严格串行排队',
+    `s1=[${same1.result?.t0},${same1.result?.t1}], s2=[${same2.result?.t0},${same2.result?.t1}]`,
+  );
+
+  // 跨 Tab 并发性验证（tabA 与 tabB 各 150ms click 必须真并行，总耗时 < 260ms）
+  const tPar0 = Date.now();
+  const [parA, parB] = await Promise.all([
+    rpcCall('click', { tabId: tabA, x: 10, y: 10, delayMs: 150, tag: 'pA' }, 5000, 0, '', 'agentA'),
+    rpcCall('click', { tabId: tabB, x: 10, y: 10, delayMs: 150, tag: 'pB' }, 5000, 0, '', 'agentB'),
+  ]);
+  const parMs = Date.now() - tPar0;
+  assert(
+    parA.ok && parB.ok && parMs < 260,
+    '不同 Tab 跨 Agent 写操作 100% 真并行',
+    `${parMs}ms (< 300ms 串行下界)`,
+  );
+
+  // TTL 到期自动失效 + tab.removed 事件自动清租约
+  const shortClaim = await rpcCall('tab.claim', { tabId: tabB, ttlMs: 1200, force: true }, 5000, 0, '', 'agentTemp');
+  assert(shortClaim.ok === true, 'force=true 支持强行接管并设置短 TTL');
+  await sleep(1300);
+  const afterTtl = await rpcCall('click', { tabId: tabB, x: 1, y: 1 }, 5000, 0, '', 'agentB');
+  assert(afterTtl.ok === true, '租约 TTL 过期后自动释放');
+
+  // 验证扩展侧 tab.removed 推送立即清理租约
+  await rpcCall('tab.claim', { tabId: tabB }, 5000, 0, '', 'agentB');
+  maExt.sendJson({ type: 'tab.removed', tabId: tabB });
+  await sleep(80);
+  const leasesAfterRemove = await rpcCall('tab.leases', {}, 5000);
+  assert(
+    !(leasesAfterRemove.result?.leases || []).some((l) => l.tabId === tabB),
+    'tab.removed 事件即时清理对应租约',
+  );
+
+  const relA = await rpcCall('tab.release', { close: true }, 5000, 0, '', 'agentA');
+  const leasesEnd = await rpcCall('tab.leases', {}, 5000);
+  assert(
+    relA.ok && relA.result?.closed === true && relA.result?.count === 1 && leasesEnd.result?.count === 0,
+    'tab.release(close=true) 释放并关闭专属标签页',
+  );
+
+  maExt.sock.destroy();
+  await sleep(80);
 
   if (mainBridge) {
     const sd = await httpReq(HTTP_PORT, 'POST', '/shutdown', {

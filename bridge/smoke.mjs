@@ -1,4 +1,4 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.3.0）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.5.0）
 //
 //   node smoke.mjs [tabId]
 
@@ -11,6 +11,8 @@ import {
   shot,
   clip,
   click,
+  scroll,
+  domClick,
   waitFor,
   rpc,
   detach,
@@ -37,8 +39,8 @@ const check = (name, ok, extra = '') => {
 const main = async () => {
   const h = await ensureReady({ autoStart: true, waitSec: 6 });
   const extVer = h.extension?.version || '?';
-  const extModern = /^1\.[34]\./.test(extVer);
-  check('桥在线', h.ok === true && /^1\.4\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
+  const extModern = /^1\.[345]\./.test(extVer);
+  check('桥在线', h.ok === true && /^1\.5\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
   check('扩展已连接', h.extensionConnected === true, `ext v${extVer}${h.extensionCount > 1 ? ` (共${h.extensionCount}实例)` : ''}`);
 
   const tabs = await listTabs();
@@ -126,6 +128,13 @@ const main = async () => {
 
     const pdfBuf = await printPdf(tabId, { pageRanges: '1' });
     check('Page.printToPDF 导出', pdfBuf.subarray(0, 5).toString('ascii') === '%PDF-', `${Math.round(pdfBuf.length / 1024)}KB`);
+
+    const scr = await scroll(tabId, 20, { mode: 'dom' });
+    await scroll(tabId, -20, { mode: 'dom' });
+    check('dom 模式安全滚动', scr && scr.scrolled === true && scr.via === 'dom');
+
+    const dc = await domClick(tabId, 'body');
+    check('domClick 零黄条点击', dc && dc.clicked === true && dc.via === 'dom');
   } else {
     log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.3.0 全部新特性。');
   }

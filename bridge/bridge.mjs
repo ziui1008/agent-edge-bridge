@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.4.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.5.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
-//   - 安全防线：Host 校验 + 跨站 Origin 拦截 + POST /rpc 强制 application/json
+//   - 安全防线：Host 校验 + 跨站 Origin 拦截 + POST /rpc 强制 application/json + Token 可选鉴权
+//   - 同窗口多 Agent 支持：Tab 独占租约 (tab.claim/renew/release/leases) + 按 tabId 隔离的写操作串行队列
 //   - 多 Edge Profile 主备连接注册表（零震荡不互踢，主连接断开秒级切备）
 //   - 45s 服务端主动心跳看门狗（加速清理休眠/半开连接）
 //   - 1 MB 日志自动轮转（bridge.log -> bridge.log.1）
@@ -30,9 +31,11 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const STALE_MS = 45_000; // 扩展每 15-20s 发 ping；45s 无任何消息视为半开/休眠断开
+const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;
+const MAX_LEASE_TTL_MS = 24 * 60 * 60 * 1000;
 
 /* -------------------------------------------------------------- 日志与轮转 */
 
@@ -119,6 +122,16 @@ const connectWaiters = [];
 let nextId = 1;
 let rpcCount = 0;
 let rpcErrorCount = 0;
+
+const tabLeases = new Map(); // tabId -> { tabId, agentId, clientId, label, acquiredAt, ttlMs, expiresAt }
+const tabQueues = new Map(); // tabId -> Promise
+const SHARED_READ_METHODS = new Set(['dom.read', 'page.fetch', 'storage.get', 'cookies.get', 'net.list', 'console.list', 'dialog.status']);
+const SERIALIZED_METHODS = new Set([
+  'click', 'hover', 'drag', 'type', 'press', 'keys', 'scroll', 'nav', 'nav.history', 'file.upload',
+  'dom.snapshot', 'dom.unmark', 'dom.resolveRef', 'dom.locate', 'dom.locateText', 'dom.fillPrep',
+  'dom.select', 'dom.click', 'screenshot', 'page.pdf', 'storage.set', 'dialog.config', 'dialog.handle',
+  'tab.activate', 'tab.attach', 'tab.detach', 'tab.close', 'tab.keepAwake',
+]);
 
 function isEntryAlive(entry) {
   if (!entry || entry.conn.closed) return false;
@@ -229,6 +242,7 @@ async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, t
 
 const watchdog = setInterval(() => {
   const now = Date.now();
+  pruneExpiredLeases(now);
   for (const entry of [...clients.values()]) {
     const idle = now - entry.lastSeen;
     if (idle >= STALE_MS) {
@@ -336,6 +350,14 @@ const ws = createWsServer({
         return;
       }
       if (msg.type === 'pong') return;
+      if (msg.type === 'tab.removed') {
+        const tid = Number(msg.tabId);
+        if (Number.isFinite(tid) && tid > 0) {
+          tabLeases.delete(tid);
+          tabQueues.delete(tid);
+        }
+        return;
+      }
 
       const p = msg.id != null && pending.get(msg.id);
       if (!p) return;
@@ -395,6 +417,258 @@ class HttpError extends Error {
   }
 }
 
+/* ------------------------------------------------- 多 Agent 租约与同 Tab 串行队列 */
+
+function pruneExpiredLeases(now = Date.now()) {
+  for (const [id, lease] of tabLeases) {
+    if (lease.expiresAt <= now) tabLeases.delete(id);
+  }
+}
+
+function formatLease(lease, now = Date.now()) {
+  return {
+    tabId: lease.tabId,
+    agentId: lease.agentId,
+    clientId: lease.clientId || null,
+    ...(lease.label ? { label: lease.label } : {}),
+    acquiredAt: lease.acquiredAt,
+    ttlMs: lease.ttlMs,
+    expiresInSec: Math.max(0, Math.round((lease.expiresAt - now) / 1000)),
+  };
+}
+
+function annotateAndSyncTabs(tabs, clientIdForSync = '') {
+  const now = Date.now();
+  pruneExpiredLeases(now);
+  if (!Array.isArray(tabs)) return tabs;
+  const liveIds = new Set(tabs.map((t) => Number(t.id)));
+  for (const [id, lease] of tabLeases) {
+    if ((!lease.clientId || !clientIdForSync || lease.clientId === clientIdForSync) && !liveIds.has(id)) {
+      tabLeases.delete(id);
+    }
+  }
+  return tabs.map((t) => {
+    const lease = tabLeases.get(Number(t.id));
+    if (!lease) return t;
+    return {
+      ...t,
+      leasedBy: lease.agentId,
+      ...(lease.label ? { leaseLabel: lease.label } : {}),
+      leaseExpiresInSec: Math.max(0, Math.round((lease.expiresAt - now) / 1000)),
+    };
+  });
+}
+
+function needsTabSerialization(method, params) {
+  if (SERIALIZED_METHODS.has(method)) return true;
+  if (method === 'cdp') {
+    const m = String(params?.method || '');
+    return m.startsWith('Input.') || m === 'Page.navigate' || m === 'Page.captureScreenshot' || m === 'Page.bringToFront' || m === 'Page.printToPDF';
+  }
+  return false;
+}
+
+function enqueueTabOp(tabId, fn) {
+  const id = Number(tabId);
+  if (!Number.isFinite(id) || id <= 0) return fn();
+  const prev = tabQueues.get(id) || Promise.resolve();
+  const run = () => fn();
+  const cur = prev.then(run, run);
+  const cleanup = cur.then(
+    () => {
+      if (tabQueues.get(id) === cleanup) tabQueues.delete(id);
+    },
+    () => {
+      if (tabQueues.get(id) === cleanup) tabQueues.delete(id);
+    },
+  );
+  tabQueues.set(id, cleanup);
+  return cur;
+}
+
+function assertTabAccess(tabId, agentId, method, params) {
+  const id = Number(tabId);
+  if (!Number.isFinite(id) || id <= 0) return;
+  const lease = tabLeases.get(id);
+  if (!lease) return;
+  const now = Date.now();
+  if (lease.expiresAt <= now) {
+    tabLeases.delete(id);
+    return;
+  }
+  if (agentId && lease.agentId === agentId) {
+    lease.expiresAt = now + lease.ttlMs;
+    return;
+  }
+  if (params && params.allowSharedRead === true && SHARED_READ_METHODS.has(method)) {
+    return;
+  }
+  const remSec = Math.max(1, Math.round((lease.expiresAt - now) / 1000));
+  throw new HttpError(
+    409,
+    `Tab ${id} 已被 agent "${lease.agentId}" 独占锁定（当前请求 agent="${agentId || 'anonymous'}"，剩余 ${remSec}s）；请操作自己的 tabId 或先释放租约`,
+  );
+}
+
+async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitConnectMs = 0, clientId = '', agentId = '' } = {}) {
+  if (method === 'tab.leases') {
+    const now = Date.now();
+    pruneExpiredLeases(now);
+    const filterAgent = params.agentId ? String(params.agentId).trim() : '';
+    const list = [];
+    for (const lease of tabLeases.values()) {
+      if (filterAgent && lease.agentId !== filterAgent) continue;
+      list.push(formatLease(lease, now));
+    }
+    return { count: list.length, leases: list };
+  }
+
+  if (method === 'tab.claim') {
+    const now = Date.now();
+    pruneExpiredLeases(now);
+    const owner = String(params.agentId || agentId || '').trim();
+    if (!owner) throw new HttpError(400, 'tab.claim 需要 agentId');
+    const ttlMs = Math.max(1000, Math.min(MAX_LEASE_TTL_MS, Number(params.ttlMs || DEFAULT_LEASE_TTL_MS)));
+
+    if (!pickPrimary() && waitConnectMs > 0) {
+      await waitForExtension(Math.max(0, Math.min(60_000, Number(waitConnectMs) || 0)));
+    }
+    const targetEntry = clientId ? findClientById(clientId) : pickPrimary();
+    const effClientId = targetEntry ? targetEntry.clientId || '' : clientId || '';
+
+    let tabId = null;
+    let created = false;
+    let createdUrl = null;
+    if (params.tabId != null && params.tabId !== 'active' && params.tabId !== '--active') {
+      tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
+    } else if (params.url) {
+      const r = await rpc('tab.create', { url: params.url, active: params.active === true }, timeoutMs, waitConnectMs, clientId);
+      tabId = Number(r && r.id);
+      if (!Number.isFinite(tabId) || tabId <= 0) throw new Error('tab.create 未返回有效 tabId');
+      created = true;
+      createdUrl = (r && r.url) || params.url;
+    } else {
+      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId);
+      const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+      if (!hit || !hit.id) throw new Error('Edge 当前没有任何标签页');
+      tabId = Number(hit.id);
+    }
+
+    const existing = tabLeases.get(tabId);
+    if (existing && existing.agentId !== owner && !params.force) {
+      if (created) {
+        await rpc('tab.close', { tabIds: [tabId] }, 5000, 0, clientId).catch(() => {});
+      }
+      const remSec = Math.max(1, Math.round((existing.expiresAt - now) / 1000));
+      throw new HttpError(409, `Tab ${tabId} 已被 agent "${existing.agentId}" 独占锁定（剩余 ${remSec}s）`);
+    }
+
+    const lease = {
+      tabId,
+      agentId: owner,
+      clientId: effClientId,
+      label: String(params.label || '').slice(0, 80),
+      acquiredAt: now,
+      ttlMs,
+      expiresAt: now + ttlMs,
+    };
+    tabLeases.set(tabId, lease);
+    rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId).catch(() => {});
+    return {
+      claimed: true,
+      created,
+      tabId,
+      ...(createdUrl ? { url: createdUrl } : {}),
+      lease: formatLease(lease, now),
+    };
+  }
+
+  if (method === 'tab.renew') {
+    const now = Date.now();
+    pruneExpiredLeases(now);
+    const owner = String(params.agentId || agentId || '').trim();
+    const tabId = Number(params.tabId);
+    if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, 'tab.renew 需要有效 tabId');
+    const lease = tabLeases.get(tabId);
+    if (!lease) throw new HttpError(404, `Tab ${tabId} 当前无活跃租约`);
+    if (!params.force && lease.agentId !== owner) {
+      throw new HttpError(409, `Tab ${tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 续租`);
+    }
+    if (params.ttlMs != null) {
+      lease.ttlMs = Math.max(1000, Math.min(MAX_LEASE_TTL_MS, Number(params.ttlMs) || lease.ttlMs));
+    }
+    lease.expiresAt = now + lease.ttlMs;
+    return { renewed: true, lease: formatLease(lease, now) };
+  }
+
+  if (method === 'tab.release') {
+    const now = Date.now();
+    pruneExpiredLeases(now);
+    const owner = String(params.agentId || agentId || '').trim();
+    const force = !!params.force;
+    const released = [];
+    if (params.tabId != null && !params.all) {
+      const tabId = Number(params.tabId);
+      if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
+      const lease = tabLeases.get(tabId);
+      if (lease) {
+        if (!force && lease.agentId !== owner) {
+          throw new HttpError(409, `Tab ${tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 释放`);
+        }
+        tabLeases.delete(tabId);
+        released.push(tabId);
+      }
+    } else {
+      if (!owner && !force) throw new HttpError(400, 'tab.release 需要 agentId 或 tabId');
+      for (const [id, lease] of [...tabLeases.entries()]) {
+        if ((force && !owner) || lease.agentId === owner) {
+          tabLeases.delete(id);
+          released.push(id);
+        }
+      }
+    }
+
+    if (params.close === true && released.length > 0) {
+      await rpc('tab.close', { tabIds: released }, 15_000, waitConnectMs, clientId).catch(() => {});
+    } else {
+      for (const id of released) {
+        rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, clientId).catch(() => {});
+      }
+    }
+    return { released, count: released.length, closed: !!params.close && released.length > 0 };
+  }
+
+  if (method === 'tabs.list') {
+    const tabs = await rpc('tabs.list', params, timeoutMs, waitConnectMs, clientId);
+    return annotateAndSyncTabs(tabs, clientId || pickPrimary()?.clientId || '');
+  }
+
+  const effAgent = String(agentId || '').trim();
+  if (method === 'tab.close') {
+    const ids = Array.isArray(params.tabIds)
+      ? params.tabIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+      : params.tabId != null
+        ? [Number(params.tabId)].filter((n) => Number.isFinite(n) && n > 0)
+        : [];
+    for (const id of ids) assertTabAccess(id, effAgent, method, params);
+    const runClose = async () => {
+      const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+      for (const id of ids) tabLeases.delete(id);
+      return res;
+    };
+    return ids.length === 1 ? await enqueueTabOp(ids[0], runClose) : await runClose();
+  }
+
+  if (params && params.tabId !== undefined) {
+    assertTabAccess(params.tabId, effAgent, method, params);
+    if (needsTabSerialization(method, params)) {
+      return await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId));
+    }
+  }
+  return await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+}
+
 async function readBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let total = 0;
@@ -405,6 +679,8 @@ async function readBody(req, maxBytes = MAX_BODY_BYTES) {
     }
     chunks.push(c);
   }
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return chunks[0].toString('utf8');
   return Buffer.concat(chunks).toString('utf8');
 }
 
@@ -473,6 +749,8 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         pendingRpcs: pending.size,
         rpcCount,
         rpcErrors: rpcErrorCount,
+        activeLeases: tabLeases.size,
+        queuedTabs: tabQueues.size,
         memoryRssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
       }, true);
     }
@@ -483,7 +761,8 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       }
       const waitConnectMs = Number(url.searchParams.get('waitConnectMs') || 0);
       const clientId = url.searchParams.get('clientId') || '';
-      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId);
+      const rawTabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId);
+      const tabs = annotateAndSyncTabs(rawTabs, clientId || pickPrimary()?.clientId || '');
       return json(res, 200, { ok: true, tabs });
     }
 
@@ -495,41 +774,34 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       const tabId = tabIdParam === 'active' ? 'active' : Number(tabIdParam);
       if (!tabId) return json(res, 400, { ok: false, error: 'tabId required' });
       const clientId = url.searchParams.get('clientId') || '';
+      const agentId = String(url.searchParams.get('agentId') || req.headers['x-agent-id'] || '').trim();
+      assertTabAccess(tabId, agentId, 'screenshot', {});
+
       const format = url.searchParams.get('format') === 'jpeg' || url.searchParams.get('format') === 'jpg' ? 'jpeg' : 'png';
       const qualityRaw = url.searchParams.get('quality');
       const quality = qualityRaw ? Number(qualityRaw) : undefined;
       const fullPage = url.searchParams.get('fullPage') === '1' || url.searchParams.get('fullPage') === 'true';
       const clip = parseClipParam(url.searchParams.get('clip'));
-      const usePrimer = url.searchParams.get('primer') !== '0';
+      const autoFocus = url.searchParams.get('autoFocus') !== '0';
+      const restoreFocus = url.searchParams.get('restoreFocus') !== '0';
 
-      const captureOnce = (timeoutMs) => {
-        if (clip) {
-          return rpc(
-            'cdp',
-            {
-              tabId,
-              method: 'Page.captureScreenshot',
-              params: {
-                format,
-                ...(quality != null ? { quality } : {}),
-                fromSurface: true,
-                captureBeyondViewport: fullPage,
-                clip,
-              },
-            },
-            timeoutMs,
-            0,
-            clientId,
-          );
-        }
-        return rpc('screenshot', { tabId, format, quality, fullPage }, timeoutMs, 0, clientId);
-      };
-
-      // 智能首枪策略：180ms 内成功出图直接返回，撞上 20s 卡顿才回退第二枪
-      let r = usePrimer ? await captureOnce(180).catch(() => null) : null;
-      if (!r || !r.data) {
-        r = await captureOnce(20_000);
-      }
+      const r = await enqueueTabOp(tabId, () =>
+        rpc(
+          'screenshot',
+          {
+            tabId,
+            format,
+            quality,
+            fullPage,
+            ...(clip ? { clip } : {}),
+            autoFocus,
+            restoreFocus,
+          },
+          25_000,
+          0,
+          clientId,
+        ),
+      );
       const buf = Buffer.from(r.data, 'base64');
       const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
       res.writeHead(200, { 'content-type': mime, 'content-length': buf.length, 'cache-control': 'no-store' });
@@ -552,8 +824,14 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         return json(res, 400, { ok: false, error: 'bad json' });
       }
       const { method, params, timeoutMs, waitConnectMs, clientId } = body;
+      const agentId = String(body.agentId || req.headers['x-agent-id'] || '').trim();
       if (!method) return json(res, 400, { ok: false, error: 'method required' });
-      const result = await rpc(method, params || {}, timeoutMs || 60_000, Number(waitConnectMs || 0), clientId || '');
+      const result = await handleBridgeRpc(method, params || {}, {
+        timeoutMs: timeoutMs || 60_000,
+        waitConnectMs: Number(waitConnectMs || 0),
+        clientId: clientId || '',
+        agentId,
+      });
       return json(res, 200, { ok: true, result });
     }
 

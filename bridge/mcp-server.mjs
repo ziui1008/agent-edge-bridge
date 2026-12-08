@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.4.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.5.0）
 //
 // 仅暴露 7 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc
@@ -27,6 +27,7 @@ import {
   clickRef,
   clickSelector,
   clickText,
+  domClick,
   typeText,
   fill,
   fillRef,
@@ -54,6 +55,10 @@ import {
   storageSet,
   cookiesGet,
   createTabAt,
+  claimTab,
+  releaseTab,
+  listLeases,
+  setDefaultAgentId,
   closeTabs,
   closeBlankTabs,
   detach,
@@ -62,7 +67,9 @@ import {
   waitDom,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '1.4.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '1.5.0' };
+const AGENT_ID = process.env.BRIDGE_AGENT_ID || `mcp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
+setDefaultAgentId(AGENT_ID);
 const HEALTH_CACHE_MS = 30_000;
 let lastReadyAt = 0;
 
@@ -89,13 +96,18 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'health', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all'],
-          description: 'Defaults to "list". Use "detach_all" to remove all yellow debugging bars.',
+          enum: ['list', 'health', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'release', 'leases'],
+          description: 'Defaults to "list". Use "claim"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
         },
         tab: { type: ['string', 'number'], description: 'Target tabId, "active", or "url:<regex>".' },
         tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close".' },
-        url: { type: 'string', description: 'URL for action="open".' },
-        background: { type: 'boolean', description: 'Open tab in background for action="open".' },
+        url: { type: 'string', description: 'URL for action="open" or action="claim".' },
+        background: { type: 'boolean', description: 'Open tab in background (for claim, defaults to true unless explicitly false).' },
+        agentId: { type: 'string', description: 'Optional agent ID override for claim/release/leases (defaults to this MCP process ID).' },
+        ttlMs: { type: 'integer', description: 'Lease TTL in ms for action="claim" (default 600000).' },
+        force: { type: 'boolean', description: 'Force claim or release even if owned by another agent.' },
+        label: { type: 'string', description: 'Optional label stored with the tab lease.' },
+        close: { type: 'boolean', description: 'For action="release", also close the released tab(s).' },
         ignoreCache: { type: 'boolean', description: 'Bypass cache for action="reload".' },
         autoStart: { type: 'boolean', description: 'For action="health", whether to auto-start bridge if offline (default false).' },
       },
@@ -156,7 +168,7 @@ const TOOLS = [
         action: {
           type: 'string',
           enum: [
-            'nav', 'hover', 'hover_ref', 'hover_sel', 'click', 'click_ref', 'click_sel', 'click_text', 'fill', 'fill_ref',
+            'nav', 'hover', 'hover_ref', 'hover_sel', 'click', 'click_ref', 'click_sel', 'click_text', 'dom_click', 'fill', 'fill_ref',
             'select', 'upload', 'drag', 'type', 'press', 'scroll', 'wait', 'sleep',
             'dialog_config', 'dialog_status', 'dialog_handle', 'storage_set', 'detach',
           ],
@@ -191,6 +203,7 @@ const TOOLS = [
         promptText: { type: 'string', description: 'Prompt text for dialog_config / dialog_handle.' },
         dy: { type: 'number', description: 'Vertical scroll deltaY (default 400).' },
         dx: { type: 'number', description: 'Horizontal scroll deltaX (default 0).' },
+        mode: { type: 'string', enum: ['auto', 'dom', 'wheel'], description: 'Scroll mode (auto safely uses DOM scroll on background tabs).' },
         js: { type: 'string', description: 'Truthy JS condition for action="wait".' },
         timeoutMs: { type: 'integer', description: 'Timeout in ms for nav or wait (default 15000).' },
         ms: { type: 'integer', description: 'Sleep duration in ms for action="sleep".' },
@@ -224,6 +237,8 @@ const TOOLS = [
         landscape: { type: 'boolean', description: 'Landscape orientation when format="pdf".' },
         printBackground: { type: 'boolean', description: 'Print background graphics when format="pdf" (default true).' },
         pageRanges: { type: 'string', description: 'Page ranges e.g. "1-3" when format="pdf".' },
+        autoFocus: { type: 'boolean', description: 'Temporarily activate background tab under window focus lock before capture (default true).' },
+        restoreFocus: { type: 'boolean', description: 'Restore previously active tab after capture finishes (default true).' },
         clip: {
           type: 'object',
           properties: {
@@ -321,6 +336,10 @@ async function runSingleAction(defaultTab, step) {
     case 'click-text':
       if (!step.text) throw new Error('click_text 需要 text');
       return await clickText(tabId, step.text, { exact: !!step.exact, hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+    case 'dom_click':
+    case 'dom-click':
+      if (!step.selector) throw new Error('dom_click 需要 selector');
+      return await domClick(tabId, step.selector);
     case 'fill':
       if (!step.selector) throw new Error('fill 需要 selector');
       return await fill(tabId, step.selector, step.text ?? '', { clear: step.clear !== false });
@@ -343,7 +362,13 @@ async function runSingleAction(defaultTab, step) {
       if (!step.key) throw new Error('press 需要 key');
       return await press(tabId, step.key);
     case 'scroll':
-      return await scroll(tabId, Number(step.dy ?? 400), { x: Number(step.x ?? 400), y: Number(step.y ?? 400), dx: Number(step.dx ?? 0) });
+      return await scroll(tabId, Number(step.dy ?? 400), {
+        x: Number(step.x ?? 400),
+        y: Number(step.y ?? 400),
+        dx: Number(step.dx ?? 0),
+        mode: step.mode || 'auto',
+        selector: step.selector || null,
+      });
     case 'wait': {
       const timeoutMs = Number(step.timeoutMs || 15000);
       let w;
@@ -417,6 +442,34 @@ async function handleToolCall(name, args = {}) {
         return { closed, count: closed.length };
       }
       if (action === 'detach_all') return await detachAll();
+      if (action === 'leases') return await listLeases({ agentId: args.agentId || '' });
+      if (action === 'claim') {
+        const targetTabId =
+          args.tab != null && args.tab !== 'active' && args.tab !== '--active'
+            ? await resolveTabFast(args.tab)
+            : args.tab === 'active'
+              ? 'active'
+              : null;
+        return await claimTab({
+          tabId: targetTabId,
+          url: args.url || null,
+          active: args.url ? args.background === false : false,
+          agentId: args.agentId || AGENT_ID,
+          ttlMs: args.ttlMs != null ? Number(args.ttlMs) : null,
+          force: !!args.force,
+          label: args.label || '',
+        });
+      }
+      if (action === 'release') {
+        const targetTabId = args.tab != null ? await resolveTabFast(args.tab) : null;
+        return await releaseTab({
+          tabId: targetTabId,
+          agentId: args.agentId || AGENT_ID,
+          all: args.tab == null,
+          close: !!args.close,
+          force: !!args.force,
+        });
+      }
 
       const tabId = await resolveTabFast(args.tab);
       if (action === 'activate') return await rpc('tab.activate', { tabId });
@@ -527,6 +580,8 @@ async function handleToolCall(name, args = {}) {
         mark: !!args.mark,
         markMax: Number(args.markMax || 60),
         filter: args.filter || '',
+        autoFocus: args.autoFocus !== false,
+        restoreFocus: args.restoreFocus !== false,
       });
       writeFileSync(out, buf);
       return { outputPath: out, bytes: buf.length, tabId, ...meta, ...(marks ? { marks } : {}) };
@@ -689,10 +744,12 @@ function handleLine(line) {
 function finishExit() {
   if (closing) return;
   closing = true;
-  Promise.allSettled([...inflight]).finally(() => {
-    closeHttpPool();
-    process.exit(0);
-  });
+  Promise.allSettled([...inflight])
+    .then(() => Promise.race([releaseTab({ agentId: AGENT_ID, all: true }).catch(() => {}), sleep(800)]))
+    .finally(() => {
+      closeHttpPool();
+      process.exit(0);
+    });
 }
 
 process.stdin.setEncoding('utf8');

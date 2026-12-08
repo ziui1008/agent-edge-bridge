@@ -3,19 +3,26 @@ name: edge-browser-control
 description: Controls the user's real, already-open Microsoft Edge browser on Windows via a local extension bridge (list tabs, zero-bar read/snapshot across iframes & Shadow DOM, network/console capture, same-origin fetch, eval, screenshot/Set-of-Mark/PDF, click/fill/select/upload/drag/press/dialog, batch, or web terminals). Use when operating a site with the user's live Edge login state, reading live DOM/screenshots in Edge, or when the built-in browser subagent lacks login state.
 ---
 
-# 控制用户真实的 Edge（扩展桥 v1.4.0）
+# 控制用户真实的 Edge（扩展桥 v1.5.0）
 
-用于在**不重启浏览器**的前提下操作用户正在用的 Edge（带真实登录态）。
+用于在**不重启浏览器**的前提下操作用户正在用的 Edge（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
 统一权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（全局命令 `edge-ctl` 已加入 PATH，计划任务 `Agent-Edge-Bridge` 后台守护）。
+
+## 同窗口多 Agent 并发规范
+
+多个 Agent 共用同一个 Edge 窗口时，遵循「**认领专属 `tabId` → 全程绑定操作 → 结束释放**」：
+1. 调用 `edge_tabs(action="claim", url="...", background=true)`（或 CLI `edge-ctl claim --url "..." --agent agentA`）：后台静默开页并锁定租约、阻止 Edge 自动休眠该标签页。
+2. 后续所有 `edge_read` / `edge_act` / `edge_shot` 必须显式传入拿到的 `tabId`（切忌使用 `"active"`）。不同 `tabId` 全并发执行；同 `tabId` 写操作自动串行排队；跨 Agent 访问未授权的已锁定标签页会返回 `409` 拦截；`scroll` / `click` 在后台标签页自动走无黄条 DOM 路径，`shot` 走 `120 ms` 引子后台直截并在卡顿时由焦点锁瞬切恢复。
+3. 任务完成（或 MCP 会话退出）后调用 `edge_tabs(action="release", tab=<tabId>, close=true)` 释放并关闭。
 
 ## 黄金路径（MCP 优先，CLI 兜底）
 
 1. **Lazy MCP 工具（`edge-bridge`，7 个高内聚工具）**：已注册在 `~/.gemini/config/mcp_config.json`：
-   - `edge_tabs`：`list` / `health` / `open` / `close` / `close_blanks` / `activate` / `focus` / `back` / `forward` / `reload` / `detach` / `detach_all`
+   - `edge_tabs`：`list` / `health` / `open` / `close` / `close_blanks` / `activate` / `focus` / `back` / `forward` / `reload` / `detach` / `detach_all` / `claim` / `release` / `leases`
    - `edge_read`：零黄条只读 —— `read`（正文/元素）/ `snapshot`（穿透同源 `iframe` + Open Shadow DOM，支持 `rootSelector` 局部快照，返回 `ref` 如 `e1`）/ `fetch`（带登录态同源请求）/ `storage`（`localStorage`/`sessionStorage`）/ `cookies`（元数据只读）
    - `edge_eval`：页面 JS 求值（无引号烦恼）
-   - `edge_act`：单步或 `steps[]` 批处理（支持 `continueOnError`，包含 `nav` / `hover` / `hover_ref` / `hover_sel` / `click` / `click_ref` / `click_sel` / `click_text` [支持 `button`/`clickCount`] / `fill` / `fill_ref` / `select` / `upload` / `drag` / `type` / `press` / `scroll` / `wait` [零黄条 `MutationObserver` + `hidden`] / `dialog_config` / `dialog_handle` / `storage_set` / `detach`）
-   - `edge_shot`：引子加速截图（`mark: true` 自动叠加 Set-of-Mark 编号框并返回图例，截完自动清理；支持 `--ref <e1>` 精准截元素），或 `format: "pdf"` 导出 PDF
+   - `edge_act`：单步或 `steps[]` 批处理（支持 `continueOnError`，包含 `nav` / `hover` / `hover_ref` / `hover_sel` / `click` / `click_ref` / `click_sel` / `click_text` / `dom_click` [零黄条 `el.click()`] / `fill` / `fill_ref` / `select` / `upload` / `drag` / `type` / `press` / `scroll` [后台自动走 DOM 滚动] / `wait` [零黄条 `MutationObserver` + `hidden`] / `dialog_config` / `dialog_handle` / `storage_set` / `detach`）
+   - `edge_shot`：双级引子加速截图（后台直截 `~300 ms` 并由窗口焦点锁兜底切回原标签页；`mark: true` 自动叠加 Set-of-Mark 编号框并返回图例；支持 `ref` 精准截元素），或 `format: "pdf"` 导出 PDF
    - `edge_net`：`net_start` / `net_stop` / `net_list` / `net_body`（抓真实 XHR/Fetch 请求与响应体），`console_start` / `console_stop` / `console_list`
    - `edge_rpc`：底层 RPC / CDP 透传
 
@@ -39,9 +46,9 @@ edge-ctl detach --all                            # 9. 摘掉所有黄色调试�
 
 | 场景 | 命令 |
 | --- | --- |
-| 生命周期 & 历史 | `health` · `start` · `stop` · `restart` · `tabs` · `open <url> [--bg]` · `close` · `back` · `forward` · `reload [--hard]` · `detach --all` |
+| 生命周期 & 历史 | `health` · `start` · `stop` · `restart` · `tabs` · `claim` · `release` · `leases` · `open <url> [--bg]` · `close` · `back` · `forward` · `reload [--hard]` · `detach --all` |
 | 零黄条探测 & 存储 | `read <tab> [--sel]` · `snapshot <tab> [--viewport] [--root <css>] [--filter kw]` · `fetch <tab> <url> [--method POST]` · `storage get\|set <tab> [key] [val] [--session] [--values]` · `cookies <tab> [--domain d]` |
-| 表单 & 弹窗 & 交互 | `hover` · `hover-ref` · `hover-sel` · `click-ref` · `fill-ref` · `click-sel` · `click-text [--right\|--double]` · `select <tab> "<css>" --value\|--label\|--index` · `upload <tab> "<css>" <files...>` · `drag <tab> x1 y1 x2 y2` · `dialog auto\|status\|accept\|dismiss <tab>` · `press` · `wait [--sel\|--hidden\|--text\|--url]` |
+| 表单 & 弹窗 & 交互 | `hover` · `hover-ref` · `hover-sel` · `click-ref` · `fill-ref` · `click-sel` · `click-text [--right\|--double]` · `dom-click` · `select <tab> "<css>" --value\|--label\|--index` · `upload <tab> "<css>" <files...>` · `drag <tab> x1 y1 x2 y2` · `scroll <tab> <dy>` · `dialog auto\|status\|accept\|dismiss <tab>` · `press` · `wait [--sel\|--hidden\|--text\|--url]` |
 | 抓包 & 控制台 | `net start\|stop\|list\|body <tab>` · `console start\|stop\|list <tab> [--level error]` |
 | 截图 / PDF / 批量 | `shot <tab> [out] [--mark] [--ref e1\|--sel\|--clip\|--full\|--jpeg]` · `pdf <tab> [out.pdf]` · `batch <steps.json \| --stdin>` |
 | 底层透传 | `edge-ctl rpc <method> key=val \| -f f.json \| --stdin` · `edge-ctl cdp <tab> <Method> key=val \| --stdin` |

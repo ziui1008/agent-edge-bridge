@@ -1,9 +1,9 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.4.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.5.0）
 //
 // 设计要点：
-//   1) 截图智能首枪（180ms 内出图直接返回，撞上 20s 卡顿才落入第二枪）
-//   2) click 单次 RPC + 内建按压抖动（不发 mouseMoved，避开 hidden 5s 卡顿）
-//   3) node:http Keep-Alive 连接池，复用 TCP（非 undici，不会触发退出断言）
+//   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
+//   2) click 单次 RPC + 内建按压抖动（不发 mouseMoved，避开 hidden 5s 卡顿）；scroll 后台自动降级 DOM 滚动
+//   3) node:http Keep-Alive 连接池 + Tab 独占租约 (claimTab / releaseTab / agentId)
 
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
@@ -15,12 +15,22 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = (process.env.BRIDGE_HTTP || 'http://127.0.0.1:9224').replace(/\/$/, '');
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
 const DEFAULT_CLIENT_ID = process.env.BRIDGE_CLIENT_ID || '';
+let defaultAgentId = process.env.BRIDGE_AGENT_ID || '';
+
+export function setDefaultAgentId(id) {
+  defaultAgentId = id ? String(id).trim() : '';
+  return defaultAgentId;
+}
+
+export function getDefaultAgentId() {
+  return defaultAgentId;
+}
 
 const httpAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 15_000,
-  maxSockets: 8,
-  maxFreeSockets: 6,
+  maxSockets: 32,
+  maxFreeSockets: 16,
   scheduling: 'lifo',
   timeout: 55_000,
 });
@@ -42,7 +52,7 @@ export const die = (msg) => {
 
 /* ------------------------------------------------------------- HTTP 底座 */
 
-function request(method, path, { body, timeoutMs = 30000 } = {}) {
+function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null } = {}) {
   const url = new URL(BRIDGE + path);
   const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {};
@@ -52,6 +62,11 @@ function request(method, path, { body, timeoutMs = 30000 } = {}) {
   }
   if (AUTH_TOKEN) {
     headers.authorization = `Bearer ${AUTH_TOKEN}`;
+  }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v != null && v !== '') headers[k] = String(v);
+    }
   }
   return new Promise((resolvePromise, reject) => {
     const sendOnce = (attempt) => {
@@ -69,7 +84,10 @@ function request(method, path, { body, timeoutMs = 30000 } = {}) {
           gotResponse = true;
           const chunks = [];
           res.on('data', (c) => chunks.push(c));
-          res.on('end', () => resolvePromise({ status: res.statusCode, buf: Buffer.concat(chunks) }));
+          res.on('end', () => {
+            const buf = chunks.length === 1 ? chunks[0] : chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
+            resolvePromise({ status: res.statusCode, buf });
+          });
           res.on('error', reject);
         },
       );
@@ -98,17 +116,20 @@ function request(method, path, { body, timeoutMs = 30000 } = {}) {
 
 /* ------------------------------------------------------------------ RPC */
 
-export async function rpc(method, params = {}, timeoutMs = 30000, waitConnectMs = 0, clientId = DEFAULT_CLIENT_ID) {
+export async function rpc(method, params = {}, timeoutMs = 30000, waitConnectMs = 0, clientId = DEFAULT_CLIENT_ID, agentId = defaultAgentId) {
+  const effAgent = agentId ? String(agentId).trim() : '';
   const bodyObj = {
     method,
     params,
     timeoutMs,
     ...(waitConnectMs > 0 ? { waitConnectMs } : {}),
     ...(clientId ? { clientId } : {}),
+    ...(effAgent ? { agentId: effAgent } : {}),
   };
   const { status, buf } = await request('POST', '/rpc', {
     body: bodyObj,
     timeoutMs: timeoutMs + waitConnectMs + 2000,
+    headers: effAgent ? { 'x-agent-id': effAgent } : null,
   });
   let body;
   try {
@@ -345,23 +366,43 @@ export async function resolveRef(tabId, ref, { ensureVisible = true } = {}) {
 
 /* ------------------------------------------------------------------ 截图/PDF */
 
-export async function clip(tabId, { x, y, width, height, scale = 1.5, quality = 92, format = 'jpeg', fullPage = false } = {}) {
-  const params = {
+async function captureScreenshotRpc(tabId, opts, timeoutMs = 25000) {
+  try {
+    return await rpc('screenshot', { tabId, ...opts }, timeoutMs);
+  } catch (e) {
+    if (!/unknown method/i.test(e.message) || !opts.clip) throw e;
+    const { clip: clipObj, format, quality, fullPage } = opts;
+    return await rpc(
+      'cdp',
+      {
+        tabId,
+        method: 'Page.captureScreenshot',
+        params: {
+          format,
+          ...(format === 'jpeg' && quality != null ? { quality } : {}),
+          fromSurface: true,
+          captureBeyondViewport: !!fullPage,
+          clip: clipObj,
+        },
+      },
+      timeoutMs,
+    );
+  }
+}
+
+export async function clip(
+  tabId,
+  { x, y, width, height, scale = 1.5, quality = 92, format = 'jpeg', fullPage = false, autoFocus = true, restoreFocus = true } = {},
+) {
+  const r = await captureScreenshotRpc(tabId, {
     format,
     ...(format === 'jpeg' ? { quality } : {}),
-    fromSurface: true,
-    captureBeyondViewport: fullPage,
+    fullPage: !!fullPage,
     clip: { x, y, width, height, scale },
-  };
-  const grab = async (timeoutMs) => {
-    const r = await rpc('cdp', { tabId, method: 'Page.captureScreenshot', params }, timeoutMs);
-    return Buffer.from(r.data, 'base64');
-  };
-
-  // 智能首枪：180ms 内直接出图则省掉第二枪；撞上 20s 卡顿才回退第二枪
-  const first = await grab(180).catch(() => null);
-  if (first && first.length) return first;
-  return await grab(20000);
+    autoFocus: autoFocus !== false,
+    restoreFocus: restoreFocus !== false,
+  });
+  return Buffer.from(r.data, 'base64');
 }
 
 export async function shot(
@@ -377,6 +418,8 @@ export async function shot(
     mark = false,
     markMax = 60,
     filter = '',
+    autoFocus = true,
+    restoreFocus = true,
   } = {},
 ) {
   let marks = null;
@@ -441,30 +484,23 @@ export async function shot(
     }
 
     if (rect) {
-      const buf = await clip(tabId, { ...rect, format, quality, fullPage });
+      const buf = await clip(tabId, { ...rect, format, quality, fullPage, autoFocus, restoreFocus });
       return { buf, meta: { format, ...rect, marked: !!mark }, ...(marks ? { marks } : {}) };
     }
 
-    const grab = async (timeoutMs) => {
-      const r = await rpc(
-        'cdp',
-        {
-          tabId,
-          method: 'Page.captureScreenshot',
-          params: {
-            format,
-            ...(format === 'jpeg' ? { quality } : {}),
-            fromSurface: true,
-            captureBeyondViewport: fullPage,
-          },
-        },
-        timeoutMs,
-      );
-      return Buffer.from(r.data, 'base64');
+    const r = await captureScreenshotRpc(tabId, {
+      format,
+      ...(format === 'jpeg' ? { quality } : {}),
+      fullPage: !!fullPage,
+      autoFocus: autoFocus !== false,
+      restoreFocus: restoreFocus !== false,
+    });
+    const buf = Buffer.from(r.data, 'base64');
+    return {
+      buf,
+      meta: { format, fullPage, marked: !!mark, ...(r.switchedFocus ? { switchedFocus: true } : {}) },
+      ...(marks ? { marks } : {}),
     };
-    const first = await grab(220).catch(() => null);
-    const buf = (first && first.length) ? first : await grab(20000);
-    return { buf, meta: { format, fullPage, marked: !!mark }, ...(marks ? { marks } : {}) };
   } finally {
     if (mark) {
       await unmark(tabId);
@@ -509,12 +545,22 @@ export async function hoverSelector(tabId, selector) {
   return { ...r, selector, inFrame: geo.inFrame, inShadow: geo.inShadow };
 }
 
-export async function click(tabId, x, y, { settle = 80, hover = false, button = 'left', clickCount = 1 } = {}) {
+export async function click(
+  tabId,
+  x,
+  y,
+  { settle, hover = false, button = 'left', clickCount = 1, mode = 'auto', autoFocus } = {},
+) {
   const px = Math.round(x);
   const py = Math.round(y);
   const holdMs = Math.round(38 + Math.random() * 24);
-  const res = await rpc('click', { tabId, x: px, y: py, button, clickCount, hover, holdMs }, hover ? 25000 : 12000);
-  if (settle) await sleep(settle);
+  const res = await rpc(
+    'click',
+    { tabId, x: px, y: py, button, clickCount, hover, holdMs, mode, ...(autoFocus !== undefined ? { autoFocus } : {}) },
+    hover || autoFocus ? 25000 : 12000,
+  );
+  const settleMs = settle !== undefined ? settle : res && res.via === 'dom-bg' ? 0 : 80;
+  if (settleMs > 0) await sleep(settleMs);
   return res;
 }
 
@@ -617,7 +663,9 @@ export async function fill(tabId, selector, text, { clear = true } = {}) {
     );
   }
   if (!prep) throw new Error(`找不到输入框: ${selector}`);
-  await click(tabId, prep.cx, prep.cy, { settle: 30 });
+  if (!(!usedFallback && prep.focused && prep.isNativeInput && !prep.inFrame)) {
+    await click(tabId, prep.cx, prep.cy, { settle: 20 });
+  }
   if (text) await typeText(tabId, String(text));
   if (usedFallback) {
     await ev(
@@ -671,8 +719,12 @@ export async function press(tabId, key) {
   }
 }
 
-export async function scroll(tabId, dy = 400, { x = 400, y = 400, dx = 0 } = {}) {
-  return await rpc('scroll', { tabId, x, y, deltaX: dx, deltaY: dy });
+export async function scroll(tabId, dy = 400, { x = 400, y = 400, dx = 0, mode = 'auto', selector = null } = {}) {
+  return await rpc('scroll', { tabId, x, y, deltaX: dx, deltaY: dy, mode, ...(selector ? { selector } : {}) });
+}
+
+export async function domClick(tabId, selector) {
+  return await rpc('dom.click', { tabId, selector }, 12000);
 }
 
 export async function navigate(tabId, url, timeoutMs = 30000) {
@@ -767,6 +819,61 @@ export async function createTabAt(url, { active = true } = {}) {
   const r = await rpc('tab.create', { url, active });
   if (r && r.id) await sleep(300);
   return (r && r.id) || 0;
+}
+
+export async function claimTab({
+  tabId = null,
+  url = null,
+  active = false,
+  agentId = defaultAgentId,
+  ttlMs = null,
+  force = false,
+  label = '',
+  settleMs = 80,
+} = {}) {
+  const owner = agentId || defaultAgentId || `cli-${process.pid}`;
+  if (!defaultAgentId) setDefaultAgentId(owner);
+  const res = await rpc(
+    'tab.claim',
+    {
+      ...(tabId != null ? { tabId } : {}),
+      ...(url ? { url } : {}),
+      active: !!active,
+      agentId: owner,
+      ...(ttlMs != null ? { ttlMs } : {}),
+      force: !!force,
+      ...(label ? { label } : {}),
+    },
+    15000,
+    0,
+    DEFAULT_CLIENT_ID,
+    owner,
+  );
+  if (res && res.created && url && settleMs > 0) await sleep(settleMs);
+  return res;
+}
+
+export async function renewLease({ tabId, agentId = defaultAgentId, ttlMs = null, force = false } = {}) {
+  return await rpc('tab.renew', {
+    tabId,
+    ...(agentId ? { agentId } : {}),
+    ...(ttlMs != null ? { ttlMs } : {}),
+    force: !!force,
+  });
+}
+
+export async function releaseTab({ tabId = null, agentId = defaultAgentId, all = false, close = false, force = false } = {}) {
+  return await rpc('tab.release', {
+    ...(tabId != null ? { tabId } : {}),
+    ...(agentId ? { agentId } : {}),
+    all: !!all,
+    close: !!close,
+    force: !!force,
+  });
+}
+
+export async function listLeases({ agentId = '' } = {}) {
+  return await rpc('tab.leases', { ...(agentId ? { agentId } : {}) });
 }
 
 export async function closeTabs(tabIds) {

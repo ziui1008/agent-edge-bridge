@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.4.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.5.0）
 //
-// 支持 <tabId> | --active | --url <regex>
+// 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
 // 支持 zero-bar 只读 / Snapshot 2.0 (iframe+ShadowDOM+ref+SoM) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -29,6 +29,7 @@ import {
   clickRef,
   clickSelector,
   clickText,
+  domClick,
   typeText,
   fill,
   fillRef,
@@ -56,6 +57,11 @@ import {
   storageSet,
   cookiesGet,
   createTabAt,
+  claimTab,
+  releaseTab,
+  renewLease,
+  listLeases,
+  setDefaultAgentId,
   closeTabs,
   closeBlankTabs,
   detach,
@@ -65,14 +71,27 @@ import {
 } from './client.mjs';
 
 const rawArgs = process.argv.slice(2);
-const cmd = rawArgs[0];
-const rest = rawArgs.slice(1);
+let leadingAgent = '';
+const normArgs = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  const a = rawArgs[i];
+  if (!normArgs.length && a === '--agent' && rawArgs[i + 1]) {
+    leadingAgent = rawArgs[++i];
+  } else if (!normArgs.length && a.startsWith('--agent=')) {
+    leadingAgent = a.slice(8);
+  } else {
+    normArgs.push(a);
+  }
+}
+const cmd = normArgs[0];
+const rest = normArgs.slice(1);
 
 const VALUE_FLAGS = new Set([
   'url', 'sel', 'root', 'ref', 'text', 'js', 'clip', 'scale', 'quality', 'max', 'timeout',
   'x', 'y', 'dx', 'file', 'f', 'filter', 'type', 'level', 'limit', 'method',
   'body', 'headers', 'value', 'label', 'index', 'area', 'key', 'prompt',
   'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
+  'agent', 'ttl', 'mode',
 ]);
 
 function parseArgs(args) {
@@ -129,9 +148,12 @@ function parseJsonOrKvArgs(args, flags) {
   return JSON.parse(args.join(' '));
 }
 
-async function resolveTabFromArgs(pos, flags) {
+async function resolveTabFromArgs(pos, flags, { urlFlagIsParam = false } = {}) {
   if (flags.active) return { tabId: await resolveTab('--active'), restPos: pos };
-  if (flags.url) return { tabId: await resolveTab(`url:${flags.url}`), restPos: pos };
+  if (pos.length && /^\d+$/.test(pos[0])) {
+    return { tabId: Number(pos[0]), restPos: pos.slice(1) };
+  }
+  if (!urlFlagIsParam && flags.url) return { tabId: await resolveTab(`url:${flags.url}`), restPos: pos };
   if (!pos.length) die('缺少 <tabId>（可用数字 ID、--active 或 --url <regex>）');
   const tabId = await resolveTab(pos[0]);
   return { tabId, restPos: pos.slice(1) };
@@ -201,7 +223,16 @@ async function runStep(step) {
     case 'press':
       return await press(tabId, step.key);
     case 'scroll':
-      return await scroll(tabId, Number(step.dy ?? 400), { x: Number(step.x ?? 400), y: Number(step.y ?? 400), dx: Number(step.dx ?? 0) });
+      return await scroll(tabId, Number(step.dy ?? 400), {
+        x: Number(step.x ?? 400),
+        y: Number(step.y ?? 400),
+        dx: Number(step.dx ?? 0),
+        mode: step.mode || 'auto',
+        selector: step.sel || step.selector || null,
+      });
+    case 'dom-click':
+    case 'dom_click':
+      return await domClick(tabId, step.sel || step.selector);
     case 'eval': {
       const r = await evaluate(tabId, step.js || step.expression);
       if ('err' in r) throw new Error(r.err);
@@ -247,6 +278,7 @@ async function runStep(step) {
 }
 
 const { pos, flags } = parseArgs(rest);
+if (flags.agent || leadingAgent) setDefaultAgentId(String(flags.agent || leadingAgent));
 
 const cmds = {
   async health() {
@@ -299,9 +331,60 @@ const cmds = {
       return;
     }
     for (const t of tabs) {
-      console.log(`${String(t.id).padStart(10)}  ${t.active ? '*' : ' '}  ${(t.title || '').slice(0, 48)}`);
+      const leaseTag = t.leasedBy ? ` [leased:${t.leasedBy}]` : '';
+      console.log(`${String(t.id).padStart(10)}  ${t.active ? '*' : ' '}  ${(t.title || '').slice(0, 48)}${leaseTag}`);
       console.log(`              ${t.url}`);
     }
+  },
+
+  async claim() {
+    await ensureReady({ autoStart: true });
+    const agentId = flags.agent ? String(flags.agent) : `cli-${process.pid}`;
+    let tabId = null;
+    if (flags.active) tabId = 'active';
+    else if (pos[0] && /^\d+$/.test(pos[0])) tabId = Number(pos[0]);
+    const url = flags.url || (pos[0] && !/^\d+$/.test(pos[0]) ? pos[0] : null);
+    if (!tabId && !url) die('用法: edge-ctl claim <tabId | --url <url> | --active> [--agent id] [--ttl ms] [--label name] [--force]');
+    const res = await claimTab({
+      tabId,
+      url,
+      active: !!flags.fg,
+      agentId,
+      ttlMs: flags.ttl != null ? Number(flags.ttl) : null,
+      force: !!flags.force,
+      label: flags.label || '',
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async release() {
+    await ensureReady({ autoStart: true });
+    const tabId = pos[0] && /^\d+$/.test(pos[0]) ? Number(pos[0]) : null;
+    const res = await releaseTab({
+      tabId,
+      agentId: flags.agent ? String(flags.agent) : '',
+      all: !!flags.all || tabId == null,
+      close: !!flags.close,
+      force: !!flags.force,
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async renew() {
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const res = await renewLease({
+      tabId,
+      agentId: flags.agent ? String(flags.agent) : '',
+      ttlMs: flags.ttl != null ? Number(flags.ttl) : null,
+      force: !!flags.force,
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async leases() {
+    await ensureReady({ autoStart: true });
+    console.log(JSON.stringify(await listLeases({ agentId: flags.agent ? String(flags.agent) : '' }), null, 2));
   },
 
   async open() {
@@ -492,6 +575,14 @@ const cmds = {
     console.log(JSON.stringify(await clickText(tabId, text, { exact: !!flags.exact, hover: !!flags.hover, button, clickCount })));
   },
 
+  async 'dom-click'() {
+    await ensureReady({ autoStart: true });
+    const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const sel = flags.sel || restPos.join(' ');
+    if (!sel) die('用法: edge-ctl dom-click <tab> "<css>"');
+    console.log(JSON.stringify(await domClick(tabId, sel)));
+  },
+
   async type() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
@@ -560,12 +651,22 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const dy = Number(restPos[0] ?? 400);
-    console.log(JSON.stringify(await scroll(tabId, dy, { x: Number(flags.x ?? 400), y: Number(flags.y ?? 400), dx: Number(flags.dx ?? 0) })));
+    console.log(
+      JSON.stringify(
+        await scroll(tabId, dy, {
+          x: Number(flags.x ?? 400),
+          y: Number(flags.y ?? 400),
+          dx: Number(flags.dx ?? 0),
+          mode: flags.mode || 'auto',
+          selector: flags.sel || null,
+        }),
+      ),
+    );
   },
 
   async wait() {
     await ensureReady({ autoStart: true });
-    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const { tabId } = await resolveTabFromArgs(pos, flags, { urlFlagIsParam: true });
     if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js) {
       die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js "<条件>" [--timeout ms]');
     }
@@ -574,7 +675,7 @@ const cmds = {
 
   async cookies() {
     await ensureReady({ autoStart: true });
-    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const { tabId } = await resolveTabFromArgs(pos, flags, { urlFlagIsParam: true });
     console.log(JSON.stringify(await cookiesGet(tabId, { url: flags.url || null, domain: flags.domain || null, all: !!flags.all }), null, 2));
   },
 
@@ -596,6 +697,8 @@ const cmds = {
       mark: !!flags.mark,
       markMax: Number(flags['mark-max'] || 60),
       filter: flags.filter || '',
+      autoFocus: !flags['no-auto-focus'],
+      restoreFocus: !flags['no-restore'],
     });
     writeFileSync(out, buf);
     console.log(`${out}  (${(buf.length / 1024).toFixed(0)} KB, ${JSON.stringify(meta)})`);
@@ -734,13 +837,14 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.4.0) — 用法: edge-ctl <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v1.5.0) — 用法: edge-ctl <命令> [参数]
 
-标签页参数 <tab> 支持: <tabId> | --active | --url <regex>
+标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （所有命令均支持 --agent <id> 携带并发租约身份）
 
-生命周期与历史:
+生命周期、租约与历史:
   health [--ensure] | start | stop | restart
   tabs [--json] | open <url> [--bg] | close <id...> | --blanks
+  claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] | release [tabId] --agent <id> [--close] | leases
   activate <tab> | focus <tab> | detach <tab> | --all
   back <tab> | forward <tab> | reload <tab> [--hard]
 
@@ -755,10 +859,10 @@ if (!fn) {
   eval <tab> "<js>" | -f <f> | --stdin
   nav <tab> <url> | wait <tab> --sel|--hidden|--text|--url|--js "<条件>"
   hover <tab> <x> <y> | hover-ref <tab> <e1> | hover-sel <tab> "<css>"
-  click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> "<css>" | click-text <tab> "<文本>" [--right|--double]
+  click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> "<css>" | click-text <tab> "<文本>" [--right|--double] | dom-click <tab> "<css>"
   fill <tab> "<css>" "<文本>" | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
   select <tab> "<css>" --value|--label|--index | upload <tab> "<css>" <files...>
-  drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy>
+  drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy> [--mode auto|dom|wheel] [--sel "<css>"]
   dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]
 
 截图 / PDF / 抓包 / 批量:
