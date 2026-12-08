@@ -4,6 +4,15 @@
   "description": "Zero-dependency local browser bridge (WebSocket + HTTP RPC + Stdio MCP Server + MV3 Extension) for controlling a real, already-logged-in Chromium/Edge browser.",
   "type": "module",
   "license": "MIT",
+  "author": "ziui1008",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ziui1008/agent-edge-bridge.git"
+  },
+  "homepage": "https://github.com/ziui1008/agent-edge-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/ziui1008/agent-edge-bridge/issues"
+  },
   "engines": {
     "node": ">=18.0.0"
   },
