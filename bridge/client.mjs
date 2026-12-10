@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.5.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.6.0）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -308,9 +308,9 @@ export async function ev(tabId, expression, opt) {
   return 'err' in r ? undefined : r.value;
 }
 
-export async function domRead(tabId, { selector = null, maxChars = 4000 } = {}) {
+export async function domRead(tabId, { selector = null, maxChars = 4000, includeFrames = true } = {}) {
   try {
-    return await rpc('dom.read', { tabId, selector, maxChars }, 15000);
+    return await rpc('dom.read', { tabId, selector, maxChars, includeFrames: includeFrames !== false }, 15000);
   } catch (e) {
     if (!/unknown method/i.test(e.message)) throw e;
     const expr = `((selector, maxChars) => {
@@ -329,9 +329,16 @@ export async function domRead(tabId, { selector = null, maxChars = 4000 } = {}) 
   }
 }
 
-export async function snapshot(tabId, { max = 80, viewportOnly = false, filter = '', drawMarks = false, rootSelector = null } = {}) {
+export async function snapshot(
+  tabId,
+  { max = 80, viewportOnly = false, filter = '', drawMarks = false, rootSelector = null, includeFrames = true } = {},
+) {
   try {
-    return await rpc('dom.snapshot', { tabId, max, viewportOnly, filter, drawMarks, ...(rootSelector ? { rootSelector } : {}) }, 15000);
+    return await rpc(
+      'dom.snapshot',
+      { tabId, max, viewportOnly, filter, drawMarks, includeFrames: includeFrames !== false, ...(rootSelector ? { rootSelector } : {}) },
+      15000,
+    );
   } catch (e) {
     if (!/unknown method/i.test(e.message)) throw e;
     const expr = `((maxItems) => {
@@ -635,7 +642,26 @@ export async function typeText(tabId, text) {
   return await rpc('type', { tabId, text });
 }
 
-export async function fill(tabId, selector, text, { clear = true } = {}) {
+export async function fill(tabId, selector, text, { clear = true, frameId = null, allFrames = true } = {}) {
+  const strText = String(text ?? '');
+  try {
+    const res = await rpc(
+      'dom.fill',
+      {
+        tabId,
+        selector,
+        text: strText,
+        clear: clear !== false,
+        ...(frameId != null ? { frameId } : {}),
+        allFrames: allFrames !== false,
+      },
+      15000,
+    );
+    return { ...res, selector };
+  } catch (e) {
+    if (!/unknown method/i.test(e.message)) throw e;
+  }
+
   let prep = await rpc('dom.fillPrep', { tabId, selector, clear }, 12000).catch((e) => {
     if (/unknown method/i.test(e.message)) return '__FALLBACK__';
     throw e;
@@ -666,7 +692,7 @@ export async function fill(tabId, selector, text, { clear = true } = {}) {
   if (!(!usedFallback && prep.focused && prep.isNativeInput && !prep.inFrame)) {
     await click(tabId, prep.cx, prep.cy, { settle: 20 });
   }
-  if (text) await typeText(tabId, String(text));
+  if (strText) await typeText(tabId, strText);
   if (usedFallback) {
     await ev(
       tabId,
@@ -679,22 +705,54 @@ export async function fill(tabId, selector, text, { clear = true } = {}) {
       })(${JSON.stringify(selector)})`,
     );
   }
-  return { filled: true, selector, length: String(text || '').length, inFrame: prep.inFrame, inShadow: prep.inShadow };
+  return { filled: true, selector, length: strText.length, inFrame: prep.inFrame, inShadow: prep.inShadow };
 }
 
 export async function fillRef(tabId, ref, text, { clear = true } = {}) {
+  const strText = String(text ?? '');
   const item = await resolveRef(tabId, ref, { ensureVisible: true });
+  if (item?.selector) {
+    try {
+      const res = await rpc(
+        'dom.fill',
+        {
+          tabId,
+          selector: item.selector,
+          text: strText,
+          clear: clear !== false,
+          ...(item.frameId != null ? { frameId: item.frameId } : {}),
+          allFrames: true,
+        },
+        15000,
+      );
+      return { ...res, ref: item.ref };
+    } catch (e) {
+      if (!/unknown method|找不到元素|not found/i.test(e.message)) throw e;
+    }
+  }
   await click(tabId, item.x, item.y, { settle: 35 });
   if (clear) {
     await press(tabId, 'Control+A');
     await press(tabId, 'Backspace');
   }
-  if (text) await typeText(tabId, String(text));
-  return { filled: true, ref: item.ref, length: String(text || '').length, inFrame: item.inFrame, inShadow: item.inShadow };
+  if (strText) await typeText(tabId, strText);
+  return { filled: true, ref: item.ref, length: strText.length, inFrame: item.inFrame, inShadow: item.inShadow };
 }
 
-export async function selectOption(tabId, selector, { value = null, label = null, index = null } = {}) {
-  return await rpc('dom.select', { tabId, selector, value, label, index }, 15000);
+export async function selectOption(tabId, selector, { value = null, label = null, index = null, frameId = null, allFrames = true } = {}) {
+  return await rpc(
+    'dom.select',
+    {
+      tabId,
+      selector,
+      value,
+      label,
+      index,
+      ...(frameId != null ? { frameId } : {}),
+      allFrames: allFrames !== false,
+    },
+    15000,
+  );
 }
 
 export async function uploadFiles(tabId, selector, files) {
@@ -723,8 +781,51 @@ export async function scroll(tabId, dy = 400, { x = 400, y = 400, dx = 0, mode =
   return await rpc('scroll', { tabId, x, y, deltaX: dx, deltaY: dy, mode, ...(selector ? { selector } : {}) });
 }
 
-export async function domClick(tabId, selector) {
-  return await rpc('dom.click', { tabId, selector }, 12000);
+export async function domClick(tabId, selector, { frameId = null, allFrames = true } = {}) {
+  return await rpc(
+    'dom.click',
+    {
+      tabId,
+      selector,
+      ...(frameId != null ? { frameId } : {}),
+      allFrames: allFrames !== false,
+    },
+    12000,
+  );
+}
+
+export async function capturePageAudio(
+  tabId,
+  { allFrames = true, triggerPlay = true, waitMs = 450, timeoutMs = 30000, selector = null, urlPattern = null, filename = null } = {},
+) {
+  const effTimeoutMs = Number(timeoutMs) || 30000;
+  return await rpc(
+    'audio.capture',
+    {
+      tabId,
+      allFrames: allFrames !== false,
+      triggerPlay: triggerPlay !== false,
+      waitMs: Number(waitMs) || 450,
+      timeoutMs: effTimeoutMs,
+      ...(selector ? { selector } : {}),
+      ...(urlPattern ? { urlPattern } : {}),
+      ...(filename ? { filename } : {}),
+    },
+    Math.max(35000, effTimeoutMs + 10000),
+  );
+}
+
+export async function cleanupDownloadedAudio({ filePath = null, filePaths = null, downloadId = null, all = false } = {}) {
+  return await rpc(
+    'audio.cleanup',
+    {
+      ...(filePath ? { filePath } : {}),
+      ...(Array.isArray(filePaths) && filePaths.length ? { filePaths } : {}),
+      ...(downloadId != null ? { downloadId } : {}),
+      ...(all ? { all: true } : {}),
+    },
+    20000,
+  );
 }
 
 export async function navigate(tabId, url, timeoutMs = 30000) {

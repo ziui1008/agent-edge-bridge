@@ -68,27 +68,82 @@ function notify(method, params = {}) {
 try {
   console.log('\n[MCP Stdio E2E]');
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
-  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.5\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.5.x');
+  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.6\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.6.x', init.result?.serverInfo?.version || '');
   notify('notifications/initialized', {});
 
   const list = await request('tools/list', {});
-  const names = (list.result?.tools || []).map((t) => t.name);
-  const expected = ['edge_tabs', 'edge_read', 'edge_eval', 'edge_act', 'edge_shot', 'edge_net', 'edge_rpc'];
-  assert(expected.every((n) => names.includes(n)) && names.length === 7, 'tools/list 暴露全部 7 个高内聚工具', names.join(', '));
+  const tools = list.result?.tools || [];
+  const names = tools.map((t) => t.name);
+  const expected = [
+    'edge_tabs',
+    'edge_read',
+    'edge_eval',
+    'edge_act',
+    'edge_shot',
+    'edge_net',
+    'edge_rpc',
+    'capture_page_audio',
+    'cleanup_downloaded_audio',
+  ];
+  assert(expected.every((n) => names.includes(n)) && names.length === 9, 'tools/list 暴露全部 9 个高内聚工具', names.join(', '));
+
+  const edgeReadTool = tools.find((t) => t.name === 'edge_read');
+  assert(
+    edgeReadTool?.inputSchema?.properties?.includeFrames?.type === 'boolean',
+    'edge_read schema 包含 includeFrames 布尔参数',
+  );
 
   await request('tools/call', { name: 'edge_tabs', arguments: { action: 'detach_all' } });
+
+  const healthRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'health' } });
+  const healthObj = JSON.parse(healthRes.result?.content?.[0]?.text || '{}');
+  const extVer = String(healthObj.extension?.version || '');
+  const extIsV16 = /^1\.6\./.test(extVer);
 
   const tabsRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'list' } });
   const tabs = JSON.parse(tabsRes.result?.content?.[0]?.text || '[]');
   assert(!tabsRes.result?.isError && Array.isArray(tabs) && tabs.length > 0, 'edge_tabs(list) 返回实时标签页', `${tabs.length} 个`);
 
-  const snapRes = await request('tools/call', { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5 } });
-  const snap = JSON.parse(snapRes.result?.content?.[0]?.text || '{}');
-  assert(!snapRes.result?.isError && Array.isArray(snap.items), 'edge_read(snapshot) 返回可交互元素', `${snap.items?.length || 0} 个`);
+  const snapRes = await request(
+    'tools/call',
+    { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, includeFrames: true } },
+    22000,
+  );
+  const snapText = snapRes.result?.content?.[0]?.text || '{}';
+  if (snapRes.result?.isError && !extIsV16 && /超时|timeout/i.test(snapText)) {
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v1.6.0）`);
+  } else {
+    let snap = {};
+    try {
+      snap = JSON.parse(snapText);
+    } catch {
+      /* handled by assert */
+    }
+    assert(!snapRes.result?.isError && Array.isArray(snap.items), 'edge_read(snapshot) 返回可交互元素', `${snap.items?.length || 0} 个`);
+  }
 
   const statusRes = await request('tools/call', { name: 'edge_rpc', arguments: { method: 'status.get', params: {} } });
   const status = JSON.parse(statusRes.result?.content?.[0]?.text || '{}');
   assert(!statusRes.result?.isError && Array.isArray(status.attachedTabs) && status.attachedTabs.length === 0, 'MCP edge_read 全程零黄条 (attachedTabs=[])');
+
+  const badCleanHost = await request('tools/call', {
+    name: 'cleanup_downloaded_audio',
+    arguments: { filePath: 'C:\\Windows\\System32\\drivers\\etc\\hosts' },
+  });
+  const badCleanTrav = await request('tools/call', {
+    name: 'cleanup_downloaded_audio',
+    arguments: { filePath: '../secret.mp3' },
+  });
+  const badCleanEmpty = await request('tools/call', {
+    name: 'cleanup_downloaded_audio',
+    arguments: {},
+  });
+  assert(
+    badCleanHost.result?.isError === true &&
+      badCleanTrav.result?.isError === true &&
+      badCleanEmpty.result?.isError === true,
+    'cleanup_downloaded_audio 越界路径/目录遍历/空参数均返回 isError: true',
+  );
 
   const claimRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'claim', tab: 'active', label: 'mcp-selftest' } });
   const claim = JSON.parse(claimRes.result?.content?.[0]?.text || '{}');

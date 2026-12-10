@@ -5,11 +5,11 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -245,6 +245,47 @@ function attachFakeExtHandler(client, label = 'default') {
           result: { method: msg.method, tabId: msg.params?.tabId, t0, t1: Date.now(), tag: msg.params?.tag || null },
         });
       }, Number(msg.params.delayMs));
+    } else if (msg.method === 'audio.capture' || msg.method === 'capture_page_audio') {
+      const filePath = msg.params?.mockFilePath || join(homedir(), 'Downloads', 'agent_edge_audio', 'mock-capture.mp3');
+      client.sendJson({
+        id: msg.id,
+        ok: true,
+        result: {
+          success: true,
+          filePath,
+          audioUrl: 'https://selftest.local/media/sample.mp3',
+          downloadId: Number(msg.params?.mockDownloadId || 8801),
+          mime: 'audio/mpeg',
+          fileSize: 2048,
+          source: 'media-element',
+          frameUrl: 'https://selftest.local/',
+          frameId: 0,
+          ...(msg.params?.mockNeedsRelocate ? { needsRelocate: true } : {}),
+          ...(msg.params?.mockTargetFilename ? { targetFilename: msg.params.mockTargetFilename } : {}),
+          candidates: [
+            {
+              url: 'https://selftest.local/media/sample.mp3',
+              source: 'media-element',
+              mime: 'audio/mpeg',
+              frameId: 0,
+              frameUrl: 'https://selftest.local/',
+            },
+          ],
+        },
+      });
+    } else if (msg.method === 'audio.cleanup' || msg.method === 'cleanup_downloaded_audio') {
+      if (label === 'audio-fallback' && msg.params?.downloadId == null) {
+        client.sendJson({ id: msg.id, ok: false, error: 'unknown method: ' + msg.method });
+      } else {
+        client.sendJson({
+          id: msg.id,
+          ok: true,
+          result: {
+            removedPaths: [],
+            erasedDownloadIds: msg.params?.downloadId != null ? [Number(msg.params.downloadId)] : [],
+          },
+        });
+      }
     } else if (msg.method === 'tabs.list') {
       client.sendJson({ id: msg.id, ok: true, result: fakeTabs.map((t) => ({ ...t })) });
     } else {
@@ -329,7 +370,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '1.5.0', 'health 在线且版本为 1.5.0');
+  assert(h.extensionConnected === true && h.version === '1.6.0', 'health 在线且版本为 1.6.0');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -642,6 +683,220 @@ try {
 
   maExt.sock.destroy();
   await sleep(80);
+
+  console.log('\n[7] v1.6.0 音频路由、路径隔离清理与 dom.fill/audio.capture 串行测试');
+  const audioExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://audio-v16-test' });
+  attachFakeExtHandler(audioExt, 'audio-fallback');
+  audioExt.sendJson({ type: 'hello', version: '1.6.0', clientId: 'audio-v16', ua: 'audio-v16-test' });
+  await sleep(120);
+
+  const audioDir = resolve(homedir(), 'Downloads', 'agent_edge_audio');
+  const audioDirExistedBefore = existsSync(audioDir);
+  const customRoot = join(tmpdir(), `agent-edge-audio-test-${Date.now()}-${process.pid}`);
+  const customAudioDir = join(customRoot, 'agent_edge_audio');
+  const customAudioFile = join(customAudioDir, 'captured-custom.mp3');
+  const tempAudioFile = join(audioDir, `selftest-${Date.now()}-${process.pid}.mp3`);
+  const ctlGuardFile = join(audioDir, `selftest-ctl-guard-${Date.now()}-${process.pid}.mp3`);
+  const symlinkTarget = join(tmpdir(), `agent-edge-sym-target-${Date.now()}-${process.pid}.mp3`);
+  const symlinkInAudio = join(audioDir, `selftest-sym-${Date.now()}-${process.pid}.mp3`);
+
+  try {
+    mkdirSync(audioDir, { recursive: true });
+    mkdirSync(customAudioDir, { recursive: true });
+    writeFileSync(customAudioFile, Buffer.from('ID3-custom-selftest'));
+    writeFileSync(tempAudioFile, Buffer.from('ID3-selftest-audio'));
+    writeFileSync(symlinkTarget, Buffer.from('do-not-delete'));
+
+    // 7.1) 登记前 customAudioDir 越界应返回 403；经 audio.capture 路由登记后才允许清理（且不返回 Base64）
+    const preRegReject = await rpcCall('audio.cleanup', { filePath: customAudioFile });
+    assert(preRegReject.status === 403 && preRegReject.ok === false, '未登记的自定义目录音频路径被 audio.cleanup 403 拦截');
+
+    const capRes1 = await rpcCall('audio.capture', { tabId: 1, mockFilePath: customAudioFile, mockDownloadId: 9001 });
+    const capRes2 = await rpcCall('capture_page_audio', { tabId: 1, mockFilePath: tempAudioFile, mockDownloadId: 9002 });
+    const noBase64 =
+      !('base64' in (capRes1.result || {})) &&
+      !('data' in (capRes1.result || {})) &&
+      !('base64' in (capRes2.result || {})) &&
+      !('data' in (capRes2.result || {}));
+    assert(
+      capRes1.ok &&
+        capRes1.result?.filePath === customAudioFile &&
+        capRes2.ok &&
+        capRes2.result?.filePath === tempAudioFile &&
+        noBase64,
+      'audio.capture / capture_page_audio 路由并登记 capturedAudioFiles 且不返回 Base64',
+    );
+
+    // 7.1b) 扩展落到根目录时由 bridge.mjs 原子重定位至 agent_edge_audio/ 且支持 downloadId 清理
+    const strayFile = join(customRoot, 'stray-download.mp3');
+    writeFileSync(strayFile, Buffer.from('ID3-stray-relocate'));
+    const capReloc = await rpcCall('audio.capture', {
+      tabId: 1,
+      mockFilePath: strayFile,
+      mockNeedsRelocate: true,
+      mockTargetFilename: 'agent_edge_audio/relocated-test.mp3',
+      mockDownloadId: 9999,
+    });
+    const expectedRelocPath = join(customRoot, 'agent_edge_audio', 'relocated-test.mp3');
+    const cleanRelocById = await rpcCall('audio.cleanup', { downloadId: 9999 });
+    assert(
+      capReloc.ok &&
+        capReloc.result?.relocated === true &&
+        capReloc.result?.filePath === expectedRelocPath &&
+        !('needsRelocate' in (capReloc.result || {})) &&
+        !('targetFilename' in (capReloc.result || {})) &&
+        !existsSync(strayFile) &&
+        cleanRelocById.ok &&
+        cleanRelocById.result?.count === 1 &&
+        !existsSync(expectedRelocPath),
+      'needsRelocate=true 时原子移入 agent_edge_audio/ 且支持按 downloadId 清理已移入文件',
+    );
+
+    // 7.2) 参数缺失 (400) 与路径越界/遍历/空字节拒绝 (403)
+    const cleanMissing = await rpcCall('audio.cleanup', {});
+    const cleanTrav1 = await rpcCall('audio.cleanup', { filePath: '../secret.mp3' });
+    const cleanTrav2 = await rpcCall('cleanup_downloaded_audio', { filePath: join(audioDir, '..', 'secret.mp3') });
+    const cleanTravArr = await rpcCall('audio.cleanup', { filePaths: ['good.mp3', '..\\escape.mp3'] });
+    const cleanOutScope = await rpcCall('cleanup_downloaded_audio', {
+      filePath: process.platform === 'win32' ? 'C:\\Windows\\System32\\drivers\\etc\\hosts' : '/etc/passwd',
+    });
+    const cleanSubdir = await rpcCall('audio.cleanup', { filePath: join(audioDir, 'nested', 'bad.mp3') });
+    const cleanNull = await rpcCall('audio.cleanup', { filePath: 'bad\0.mp3' });
+    assert(cleanMissing.status === 400, 'audio.cleanup 缺少参数返回 400');
+    assert(
+      cleanTrav1.status === 403 &&
+        cleanTrav2.status === 403 &&
+        cleanTravArr.status === 403 &&
+        cleanOutScope.status === 403 &&
+        cleanSubdir.status === 403 &&
+        cleanNull.status === 403,
+      'audio.cleanup / cleanup_downloaded_audio 严格拦截 .. 遍历、越界路径、子目录与空字节 (403)',
+    );
+
+    // 7.3) 符号链接安全校验（若当前 Windows 权限不允许创建 symlink 则安全跳过）
+    let symlinkCreated = false;
+    try {
+      symlinkSync(symlinkTarget, symlinkInAudio);
+      symlinkCreated = true;
+    } catch {
+      ok('跳过 symlink 创建用例（当前环境无创建符号链接权限）');
+    }
+    if (symlinkCreated) {
+      const cleanSym = await rpcCall('audio.cleanup', { filePath: symlinkInAudio });
+      assert(cleanSym.status === 403 && existsSync(symlinkTarget), 'audio.cleanup 拒绝清理符号链接且不触碰目标文件 (403)');
+    }
+
+    // 7.4) 合法临时音频通过 unlinkSync 回退清理（包含 ~/Downloads/agent_edge_audio 与已登记自定义目录）
+    const cleanValid = await rpcCall('cleanup_downloaded_audio', { filePath: tempAudioFile });
+    const cleanCustom = await rpcCall('audio.cleanup', { filePath: customAudioFile });
+    const cleanById = await rpcCall('audio.cleanup', { downloadId: 9001 });
+    assert(
+      cleanValid.ok &&
+        cleanValid.result?.success === true &&
+        cleanValid.result?.count === 1 &&
+        !existsSync(tempAudioFile) &&
+        cleanCustom.ok &&
+        !existsSync(customAudioFile) &&
+        cleanById.ok &&
+        Array.isArray(cleanById.result?.erasedDownloadIds) &&
+        cleanById.result.erasedDownloadIds.includes(9001),
+      '合法音频文件通过 unlinkSync 回退与 downloadId 清理成功',
+    );
+
+    // 7.5) dom.fill 与 audio.capture/capture_page_audio 同 Tab 严格写串行
+    const [fill1, fill2] = await Promise.all([
+      rpcCall('dom.fill', { tabId: 1, selector: '#a', text: 'one', delayMs: 130, tag: 'f1' }),
+      rpcCall('dom.fill', { tabId: 1, selector: '#b', text: 'two', delayMs: 130, tag: 'f2' }),
+    ]);
+    assert(
+      fill1.ok && fill2.ok && fill1.result.t1 <= fill2.result.t0 + 2,
+      'dom.fill 同 Tab 并发调用严格串行排队',
+      `f1=[${fill1.result?.t0},${fill1.result?.t1}], f2=[${fill2.result?.t0},${fill2.result?.t1}]`,
+    );
+
+    const [capSer1, capSer2] = await Promise.all([
+      rpcCall('audio.capture', { tabId: 1, delayMs: 130, tag: 'ac1' }),
+      rpcCall('capture_page_audio', { tabId: 1, delayMs: 130, tag: 'ac2' }),
+    ]);
+    assert(
+      capSer1.ok && capSer2.ok && capSer1.result.t1 <= capSer2.result.t0 + 2,
+      'audio.capture / capture_page_audio 同 Tab 并发调用严格串行排队',
+      `ac1=[${capSer1.result?.t0},${capSer1.result?.t1}], ac2=[${capSer2.result?.t0},${capSer2.result?.t1}]`,
+    );
+
+    // 7.6) ctl.mjs cleanup-audio 参数校验回归（缺失值 / 非法整数 / 粘连 --all 不得误删文件）
+    writeFileSync(ctlGuardFile, Buffer.from('ID3-ctl-guard'));
+    const runCtl = (ctlArgs) =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const ch = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...ctlArgs], {
+          cwd: HERE,
+          env: {
+            ...process.env,
+            BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`,
+            BRIDGE_WS_PORT: String(WS_PORT),
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let err = '';
+        ch.stdout.on('data', (d) => (out += d.toString()));
+        ch.stderr.on('data', (d) => (err += d.toString()));
+        const timer = setTimeout(() => {
+          ch.kill('SIGKILL');
+          rejectPromise(new Error(`ctl.mjs 超时: ${ctlArgs.join(' ')}`));
+        }, 5000);
+        ch.on('exit', (code) => {
+          clearTimeout(timer);
+          resolvePromise({ code, out, err });
+        });
+      });
+
+    const ctlMissingId = await runCtl(['cleanup-audio', '--download-id']);
+    assert(ctlMissingId.code === 1, 'ctl cleanup-audio --download-id 缺参退出 code=1', `code=${ctlMissingId.code}`);
+
+    const ctlIdBeforeAll = await runCtl(['cleanup-audio', '--download-id', '--all']);
+    assert(
+      ctlIdBeforeAll.code === 1 && existsSync(ctlGuardFile),
+      'ctl cleanup-audio --download-id --all 退出 code=1 且未触发全删',
+      `code=${ctlIdBeforeAll.code}`,
+    );
+
+    const ctlBadIdWithAll = await runCtl(['cleanup-audio', '--download-id', 'abc', '--all']);
+    assert(
+      ctlBadIdWithAll.code === 1 && existsSync(ctlGuardFile),
+      'ctl cleanup-audio --download-id abc --all 退出 code=1 且 agent_edge_audio 临时文件完好',
+      `code=${ctlBadIdWithAll.code}`,
+    );
+
+    const ctlFileBeforeAll = await runCtl(['cleanup-audio', '--file', '--all']);
+    assert(
+      ctlFileBeforeAll.code === 1 && existsSync(ctlGuardFile),
+      'ctl cleanup-audio --file --all 退出 code=1 且未触发全删',
+      `code=${ctlFileBeforeAll.code}`,
+    );
+  } finally {
+    audioExt.sock.destroy();
+    await sleep(60);
+    for (const f of [tempAudioFile, ctlGuardFile, customAudioFile, symlinkInAudio, symlinkTarget]) {
+      try {
+        rmSync(f, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      rmSync(customRoot, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    if (!audioDirExistedBefore) {
+      try {
+        rmSync(audioDir, { recursive: false });
+      } catch {
+        /* ignore if non-empty */
+      }
+    }
+  }
 
   if (mainBridge) {
     const sd = await httpReq(HTTP_PORT, 'POST', '/shutdown', {

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.5.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.6.0）
 //
-// 仅暴露 7 个高内聚懒加载工具：
-//   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc
+// 暴露 9 个高内聚懒加载工具：
+//   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio
 // 所有调试信息只能写 stderr；stdout 严格只输出换行分隔的 JSON-RPC 2.0 消息。
 
 import { writeFileSync } from 'node:fs';
@@ -65,9 +65,11 @@ import {
   detachAll,
   waitFor,
   waitDom,
+  capturePageAudio,
+  cleanupDownloadedAudio,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '1.5.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '1.6.0' };
 const AGENT_ID = process.env.BRIDGE_AGENT_ID || `mcp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
 setDefaultAgentId(AGENT_ID);
 const HEALTH_CACHE_MS = 30_000;
@@ -117,7 +119,7 @@ const TOOLS = [
   {
     name: 'edge_read',
     description:
-      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text, "snapshot" interactive elements (penetrates same-origin iframes & Shadow DOM, returning ref e1/e2...), "fetch" logged-in same-origin URL, "storage" (localStorage/sessionStorage), or "cookies" (metadata).',
+      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text (with cross-origin iframe aggregation), "snapshot" interactive elements (penetrates same-origin & cross-origin iframes + Shadow DOM, returning ref e1/e2...), "fetch" logged-in same-origin URL, "storage" (localStorage/sessionStorage), or "cookies" (metadata).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -125,6 +127,7 @@ const TOOLS = [
         mode: { type: 'string', enum: ['read', 'snapshot', 'fetch', 'storage', 'cookies'], description: 'Defaults to "read".' },
         selector: { type: 'string', description: 'Optional CSS selector when mode="read".' },
         rootSelector: { type: 'string', description: 'Optional container CSS selector to scope mode="snapshot".' },
+        includeFrames: { type: 'boolean', description: 'Include same-origin and cross-origin child iframes for mode="read"/"snapshot" (default true).' },
         maxChars: { type: 'integer', description: 'Max text/body length for read/fetch (default 4000/8000).' },
         maxItems: { type: 'integer', description: 'Max interactive items for snapshot (default 80).' },
         viewportOnly: { type: 'boolean', description: 'Only include visible viewport items in snapshot.' },
@@ -294,6 +297,40 @@ const TOOLS = [
         cdpParams: { type: 'object', description: 'CDP params when cdpMethod is set.' },
         tab: { type: ['string', 'number'], description: 'Optional tabId / "active" / "url:<regex>" (auto-injected as tabId if omitted in params).' },
         timeoutMs: { type: 'integer', description: 'RPC timeout in ms (default 30000).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'capture_page_audio',
+    description:
+      'Silently capture page audio (mutes tab/media, sniffs iframes & Shadow DOM, optionally triggers lazy-load play & pauses) and download via Edge into Downloads/agent_edge_audio/, returning local filePath & metadata without Base64. Workflow: capture_page_audio -> inspect/transcribe local filePath -> answer via edge_read/edge_act -> cleanup_downloaded_audio.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
+        allFrames: { type: 'boolean', description: 'Traverse all frames including cross-origin iframes (default true).' },
+        triggerPlay: { type: 'boolean', description: 'Temporarily hook & trigger play to uncover lazy-loaded audio while muted (default true).' },
+        waitMs: { type: 'integer', description: 'Wait duration after triggering play before pausing (default 450, range 100-3000).' },
+        timeoutMs: { type: 'integer', description: 'Download completion timeout in ms (default 30000, range 1000-120000).' },
+        selector: { type: 'string', description: 'Optional CSS selector scoping media or play button.' },
+        urlPattern: { type: 'string', description: 'Optional regex/substring filter for candidate audio URLs.' },
+        filename: { type: 'string', description: 'Optional sanitized filename hint inside Downloads/agent_edge_audio/.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'cleanup_downloaded_audio',
+    description:
+      'Delete downloaded audio files strictly inside Downloads/agent_edge_audio/ and erase Edge download history entries after finishing a listening task.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Single local audio file path inside Downloads/agent_edge_audio/.' },
+        filePaths: { type: 'array', items: { type: 'string' }, description: 'Multiple local audio file paths inside Downloads/agent_edge_audio/.' },
+        downloadId: { type: 'integer', description: 'Edge downloadId returned by capture_page_audio.' },
+        all: { type: 'boolean', description: 'Delete all downloaded audio files inside Downloads/agent_edge_audio/.' },
       },
       additionalProperties: false,
     },
@@ -494,6 +531,7 @@ async function handleToolCall(name, args = {}) {
           viewportOnly: !!args.viewportOnly,
           filter: args.filter || '',
           rootSelector: args.rootSelector || null,
+          includeFrames: args.includeFrames !== false,
         });
       }
       if (mode === 'cookies') {
@@ -523,6 +561,7 @@ async function handleToolCall(name, args = {}) {
       return await domRead(tabId, {
         selector: args.selector || null,
         maxChars: Number(args.maxChars || 4000),
+        includeFrames: args.includeFrames !== false,
       });
     }
 
@@ -624,6 +663,30 @@ async function handleToolCall(name, args = {}) {
         params.tabId = await resolveTabFast(args.tab);
       }
       return await rpc(args.method, params, timeoutMs);
+    }
+
+    case 'capture_page_audio': {
+      await ensureReadyFast();
+      const tabId = await resolveTabFast(args.tab);
+      return await capturePageAudio(tabId, {
+        allFrames: args.allFrames !== false,
+        triggerPlay: args.triggerPlay !== false,
+        ...(args.waitMs != null ? { waitMs: Number(args.waitMs) } : {}),
+        ...(args.timeoutMs != null ? { timeoutMs: Number(args.timeoutMs) } : {}),
+        ...(args.selector ? { selector: args.selector } : {}),
+        ...(args.urlPattern ? { urlPattern: args.urlPattern } : {}),
+        ...(args.filename ? { filename: args.filename } : {}),
+      });
+    }
+
+    case 'cleanup_downloaded_audio': {
+      await ensureReadyFast();
+      return await cleanupDownloadedAudio({
+        ...(args.filePath ? { filePath: args.filePath } : {}),
+        ...(Array.isArray(args.filePaths) ? { filePaths: args.filePaths } : {}),
+        ...(args.downloadId != null ? { downloadId: Number(args.downloadId) } : {}),
+        ...(args.all ? { all: true } : {}),
+      });
     }
 
     default:

@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v1.5.0)
+# Agent Edge Bridge (v1.6.0)
 
 [English](#english) | [中文](#中文)
 
@@ -13,6 +13,10 @@
 ### Highlights
 
 - **Zero External Dependencies**: Pure Node.js standard library (`node >= 18`, no `npm install`), ~23–60 MB RSS footprint.
+- **Silent Audio Capture & Modern Framework Filling (v1.6.0)**:
+  - **Zero-Playback Native Audio Extraction (`capture_page_audio`)**: Applies a refcounted tab mute lock plus forced media muting across all frames (including cross-origin `<iframe>` & Open Shadow DOM), sniffs `<audio>`/`<video>`/`<source>` + Performance resource entries (auto-triggering lazy-loaded players with a temporary `HTMLMediaElement.prototype.play` hook and pausing immediately), and saves directly via Edge's native download pipeline into `Downloads/agent_edge_audio/` returning an absolute local `filePath` (zero Base64, with `blob:`/403 frame-fetch `<a download>` + bridge atomic relocation fallback).
+  - **Confined Audio Cleanup (`cleanup_downloaded_audio`)**: Strictly confined to `Downloads/agent_edge_audio/` (blocks `..` traversal, UNC/drive-relative paths, and symlinks), removing files from disk and erasing Edge download history by `filePath`, `filePaths`, `downloadId`, or `all`.
+  - **Cross-Frame DOM & Vue/React Compatible Filling**: `dom.read` and `dom.snapshot` traverse cross-origin `<iframe>`s (`includeFrames`, `frameId`); zero-yellow-bar `dom.fill` (preferred by `fill`/`fill_ref`), `dom.select`, and `dom.click` invoke the target window's native `value` setter, sync React `_valueTracker`, and dispatch `focus` -> `input` -> `change` -> `blur` events cleanly.
 - **Same-Window Multi-Agent Concurrency (v1.5.0)**:
   - **Exclusive Tab Leases**: `tab.claim` / `tab.renew` / `tab.release` / `tab.leases` (supports atomic background tab creation via `url`, HTTP `409` cross-agent guard, `leasedBy` annotation in `tabs.list`, `autoDiscardable: false` anti-sleep, plus auto-cleanup on tab close or MCP exit).
   - **Per-Tab Write Serialization Queue**: Actions across different `tabId`s run 100% in parallel (`read` `~7.5 ms`, `snapshot` `~4.9 ms`, `scroll` `~3.4 ms`, `dom_click` `~5.1 ms` across 3 concurrent background tabs), while concurrent mutations on the same `tabId` serialize safely.
@@ -43,7 +47,7 @@ agent-edge-bridge/
 │   ├── ws-lite.mjs               # Minimal RFC 6455 WebSocket server
 │   ├── client.mjs                # Zero-dependency Node.js client library
 │   ├── ctl.mjs                   # CLI entrypoint (edge-ctl)
-│   ├── mcp-server.mjs            # Stdio MCP Server (7 cohesive tools)
+│   ├── mcp-server.mjs            # Stdio MCP Server (9 cohesive tools)
 │   ├── start-bridge.ps1          # Windows daemon manager
 │   ├── start-bridge.sh           # macOS / Linux daemon manager
 │   ├── install-autostart.ps1     # Windows user-level Task Scheduler setup
@@ -102,17 +106,19 @@ agent-edge-bridge/
    }
    ```
 
-### MCP Tools (7 Cohesive Tools)
+### MCP Tools (9 Cohesive Tools)
 
 | Tool | Purpose |
 | --- | --- |
 | `edge_tabs` | `list`, `health`, `open`, `close`, `close_blanks`, `activate`, `focus`, `back`, `forward`, `reload`, `detach`, `detach_all`, `claim`, `release`, `leases` |
-| `edge_read` | Zero-yellow-bar `read`, `snapshot` (with `rootSelector` / `viewportOnly` / `filter`), `fetch`, `storage`, `cookies` |
+| `edge_read` | Zero-yellow-bar `read` (`includeFrames`), `snapshot` (cross-origin `iframe` & Shadow DOM, `rootSelector`, `viewportOnly`, `filter`, `includeFrames`), `fetch`, `storage`, `cookies` |
 | `edge_eval` | Evaluate JavaScript in the active/target tab with live cookies |
-| `edge_act` | Single action or `steps[]` batch (`continueOnError`): `nav`, `hover*`, `click*` (`button`/`clickCount`), `dom_click`, `fill*`, `select`, `upload`, `drag`, `type`, `press`, `scroll` (`mode`: `auto`/`dom`/`wheel`), `wait` (`MutationObserver` + `hidden`), `dialog_*`, `storage_set`, `detach` |
+| `edge_act` | Single action or `steps[]` batch (`continueOnError`): `nav`, `hover*`, `click*` (`button`/`clickCount`), `dom_click`, `fill*` (Vue/React native setter + events), `select`, `upload`, `drag`, `type`, `press`, `scroll` (`mode`: `auto`/`dom`/`wheel`), `wait` (`MutationObserver` + `hidden`), `dialog_*`, `storage_set`, `detach` |
 | `edge_shot` | Primer-accelerated screenshot (`png`/`jpeg`, `autoFocus`/`restoreFocus`, `mark: true` Set-of-Mark, `ref`/`selector`/`clip` crop) or `format: "pdf"` |
 | `edge_net` | Bounded `net_start`/`net_stop`/`net_list`/`net_body` & `console_start`/`console_stop`/`console_list` |
 | `edge_rpc` | Direct bridge RPC or raw CDP command escape hatch |
+| `capture_page_audio` | Silent cross-frame audio sniffing & Edge native download to `Downloads/agent_edge_audio/` returning local `filePath` (zero Base64) |
+| `cleanup_downloaded_audio` | Strictly confined cleanup for `Downloads/agent_edge_audio/` temp files & Edge download records (`filePath`/`filePaths`/`downloadId`/`all`) |
 
 ### CLI Quick Reference (`edge-ctl`)
 
@@ -129,6 +135,8 @@ edge-ctl hover-ref --active e2
 edge-ctl click-ref --active e3 --double
 edge-ctl dom-click 12345 "#submit-btn" --agent worker-a
 edge-ctl fill-ref --active e4 "hello"
+edge-ctl capture-audio --active
+edge-ctl cleanup-audio "<filePath>"
 edge-ctl shot --active out.jpg --mark --jpeg
 edge-ctl shot --active card.png --ref e5
 edge-ctl cookies --active --domain github.com
@@ -167,6 +175,10 @@ npm run smoke      # Live Edge browser smoke test
 ### 核心特性
 
 - **零第三方依赖**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`），桥进程常驻内存仅约 **23–60 MB RSS**。
+- **静默网页抓音与现代框架自动填题（v1.6.0）**：
+  - **零外放原生音频捕获（`capture_page_audio`）**：叠加标签页引用计数静音锁与全框媒体静音，穿透同源/跨域 `<iframe>` 与 Open Shadow DOM 多源嗅探音频（支持懒加载触发 + 脱离 DOM 的 `Audio.prototype.play` 钩子并在等待后立即暂停），走 Edge 原生下载通道落盘至 `Downloads/agent_edge_audio/` 并直接返回本地 `filePath`（严禁回传 Base64，内置 `blob:`/`403` 帧内 `fetch` + `<a download>` 及本地桥原子重定位兜底）。
+  - **安全目录音频清理（`cleanup_downloaded_audio`）**：严格限定在 `Downloads/agent_edge_audio/` 根目录（拦截 `..` 遍历、UNC/盘符相对路径与符号链接），支持按 `filePath`、`filePaths`、`downloadId` 或 `all` 删除磁盘文件并擦除 Edge 下载记录。
+  - **跨 Frame DOM 与 Vue/React 双向绑定兼容**：`dom.read` 与 `dom.snapshot` 支持跨同源/跨域 `<iframe>` 提取（`includeFrames`、`frameId`）；无黄条 `dom.fill`（`fill`/`fill_ref` 优先路径）、`dom.select` 与 `dom.click` 自动调用目标窗口原生 `value` setter、同步 React `_valueTracker` 并派发完整 `focus` -> `input` -> `change` -> `blur` 事件流。
 - **同窗口多 Agent 并发（v1.5.0）**：
   - **标签页独占租约**：`tab.claim` / `tab.renew` / `tab.release` / `tab.leases`（支持指定 `url` 后台静默开页并认领、HTTP `409` 跨 Agent 越权拦截、`tabs.list` 标注 `leasedBy`、`autoDiscardable: false` 防休眠，标签关闭或 MCP 退出自动释放）。
   - **按 `tabId` 隔离的写操作串行队列**：跨标签页 100% 真并行（3 路并发实测 `read 7.5 ms`、`snapshot 4.9 ms`、`scroll 3.4 ms`、`dom_click 5.1 ms`），同标签页并发写入自动严格排队。

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.5.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.6.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
@@ -10,8 +10,20 @@
 //   - 1 MB 日志自动轮转（bridge.log -> bridge.log.1）
 
 import { createServer } from 'node:http';
-import { appendFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import {
+  appendFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createWsServer } from './ws-lite.mjs';
 
@@ -31,7 +43,9 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
+const IS_WIN32 = process.platform === 'win32';
+const AUDIO_DIR = resolve(homedir(), 'Downloads', 'agent_edge_audio');
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const STALE_MS = 45_000; // 扩展每 15-20s 发 ping；45s 无任何消息视为半开/休眠断开
 const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;
@@ -125,12 +139,14 @@ let rpcErrorCount = 0;
 
 const tabLeases = new Map(); // tabId -> { tabId, agentId, clientId, label, acquiredAt, ttlMs, expiresAt }
 const tabQueues = new Map(); // tabId -> Promise
+const capturedAudioFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, audioUrl, mime, fileSize, capturedAt }
 const SHARED_READ_METHODS = new Set(['dom.read', 'page.fetch', 'storage.get', 'cookies.get', 'net.list', 'console.list', 'dialog.status']);
 const SERIALIZED_METHODS = new Set([
   'click', 'hover', 'drag', 'type', 'press', 'keys', 'scroll', 'nav', 'nav.history', 'file.upload',
-  'dom.snapshot', 'dom.unmark', 'dom.resolveRef', 'dom.locate', 'dom.locateText', 'dom.fillPrep',
+  'dom.snapshot', 'dom.unmark', 'dom.resolveRef', 'dom.locate', 'dom.locateText', 'dom.fillPrep', 'dom.fill',
   'dom.select', 'dom.click', 'screenshot', 'page.pdf', 'storage.set', 'dialog.config', 'dialog.handle',
   'tab.activate', 'tab.attach', 'tab.detach', 'tab.close', 'tab.keepAwake',
+  'audio.capture', 'capture_page_audio',
 ]);
 
 function isEntryAlive(entry) {
@@ -417,6 +433,157 @@ class HttpError extends Error {
   }
 }
 
+/* ------------------------------------------------- 音频下载目录安全校验 */
+
+function normalizePathForCompare(p) {
+  const r = resolve(p);
+  return IS_WIN32 ? r.toLowerCase() : r;
+}
+
+function hasDotDotSegment(rawPath) {
+  return String(rawPath)
+    .split(/[\\/]+/)
+    .some((seg) => seg === '..');
+}
+
+function relocateCapturedAudioIfNeeded(res) {
+  if (!res || typeof res.filePath !== 'string' || res.needsRelocate !== true) return;
+  const rawPath = res.filePath;
+  if (!rawPath || rawPath.includes('\0') || hasDotDotSegment(rawPath) || !isAbsolute(rawPath)) {
+    throw new HttpError(403, `拒绝重定位非法音频路径: ${rawPath}`);
+  }
+  const src = resolve(rawPath);
+  const st = lstatSync(src);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new HttpError(403, `拒绝重定位符号链接或非常规文件: ${src}`);
+  }
+  const destDir = basename(dirname(src)).toLowerCase() === 'agent_edge_audio'
+    ? dirname(src)
+    : resolve(dirname(src), 'agent_edge_audio');
+  mkdirSync(destDir, { recursive: true });
+  const dirStat = lstatSync(destDir);
+  if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(destDir)) !== normalizePathForCompare(destDir)) {
+    throw new HttpError(403, `拒绝写入非法的 agent_edge_audio 目录: ${destDir}`);
+  }
+  let rawName = basename(String(res.targetFilename || basename(src)));
+  rawName = rawName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!rawName || rawName === '.' || rawName === '..') rawName = `${Date.now()}.mp3`;
+  const dotIdx = rawName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName;
+  const ext = dotIdx > 0 ? rawName.slice(dotIdx) : '';
+  let destPath = resolve(destDir, rawName);
+  let counter = 1;
+  while (existsSync(destPath)) {
+    destPath = resolve(destDir, `${stem}-${counter}${ext}`);
+    counter++;
+  }
+  renameSync(src, destPath);
+  res.filePath = destPath;
+  res.relocated = true;
+  delete res.needsRelocate;
+  delete res.targetFilename;
+}
+
+function recordCapturedAudioFile(res) {
+  const rawPath = res?.filePath;
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) return false;
+  if (hasDotDotSegment(rawPath)) return false;
+  if (!isAbsolute(rawPath)) return false;
+  const resolved = resolve(rawPath);
+  if (basename(dirname(resolved)).toLowerCase() !== 'agent_edge_audio') return false;
+  const key = normalizePathForCompare(resolved);
+  capturedAudioFiles.set(key, {
+    filePath: resolved,
+    downloadId: res.downloadId ?? null,
+    audioUrl: res.audioUrl || null,
+    mime: res.mime || null,
+    fileSize: res.fileSize ?? null,
+    capturedAt: Date.now(),
+  });
+  return true;
+}
+
+function validateAudioPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+    throw new HttpError(403, '拒绝访问：非法音频路径');
+  }
+  if (hasDotDotSegment(rawPath)) {
+    throw new HttpError(403, `拒绝访问：音频路径禁止包含 ".." (${rawPath})`);
+  }
+  if (IS_WIN32 && /^[a-zA-Z]:(?![\\/])/.test(rawPath)) {
+    throw new HttpError(403, `拒绝访问：禁止盘符相对路径 (${rawPath})`);
+  }
+
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(AUDIO_DIR, rawPath);
+  const normCandidate = normalizePathForCompare(candidate);
+  const normAudioDir = normalizePathForCompare(AUDIO_DIR);
+  const audioDirPrefix = normAudioDir.endsWith(sep) ? normAudioDir : normAudioDir + sep;
+  const parentDir = dirname(candidate);
+  const normParent = normalizePathForCompare(parentDir);
+
+  const inAudioDir = normCandidate !== normAudioDir && normCandidate.startsWith(audioDirPrefix);
+  const inCapturedRegistry =
+    capturedAudioFiles.has(normCandidate) && basename(parentDir).toLowerCase() === 'agent_edge_audio';
+
+  if (inAudioDir) {
+    if (normParent !== normAudioDir) {
+      throw new HttpError(403, `拒绝访问：仅允许清理 agent_edge_audio 根目录下的音频文件 (${rawPath})`);
+    }
+    if (existsSync(AUDIO_DIR)) {
+      let dirStat;
+      try {
+        dirStat = lstatSync(AUDIO_DIR);
+      } catch {
+        throw new HttpError(403, `拒绝访问：无法校验音频目录 (${rawPath})`);
+      }
+      if (dirStat.isSymbolicLink()) {
+        throw new HttpError(403, '拒绝访问：agent_edge_audio 目录不能为符号链接');
+      }
+      const realAudioDir = normalizePathForCompare(realpathSync(AUDIO_DIR));
+      const realParent = normalizePathForCompare(realpathSync(parentDir));
+      if (realParent !== realAudioDir) {
+        throw new HttpError(403, `拒绝访问：音频目录存在非法符号链接 (${rawPath})`);
+      }
+    }
+  } else if (inCapturedRegistry) {
+    try {
+      const parentStat = lstatSync(parentDir);
+      if (parentStat.isSymbolicLink()) {
+        throw new HttpError(403, `拒绝访问：音频目录不能为符号链接 (${rawPath})`);
+      }
+      if (normalizePathForCompare(realpathSync(parentDir)) !== normParent) {
+        throw new HttpError(403, `拒绝访问：音频目录包含符号链接 (${rawPath})`);
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      if (err?.code !== 'ENOENT') {
+        throw new HttpError(403, `拒绝访问：无法校验音频目录 (${rawPath})`);
+      }
+    }
+  } else {
+    throw new HttpError(403, `拒绝访问：路径越界，仅允许清理 Downloads/agent_edge_audio/ 下的文件 (${rawPath})`);
+  }
+
+  let fileStat = null;
+  try {
+    fileStat = lstatSync(candidate);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      throw new HttpError(403, `拒绝访问：无法读取音频文件状态 (${rawPath})`);
+    }
+  }
+  if (fileStat) {
+    if (fileStat.isSymbolicLink()) {
+      throw new HttpError(403, `拒绝访问：禁止清理符号链接文件 (${rawPath})`);
+    }
+    if (!fileStat.isFile()) {
+      throw new HttpError(403, `拒绝访问：目标不是常规文件 (${rawPath})`);
+    }
+  }
+
+  return candidate;
+}
+
 /* ------------------------------------------------- 多 Agent 租约与同 Tab 串行队列 */
 
 function pruneExpiredLeases(now = Date.now()) {
@@ -644,6 +811,175 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     return annotateAndSyncTabs(tabs, clientId || pickPrimary()?.clientId || '');
   }
 
+  if (method === 'audio.cleanup' || method === 'cleanup_downloaded_audio') {
+    const hasFilePath = params.filePath !== undefined && params.filePath !== null;
+    if (params.filePaths !== undefined && params.filePaths !== null && !Array.isArray(params.filePaths)) {
+      throw new HttpError(400, 'audio.cleanup 参数 filePaths 必须为数组');
+    }
+    const rawFilePaths = Array.isArray(params.filePaths) ? params.filePaths : [];
+    const hasFilePaths = rawFilePaths.length > 0;
+    const hasDownloadId = params.downloadId !== undefined && params.downloadId !== null;
+    const isAll = params.all === true;
+
+    if (!hasFilePath && !hasFilePaths && !hasDownloadId && !isAll) {
+      throw new HttpError(400, 'audio.cleanup 需要至少指定 filePath、filePaths、downloadId 或 all: true');
+    }
+
+    let parsedDownloadId = null;
+    if (hasDownloadId) {
+      parsedDownloadId = Number(params.downloadId);
+      if (!Number.isInteger(parsedDownloadId) || parsedDownloadId <= 0) {
+        throw new HttpError(400, `无效 downloadId: ${params.downloadId}`);
+      }
+    }
+
+    const explicitTargets = new Map(); // normPath -> resolvedPath
+    if (hasFilePath) {
+      const valid = validateAudioPath(params.filePath);
+      explicitTargets.set(normalizePathForCompare(valid), valid);
+    }
+    for (const raw of rawFilePaths) {
+      const valid = validateAudioPath(raw);
+      explicitTargets.set(normalizePathForCompare(valid), valid);
+    }
+
+    const extTarget = clientId ? findClientById(clientId) : pickPrimary();
+    if (hasDownloadId && !extTarget) {
+      throw new HttpError(503, '扩展未连接，无法按 downloadId 清理');
+    }
+
+    const deletedSet = new Map(); // normPath -> filePath
+    const erasedIds = new Set();
+    const notFound = [];
+    const diskTargets = new Map(explicitTargets);
+    if (parsedDownloadId != null) {
+      for (const [norm, rec] of [...capturedAudioFiles.entries()]) {
+        if (rec?.downloadId === parsedDownloadId && rec?.filePath) {
+          try {
+            const validated = validateAudioPath(rec.filePath);
+            diskTargets.set(norm, validated);
+          } catch {
+            /* ignore stale or invalid registry entry */
+          }
+        }
+      }
+    }
+
+    if (extTarget) {
+      const extParams = {
+        ...(explicitTargets.size > 0 ? { filePaths: [...explicitTargets.values()] } : {}),
+        ...(parsedDownloadId != null ? { downloadId: parsedDownloadId } : {}),
+        ...(isAll ? { all: true } : {}),
+      };
+      try {
+        const extRes = await rpc('audio.cleanup', extParams, timeoutMs, waitConnectMs, clientId);
+        if (Array.isArray(extRes?.removedPaths)) {
+          for (const p of extRes.removedPaths) {
+            if (typeof p === 'string' && p.trim() && !hasDotDotSegment(p)) {
+              const resolved = resolve(p);
+              const norm = normalizePathForCompare(resolved);
+              deletedSet.set(norm, resolved);
+            }
+          }
+        }
+        if (Array.isArray(extRes?.erasedDownloadIds)) {
+          for (const id of extRes.erasedDownloadIds) {
+            const num = Number(id);
+            if (Number.isFinite(num)) {
+              erasedIds.add(num);
+            }
+          }
+        }
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (/unauthorized|forbidden|outside|agent_edge_audio|拒绝|越权|非法|traversal|\.\./i.test(msg)) {
+          throw new HttpError(403, msg);
+        }
+        if (/unknown method/i.test(msg) && !hasDownloadId) {
+          log('extension audio.cleanup unavailable, falling back to local unlink:', msg);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (isAll) {
+      if (existsSync(AUDIO_DIR)) {
+        const dirStat = lstatSync(AUDIO_DIR);
+        if (dirStat.isSymbolicLink()) {
+          throw new HttpError(403, '拒绝访问：agent_edge_audio 目录不能为符号链接');
+        }
+        for (const dirent of readdirSync(AUDIO_DIR, { withFileTypes: true })) {
+          if (!dirent.isSymbolicLink() && dirent.isFile()) {
+            const candidate = resolve(AUDIO_DIR, dirent.name);
+            const validated = validateAudioPath(candidate);
+            diskTargets.set(normalizePathForCompare(validated), validated);
+          }
+        }
+      }
+      for (const [norm, rec] of [...capturedAudioFiles.entries()]) {
+        if (rec?.filePath) {
+          try {
+            const validated = validateAudioPath(rec.filePath);
+            diskTargets.set(norm, validated);
+          } catch {
+            /* ignore stale or invalid registry entry */
+          }
+        }
+      }
+    }
+
+    for (const [norm, targetPath] of diskTargets) {
+      if (deletedSet.has(norm)) {
+        capturedAudioFiles.delete(norm);
+        continue;
+      }
+      const validated = validateAudioPath(targetPath);
+      let st = null;
+      try {
+        st = lstatSync(validated);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') {
+          throw new HttpError(403, `拒绝访问：无法读取音频文件状态 (${validated})`);
+        }
+      }
+
+      if (st) {
+        if (st.isSymbolicLink() || !st.isFile()) {
+          throw new HttpError(403, `拒绝访问：禁止清理符号链接或非常规文件 (${validated})`);
+        }
+        unlinkSync(validated);
+        deletedSet.set(norm, validated);
+      } else {
+        capturedAudioFiles.delete(norm);
+        if (!deletedSet.has(norm) && explicitTargets.has(norm)) {
+          notFound.push(validated);
+        }
+      }
+    }
+
+    for (const norm of deletedSet.keys()) {
+      capturedAudioFiles.delete(norm);
+    }
+    if (erasedIds.size > 0) {
+      for (const [k, rec] of [...capturedAudioFiles.entries()]) {
+        if (rec?.downloadId != null && erasedIds.has(Number(rec.downloadId))) {
+          capturedAudioFiles.delete(k);
+        }
+      }
+    }
+
+    const deletedFiles = [...deletedSet.values()];
+    const erasedDownloadIds = [...erasedIds];
+    return {
+      success: true,
+      deletedFiles,
+      erasedDownloadIds,
+      notFound,
+      count: deletedFiles.length,
+    };
+  }
+
   const effAgent = String(agentId || '').trim();
   if (method === 'tab.close') {
     const ids = Array.isArray(params.tabIds)
@@ -660,13 +996,25 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     return ids.length === 1 ? await enqueueTabOp(ids[0], runClose) : await runClose();
   }
 
+  let res;
   if (params && params.tabId !== undefined) {
     assertTabAccess(params.tabId, effAgent, method, params);
     if (needsTabSerialization(method, params)) {
-      return await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId));
+      res = await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId));
+    } else {
+      res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+    }
+  } else {
+    res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+  }
+
+  if ((method === 'audio.capture' || method === 'capture_page_audio') && res && typeof res.filePath === 'string') {
+    relocateCapturedAudioIfNeeded(res);
+    if (!recordCapturedAudioFile(res)) {
+      throw new Error(`下载文件路径异常（不在 agent_edge_audio 目录内）: ${res.filePath}`);
     }
   }
-  return await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+  return res;
 }
 
 async function readBody(req, maxBytes = MAX_BODY_BYTES) {

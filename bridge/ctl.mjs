@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.5.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.6.0）
 //
 // 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
 // 支持 zero-bar 只读 / Snapshot 2.0 (iframe+ShadowDOM+ref+SoM) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
@@ -68,6 +68,8 @@ import {
   detachAll,
   waitFor,
   waitDom,
+  capturePageAudio,
+  cleanupDownloadedAudio,
 } from './client.mjs';
 
 const rawArgs = process.argv.slice(2);
@@ -91,7 +93,7 @@ const VALUE_FLAGS = new Set([
   'x', 'y', 'dx', 'file', 'f', 'filter', 'type', 'level', 'limit', 'method',
   'body', 'headers', 'value', 'label', 'index', 'area', 'key', 'prompt',
   'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
-  'agent', 'ttl', 'mode',
+  'agent', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
 ]);
 
 function parseArgs(args) {
@@ -113,13 +115,35 @@ function parseArgs(args) {
           flags[key] = true;
         }
       }
-    } else if (a === '-f' && args[i + 1]) {
-      flags.f = args[++i];
+    } else if (a === '-f') {
+      if (args[i + 1] && !args[i + 1].startsWith('--')) flags.f = args[++i];
+      else flags.f = true;
     } else {
       pos.push(a);
     }
   }
   return { pos, flags };
+}
+
+function optStrFlag(flags, key, { allowEmpty = false } = {}) {
+  const v = flags[key];
+  if (v === undefined) return null;
+  if (typeof v !== 'string') die(`参数 --${key} 缺少值`);
+  if (!allowEmpty && !v.trim()) die(`参数 --${key} 不能为空`);
+  return v;
+}
+
+function optNumFlag(flags, key, { integer = false, min = null } = {}) {
+  const v = flags[key];
+  if (v === undefined) return null;
+  if (typeof v !== 'string' || !v.trim()) die(`参数 --${key} 缺少有效数字值`);
+  const s = v.trim();
+  if (integer && !/^-?\d+$/.test(s)) die(`参数 --${key} 必须为整数: ${v}`);
+  const n = Number(s);
+  if (!Number.isFinite(n)) die(`参数 --${key} 不是有效数字: ${v}`);
+  if (integer && !Number.isSafeInteger(n)) die(`参数 --${key} 超出安全整数范围: ${v}`);
+  if (min !== null && n < min) die(`参数 --${key} 不能小于 ${min}: ${v}`);
+  return n;
 }
 
 function readStdin() {
@@ -239,9 +263,20 @@ async function runStep(step) {
       return r.value;
     }
     case 'read':
-      return await domRead(tabId, { selector: step.sel || step.selector || null, maxChars: Number(step.max || 4000) });
+      return await domRead(tabId, { selector: step.sel || step.selector || null, maxChars: Number(step.max || 4000), includeFrames: step.includeFrames !== false });
     case 'snapshot':
-      return await snapshot(tabId, { max: Number(step.max || 80), viewportOnly: !!step.viewportOnly, filter: step.filter || '' });
+      return await snapshot(tabId, { max: Number(step.max || 80), viewportOnly: !!step.viewportOnly, filter: step.filter || '', includeFrames: step.includeFrames !== false });
+    case 'capture-audio':
+    case 'audio-capture':
+      return await capturePageAudio(tabId, {
+        allFrames: step.allFrames !== false,
+        triggerPlay: step.triggerPlay !== false,
+        waitMs: step.waitMs ?? 450,
+        timeoutMs: step.timeoutMs ?? 30000,
+        selector: step.sel || step.selector || null,
+        urlPattern: step.urlPattern || null,
+        filename: step.filename || null,
+      });
     case 'fetch':
       return await pageFetch(tabId, step.url, { method: step.method, headers: step.headers, body: step.body, maxChars: step.maxChars });
     case 'dialog':
@@ -452,8 +487,9 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId } = await resolveTabFromArgs(pos, flags);
     const res = await domRead(tabId, {
-      selector: flags.sel || null,
-      maxChars: Number(flags.max || 4000),
+      selector: optStrFlag(flags, 'sel'),
+      maxChars: optNumFlag(flags, 'max', { integer: true, min: 1 }) ?? 4000,
+      includeFrames: !flags['no-frames'],
     });
     console.log(JSON.stringify(res, null, 2));
   },
@@ -462,10 +498,11 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId } = await resolveTabFromArgs(pos, flags);
     const snap = await snapshot(tabId, {
-      max: Number(flags.max || 80),
+      max: optNumFlag(flags, 'max', { integer: true, min: 1 }) ?? 80,
       viewportOnly: !!flags.viewport,
-      filter: flags.filter || '',
-      rootSelector: flags.root || null,
+      filter: optStrFlag(flags, 'filter', { allowEmpty: true }) ?? '',
+      rootSelector: optStrFlag(flags, 'root'),
+      includeFrames: !flags['no-frames'],
     });
     if (flags.json) {
       console.log(JSON.stringify(snap, null, 2));
@@ -578,9 +615,12 @@ const cmds = {
   async 'dom-click'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = flags.sel || restPos.join(' ');
-    if (!sel) die('用法: edge-ctl dom-click <tab> "<css>"');
-    console.log(JSON.stringify(await domClick(tabId, sel)));
+    const sel = optStrFlag(flags, 'sel') || restPos.join(' ');
+    if (!sel) die('用法: edge-ctl dom-click <tab> "<css>" [--frame <id>] [--no-frames]');
+    console.log(JSON.stringify(await domClick(tabId, sel, {
+      frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
+      allFrames: !flags['no-frames'],
+    })));
   },
 
   async type() {
@@ -596,8 +636,12 @@ const cmds = {
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const sel = restPos[0];
     const text = restPos.slice(1).join(' ');
-    if (!sel) die('用法: edge-ctl fill <tab> "<css>" "<text>" [--no-clear]');
-    console.log(JSON.stringify(await fill(tabId, sel, text, { clear: !flags['no-clear'] })));
+    if (!sel) die('用法: edge-ctl fill <tab> "<css>" "<text>" [--no-clear] [--frame <id>] [--no-frames]');
+    console.log(JSON.stringify(await fill(tabId, sel, text, {
+      clear: !flags['no-clear'],
+      frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
+      allFrames: !flags['no-frames'],
+    })));
   },
 
   async 'fill-ref'() {
@@ -612,12 +656,14 @@ const cmds = {
   async select() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = flags.sel || restPos[0];
-    if (!sel) die('用法: edge-ctl select <tab> "<css>" --value <v> | --label <文本> | --index <n>');
+    const sel = optStrFlag(flags, 'sel') || restPos[0];
+    if (!sel) die('用法: edge-ctl select <tab> "<css>" --value <v> | --label <文本> | --index <n> [--frame <id>] [--no-frames]');
     const res = await selectOption(tabId, sel, {
-      value: flags.value ?? null,
-      label: flags.label ?? null,
-      index: flags.index != null ? Number(flags.index) : null,
+      value: optStrFlag(flags, 'value', { allowEmpty: true }),
+      label: optStrFlag(flags, 'label', { allowEmpty: true }),
+      index: optNumFlag(flags, 'index', { integer: true, min: 0 }),
+      frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
+      allFrames: !flags['no-frames'],
     });
     console.log(JSON.stringify(res));
   },
@@ -833,11 +879,82 @@ const cmds = {
     const params = parseJsonOrKvArgs(restPos.slice(1), flags);
     console.log(JSON.stringify(await rpc('cdp', { tabId, method, params }, 60000), null, 2));
   },
+
+  async 'capture-audio'() {
+    const waitMs = optNumFlag(flags, 'wait', { min: 0 }) ?? 450;
+    const timeoutMs = optNumFlag(flags, 'timeout', { min: 1 }) ?? 30000;
+    const selector = optStrFlag(flags, 'sel');
+    const urlPattern = optStrFlag(flags, 'pattern');
+    const filename = optStrFlag(flags, 'filename');
+    await ensureReady({ autoStart: true });
+    const { tabId } = await resolveTabFromArgs(pos, flags);
+    const res = await capturePageAudio(tabId, {
+      allFrames: !flags['no-frames'],
+      triggerPlay: !flags['no-trigger'],
+      waitMs,
+      timeoutMs,
+      selector,
+      urlPattern,
+      filename,
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async 'audio-capture'() {
+    return await cmds['capture-audio']();
+  },
+
+  async 'cleanup-audio'() {
+    const filePaths = [...pos];
+    const fileFlag = optStrFlag(flags, 'file');
+    if (fileFlag) filePaths.push(fileFlag);
+    const fFlag = optStrFlag(flags, 'f');
+    if (fFlag) filePaths.push(fFlag);
+
+    let downloadId = null;
+    if (flags['download-id'] !== undefined) {
+      const rawId = flags['download-id'];
+      if (typeof rawId !== 'string' || !/^\d+$/.test(rawId.trim())) {
+        die(`参数 --download-id 必须为正整数: ${String(rawId)}`);
+      }
+      const parsed = Number(rawId.trim());
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        die(`参数 --download-id 必须为大于 0 的安全整数: ${rawId}`);
+      }
+      downloadId = parsed;
+    }
+
+    const all = !!flags.all;
+    if (!filePaths.length && downloadId == null && !all) {
+      die('用法: edge-ctl cleanup-audio [<filePath...>] [--file <path>] [--download-id <id>] [--all] [--json]');
+    }
+    if (downloadId != null) {
+      await ensureReady({ autoStart: true });
+    } else {
+      try {
+        await health();
+      } catch {
+        const h = await startBridgeDetached({ waitSec: 6 });
+        if (!h) die('启动桥失败');
+      }
+    }
+    const res = await cleanupDownloadedAudio({
+      ...(filePaths.length === 1 ? { filePath: filePaths[0] } : {}),
+      ...(filePaths.length > 1 ? { filePaths } : {}),
+      ...(downloadId != null ? { downloadId } : {}),
+      all,
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async 'audio-cleanup'() {
+    return await cmds['cleanup-audio']();
+  },
 };
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.5.0) — 用法: edge-ctl <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v1.6.0) — 用法: edge-ctl <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （所有命令均支持 --agent <id> 携带并发租约身份）
 
@@ -849,8 +966,8 @@ if (!fn) {
   back <tab> | forward <tab> | reload <tab> [--hard]
 
 无黄条只读 & Snapshot 2.0 (穿透 iframe / Shadow DOM):
-  read <tab> [--sel <css>] [--max N]
-  snapshot <tab> [--viewport] [--root <css>] [--filter <kw>] [--max N] [--json]
+  read <tab> [--sel <css>] [--max N] [--no-frames]
+  snapshot <tab> [--viewport] [--root <css>] [--filter <kw>] [--max N] [--no-frames] [--json]
   fetch <tab> <url> [--method POST] [--body "..."]
   storage <get|set> <tab> [key] [val] [--session] [--values]
   cookies <tab> [--domain <d>] [--all]
@@ -860,10 +977,14 @@ if (!fn) {
   nav <tab> <url> | wait <tab> --sel|--hidden|--text|--url|--js "<条件>"
   hover <tab> <x> <y> | hover-ref <tab> <e1> | hover-sel <tab> "<css>"
   click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> "<css>" | click-text <tab> "<文本>" [--right|--double] | dom-click <tab> "<css>"
-  fill <tab> "<css>" "<文本>" | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
+  fill <tab> "<css>" "<文本>" [--no-clear] | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
   select <tab> "<css>" --value|--label|--index | upload <tab> "<css>" <files...>
   drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy> [--mode auto|dom|wheel] [--sel "<css>"]
   dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]
+
+音频提取与清理:
+  capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--filename <name>] [--json]
+  cleanup-audio [<filePath...>] [--file <path>] [--download-id <id>] [--all] [--json]
 
 截图 / PDF / 抓包 / 批量:
   shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale]

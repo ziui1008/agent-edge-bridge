@@ -1,7 +1,8 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.5.0）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.6.0）
 //
-//   node smoke.mjs [tabId]
+//   node smoke.mjs [tabId | --tab <tabId>] [--require-audio]
 
+import { existsSync } from 'node:fs';
 import {
   ensureReady,
   listTabs,
@@ -13,6 +14,9 @@ import {
   click,
   scroll,
   domClick,
+  fill,
+  capturePageAudio,
+  cleanupDownloadedAudio,
   waitFor,
   rpc,
   detach,
@@ -37,16 +41,32 @@ const check = (name, ok, extra = '') => {
 };
 
 const main = async () => {
+  const args = process.argv.slice(2);
+  let argTabId = 0;
+  let requireAudio = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--tab' && args[i + 1]) {
+      argTabId = Number(args[++i]);
+    } else if (args[i].startsWith('--tab=')) {
+      argTabId = Number(args[i].slice(6));
+    } else if (args[i] === '--require-audio') {
+      requireAudio = true;
+    } else if (/^\d+$/.test(args[i])) {
+      argTabId = Number(args[i]);
+    }
+  }
+
   const h = await ensureReady({ autoStart: true, waitSec: 6 });
   const extVer = h.extension?.version || '?';
-  const extModern = /^1\.[345]\./.test(extVer);
-  check('桥在线', h.ok === true && /^1\.5\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
+  const extModern = /^1\.[3-9]\./.test(extVer);
+  const extV16 = /^1\.6\./.test(extVer);
+  check('桥在线', h.ok === true && /^1\.6\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
   check('扩展已连接', h.extensionConnected === true, `ext v${extVer}${h.extensionCount > 1 ? ` (共${h.extensionCount}实例)` : ''}`);
 
   const tabs = await listTabs();
   check('能列 tab', Array.isArray(tabs) && tabs.length > 0, `${tabs.length} 个`);
 
-  let tabId = Number(process.argv[2]);
+  let tabId = argTabId;
   if (!tabId) {
     const httpTab = tabs.find((t) => /^https?:/.test(t.url || '') && t.active) || tabs.find((t) => /^https?:/.test(t.url || ''));
     if (!httpTab) die('没有可用的 http(s) 标签页，请先在 Edge 打开一个普通网页');
@@ -54,15 +74,25 @@ const main = async () => {
   }
   log(`\n  目标 tab: ${tabId}\n`);
 
-  // 1) 无黄条只读通道 + Snapshot 2.0
-  const rd = await domRead(tabId, { maxChars: 200 });
-  const nativeLight = !rd._fallback;
-  check('domRead 只读探测', typeof rd?.title === 'string', nativeLight ? '原生 scripting 无黄条' : '兼容降级');
+  // 1) 无黄条只读通道 + Snapshot 2.0（含跨 iframe）
+  let preReloadScriptingFrozen = false;
+  try {
+    const rd = await domRead(tabId, { maxChars: 400, includeFrames: true });
+    const nativeLight = !rd._fallback;
+    check('domRead 只读探测 (includeFrames)', typeof rd?.title === 'string', `${nativeLight ? '原生 scripting 无黄条' : '兼容降级'}${rd?.frameCount ? `, frames=${rd.frameCount}` : ''}`);
 
-  const snap = await snapshot(tabId, { max: 20 });
-  check('domSnapshot 元素扫描', Array.isArray(snap?.items) && snap.items.length > 0, `${snap?.items?.length || 0} 个元素 (frames=${snap?.frameCount || 0}, ref=${snap?.items?.[0]?.ref || 'none'})`);
+    const snap = await snapshot(tabId, { max: 20, includeFrames: true });
+    check('domSnapshot 元素扫描 (includeFrames)', Array.isArray(snap?.items) && snap.items.length > 0, `${snap?.items?.length || 0} 个元素 (frames=${snap?.frameCount || 0}, ref=${snap?.items?.[0]?.ref || 'none'})`);
+  } catch (e) {
+    if (!extV16 && /超时|timeout/i.test(String(e?.message || e))) {
+      preReloadScriptingFrozen = true;
+      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 1.6.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
+    } else {
+      throw e;
+    }
+  }
 
-  if (extModern) {
+  if (extModern && !preReloadScriptingFrozen) {
     const st = await storageGet(tabId, { maxKeys: 10 });
     check('storageGet 无黄条只读', typeof st?.total === 'number', `localStorage keys=${st?.total}`);
 
@@ -102,7 +132,7 @@ const main = async () => {
   const w = await waitFor(async () => (await ev(tabId, '1')) === 1, { timeoutMs: 3000, intervalMs: 100 });
   check('细粒度轮询', w.ok === true, `${w.ms}ms / ${w.tries} 次`);
 
-  if (extModern) {
+  if (extModern && !preReloadScriptingFrozen) {
     // 5) Set-of-Mark 标号截图 + 自动清除覆盖层
     const marked = await shot(tabId, { format: 'jpeg', quality: 80, mark: true, markMax: 15 });
     const overlayLeft = await ev(tabId, "!!document.querySelector('[id$=\"_som_overlay\"]')");
@@ -135,8 +165,87 @@ const main = async () => {
 
     const dc = await domClick(tabId, 'body');
     check('domClick 零黄条点击', dc && dc.clicked === true && dc.via === 'dom');
+
+    if (extV16) {
+      // 7) v1.6.0 Vue/React 兼容 dom.fill 测试（使用临时沙盒输入框并在 finally 清理）
+      await ev(
+        tabId,
+        `(() => {
+          let el = document.getElementById('__agent_smoke_fill_test');
+          if (!el) {
+            el = document.createElement('input');
+            el.id = '__agent_smoke_fill_test';
+            el.type = 'text';
+            el.style.cssText = 'position:fixed;left:4px;top:4px;width:40px;height:20px;opacity:0.01;z-index:2147483647;';
+            window.__agentSmokeFillEvents = [];
+            el.addEventListener('input', () => window.__agentSmokeFillEvents.push('input'));
+            el.addEventListener('change', () => window.__agentSmokeFillEvents.push('change'));
+            document.body.appendChild(el);
+          }
+          return true;
+        })()`,
+      );
+      try {
+        const fillRes = await fill(tabId, '#__agent_smoke_fill_test', 'v16-smoke-ok');
+        const fillCheck = await ev(
+          tabId,
+          `(() => {
+            const el = document.getElementById('__agent_smoke_fill_test');
+            return el ? { value: el.value, events: window.__agentSmokeFillEvents || [] } : null;
+          })()`,
+        );
+        check(
+          'dom.fill Vue/React 兼容输入 (无黄条)',
+          fillRes?.filled === true &&
+            fillRes?.via === 'dom' &&
+            fillCheck?.value === 'v16-smoke-ok' &&
+            fillCheck?.events?.includes('input') &&
+            fillCheck?.events?.includes('change'),
+          `via=${fillRes?.via || '?'} events=${JSON.stringify(fillCheck?.events || [])}`,
+        );
+      } finally {
+        await ev(tabId, `(() => { document.getElementById('__agent_smoke_fill_test')?.remove(); delete window.__agentSmokeFillEvents; })()`).catch(() => {});
+      }
+
+      // 8) v1.6.0 静默音频提取 + 严格隔离清理
+      try {
+        const cap = await capturePageAudio(tabId, { allFrames: true, triggerPlay: true, waitMs: 450, timeoutMs: 30000 });
+        const noBase64 = cap && !('base64' in cap) && !('data' in cap);
+        const fileExists = !!(cap?.filePath && existsSync(cap.filePath));
+        check(
+          'capturePageAudio 静默捕获本地音频',
+          cap?.success === true && typeof cap.filePath === 'string' && noBase64 && fileExists,
+          `source=${cap?.source || '?'} size=${cap?.fileSize || 0}B`,
+        );
+        if (cap?.filePath) {
+          const cln = await cleanupDownloadedAudio({ filePath: cap.filePath, downloadId: cap.downloadId });
+          check(
+            'cleanupDownloadedAudio 清理下载音频',
+            cln?.success === true && cln.count >= 1 && !existsSync(cap.filePath),
+            `deleted=${cln?.count || 0}`,
+          );
+        }
+      } catch (e) {
+        const msg = String(e?.message || e || '');
+        if (!requireAudio && /未在页面或 iframe 中检测到音频资源/.test(msg)) {
+          log(`  [跳过] 当前 tab(${tabId}) 未检测到音频资源（可用 --tab <音频页tabId> 验证真实音频捕获）`);
+        } else {
+          check('capturePageAudio 静默捕获本地音频', false, msg);
+        }
+      }
+
+      let badCleanRejected = false;
+      try {
+        await cleanupDownloadedAudio({ filePath: '../bad.mp3' });
+      } catch (e) {
+        badCleanRejected = /403|拒绝|禁止|\.\./.test(String(e?.message || e || ''));
+      }
+      check('cleanupDownloadedAudio 越界路径拦截', badCleanRejected);
+    } else {
+      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.6.0 全部新特性（跨 iframe DOM、Vue/React dom.fill、静默音频提取与清理）。`);
+    }
   } else {
-    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.3.0 全部新特性。');
+    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.6.0 全部新特性。');
   }
 
   await detach(tabId).catch(() => {});

@@ -1,9 +1,10 @@
-// background.js — Agent Edge Bridge（扩展侧 v1.5.0）
+// background.js — Agent Edge Bridge（扩展侧 v1.6.0）
 //
 // 两条通道：
-//   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot / dom.wait / dom.locateText / dom.select / dom.click / page.fetch / storage / nav.history，不弹黄条）
+//   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / audio.capture / audio.cleanup / page.fetch / storage / nav.history，不弹黄条）
 //   2) 完整 CDP 通道：chrome.debugger（交互 / 自动切焦点截图 / PDF / 上传 / 拖拽 / 网络抓包 / Console 捕获 / 弹窗拦截）
 
+const VERSION = '1.6.0';
 const DEFAULT_WS = 'ws://127.0.0.1:9223';
 const RECONNECT_MIN_MS = 1000;
 const RECONNECT_MAX_MS = 30000;
@@ -34,6 +35,10 @@ const netState = new Map(); // tabId -> { enabled, max, items, byId }
 const consoleState = new Map(); // tabId -> { enabled, max, items }
 const dialogState = new Map(); // tabId -> { autoMode, promptText, pending, history }
 const snapshotRefs = new Map(); // tabId -> Map<ref, item> (LRU capped at MAX_REF_TABS)
+const tabMuteLocks = new Map(); // tabId -> { count: number, wasMuted: boolean }
+const pendingAudioRenames = new Map(); // token -> { targetFilename, resolveDownloadId }
+const pendingDirectAudioByUrl = new Map(); // url -> [{ targetFilename, createdAt }]
+const pendingDirectAudioById = new Map(); // downloadId -> { targetFilename, url }
 
 const log = (...a) => console.log('[agent-bridge]', ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -128,7 +133,7 @@ function connect() {
       type: 'hello',
       clientId: clientId || 'ext',
       ua: navigator.userAgent,
-      version: chrome.runtime.getManifest().version,
+      version: chrome.runtime.getManifest().version || VERSION,
     });
     clearTimers();
     globalThis.__pingTimer = setInterval(() => {
@@ -405,13 +410,68 @@ chrome.debugger.onDetach.addListener((source) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   clearTabState(tabId);
+  tabMuteLocks.delete(tabId);
   send({ type: 'tab.removed', tabId });
 });
+
+if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+    const hay = `${item.filename || ''} ${item.url || ''}`;
+    const m = hay.match(/__agent_edge_audio_([a-z0-9]+)/i);
+    if (m) {
+      const entry = pendingAudioRenames.get(m[1]);
+      if (!entry) return;
+      try {
+        suggest({ filename: entry.targetFilename, conflictAction: 'uniquify' });
+      } catch {
+        /* ignore */
+      }
+      if (typeof entry.resolveDownloadId === 'function') {
+        entry.resolveDownloadId(item.id);
+      }
+      return;
+    }
+
+    let directEntry = pendingDirectAudioById.get(item.id);
+    if (!directEntry && (!item.byExtensionId || item.byExtensionId === chrome.runtime.id)) {
+      const urlQueue =
+        (item.url && pendingDirectAudioByUrl.get(item.url)) ||
+        (item.finalUrl && pendingDirectAudioByUrl.get(item.finalUrl));
+      if (urlQueue && urlQueue.length) {
+        directEntry = urlQueue[0];
+      }
+    }
+    if (directEntry && directEntry.targetFilename) {
+      try {
+        suggest({ filename: directEntry.targetFilename, conflictAction: 'uniquify' });
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+}
 
 /* ----------------------------------------------------- 轻量脚本（无黄条） */
 
 function pageReadFunc(selector, maxChars) {
   const dpr = window.devicePixelRatio || 1;
+  let inFrame = false;
+  let crossOriginFrame = false;
+  if (window !== window.top) {
+    inFrame = true;
+    try {
+      let cur = window;
+      while (cur !== window.top) {
+        if (!cur.frameElement || !cur.parent || !cur.parent.document) {
+          crossOriginFrame = true;
+          break;
+        }
+        cur = cur.parent;
+      }
+    } catch {
+      crossOriginFrame = true;
+    }
+  }
   const base = {
     title: document.title,
     url: location.href,
@@ -429,6 +489,7 @@ function pageReadFunc(selector, maxChars) {
     return {
       ...base,
       found: true,
+      ...(inFrame ? { inFrame: true, crossOriginFrame } : {}),
       tag: el.tagName.toLowerCase(),
       text: (el.innerText || el.textContent || '').trim().slice(0, maxChars),
       value: 'value' in el ? String(el.value ?? '').slice(0, maxChars) : undefined,
@@ -610,6 +671,8 @@ function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, rootSel
   const offViewEntries = [];
   let totalFound = 0;
   let frameCount = 0;
+  let hasCrossOriginFrames = false;
+  const crossOriginIframes = [];
   const hasCheckVisibility = typeof Element !== 'undefined' && typeof Element.prototype.checkVisibility === 'function';
 
   function walkRoot(root, win, offX, offY, inFrame, inShadow, depth) {
@@ -699,23 +762,38 @@ function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, rootSel
         walkRoot(node.shadowRoot, win, offX, offY, inFrame, true, depth + 1);
       }
       if (node.tagName === 'IFRAME') {
+        let crossOrigin = false;
+        let cdoc = null;
+        let cwin = null;
         try {
-          const cdoc = node.contentDocument;
-          const cwin = node.contentWindow;
-          if (cdoc && cwin) {
-            const ir = node.getBoundingClientRect();
-            const cs = win.getComputedStyle(node);
-            if (cs.display !== 'none' && cs.visibility !== 'hidden' && ir.width >= 2 && ir.height >= 2) {
-              frameCount++;
-              const bl = parseFloat(cs.borderLeftWidth) || 0;
-              const bt = parseFloat(cs.borderTopWidth) || 0;
-              const pl = parseFloat(cs.paddingLeft) || 0;
-              const pt = parseFloat(cs.paddingTop) || 0;
-              walkRoot(cdoc, cwin, offX + ir.left + bl + pl, offY + ir.top + bt + pt, true, inShadow, depth + 1);
-            }
-          }
+          cdoc = node.contentDocument;
+          cwin = node.contentWindow;
+          if (!cdoc || !cwin) crossOrigin = true;
         } catch {
-          /* cross-origin iframe */
+          crossOrigin = true;
+        }
+        const ir = node.getBoundingClientRect();
+        const cs = win.getComputedStyle(node);
+        if (cs.display !== 'none' && cs.visibility !== 'hidden' && ir.width >= 2 && ir.height >= 2) {
+          const bl = parseFloat(cs.borderLeftWidth) || 0;
+          const bt = parseFloat(cs.borderTopWidth) || 0;
+          const pl = parseFloat(cs.paddingLeft) || 0;
+          const pt = parseFloat(cs.paddingTop) || 0;
+          const nextOffX = offX + ir.left + bl + pl;
+          const nextOffY = offY + ir.top + bt + pt;
+          if (!crossOrigin && cdoc && cwin) {
+            frameCount++;
+            walkRoot(cdoc, cwin, nextOffX, nextOffY, true, inShadow, depth + 1);
+          } else {
+            hasCrossOriginFrames = true;
+            crossOriginIframes.push({
+              src: node.getAttribute('src') || node.src || '',
+              left: Math.round(nextOffX),
+              top: Math.round(nextOffY),
+              w: Math.round(ir.width),
+              h: Math.round(ir.height),
+            });
+          }
         }
         continue;
       }
@@ -763,7 +841,329 @@ function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, rootSel
     viewport: { w: vw, h: vh },
     frameCount,
     totalFound,
+    hasCrossOriginFrames,
+    crossOriginIframes,
     items,
+  };
+}
+
+function pageDrawMarksFunc(items) {
+  const oldOverlay = document.getElementById('__agent_som_overlay');
+  if (oldOverlay) oldOverlay.remove();
+  if (!Array.isArray(items) || !items.length) return { drawn: 0 };
+  const ov = document.createElement('div');
+  ov.id = '__agent_som_overlay';
+  ov.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;';
+  let count = 0;
+  for (const it of items) {
+    if (!it || !it.inViewport) continue;
+    const box = document.createElement('div');
+    box.style.cssText = `position:fixed;left:${it.left}px;top:${it.top}px;width:${it.w}px;height:${it.h}px;border:1.5px solid #e11d48;box-sizing:border-box;background:rgba(225,29,72,0.06);`;
+    const badge = document.createElement('span');
+    badge.textContent = it.ref || '';
+    const badgeTop = it.top >= 16 ? -15 : 0;
+    badge.style.cssText = `position:absolute;left:0;top:${badgeTop}px;background:#e11d48;color:#fff;font:bold 11px/14px Consolas,monospace;padding:0 3px;border-radius:2px;white-space:nowrap;`;
+    box.appendChild(badge);
+    ov.appendChild(box);
+    count++;
+  }
+  if (count > 0) {
+    (document.body || document.documentElement).appendChild(ov);
+  }
+  return { drawn: count };
+}
+
+function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText) {
+  if (window === window.top) return { skipped: true };
+  let reachableFromTop = true;
+  try {
+    let cur = window;
+    while (cur !== window.top) {
+      const fe = cur.frameElement;
+      if (!fe || !cur.parent || !cur.parent.document) {
+        reachableFromTop = false;
+        break;
+      }
+      cur = cur.parent;
+    }
+  } catch {
+    reachableFromTop = false;
+  }
+  if (reachableFromTop) return { skipped: true };
+
+  const filterLower = String(filterText || '').trim().toLowerCase();
+  const SKIP_SUBTREE = {
+    SCRIPT: 1,
+    STYLE: 1,
+    NOSCRIPT: 1,
+    TEMPLATE: 1,
+    SVG: 1,
+    MATH: 1,
+    HEAD: 1,
+    OPTION: 1,
+    OPTGROUP: 1,
+  };
+  function collectTextWithoutHiddenTags(el) {
+    let out = '';
+    const stack = [];
+    for (let c = el.lastChild; c; c = c.previousSibling) stack.push(c);
+    while (stack.length) {
+      const n = stack.pop();
+      if (n.nodeType === 3) out += n.nodeValue;
+      else if (n.nodeType === 1 && !SKIP_SUBTREE[n.tagName]) {
+        for (let c = n.lastChild; c; c = c.previousSibling) stack.push(c);
+      }
+    }
+    return out;
+  }
+  function fastText(el) {
+    const tag = el.tagName;
+    let raw = '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      raw = el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '';
+    } else if (tag === 'SELECT') {
+      raw =
+        el.getAttribute('aria-label') ||
+        el.getAttribute('title') ||
+        (el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].textContent : '') ||
+        '';
+    } else {
+      if (el.childElementCount === 0) raw = el.textContent || '';
+      else if (el.querySelector && el.querySelector('style,script,noscript')) raw = collectTextWithoutHiddenTags(el);
+      else raw = el.textContent || '';
+      if (!raw || !raw.trim()) raw = el.getAttribute('aria-label') || el.getAttribute('title') || '';
+    }
+    return String(raw).replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+  function cssEscapeIdent(s) {
+    if (typeof CSS !== 'undefined' && CSS.escape) return CSS.escape(s);
+    return String(s).replace(/([^\w-])/g, '\\$1');
+  }
+  function isUniqueMatch(scope, sel, el) {
+    try {
+      return scope.querySelector(sel) === el;
+    } catch {
+      return false;
+    }
+  }
+  function uniqueSelector(el, rootDoc) {
+    const scope = rootDoc || document;
+    if (el.id) {
+      const sel = '#' + cssEscapeIdent(el.id);
+      if (scope === document) {
+        if (scope.getElementById(el.id) === el) return sel;
+      } else if (scope.querySelector && isUniqueMatch(scope, sel, el)) return sel;
+    }
+    const name = el.getAttribute && el.getAttribute('name');
+    const tag = el.tagName.toLowerCase();
+    if (name) {
+      const sel = `${tag}[name="${String(name).replace(/"/g, '\\"')}"]`;
+      if (scope.querySelector && isUniqueMatch(scope, sel, el)) return sel;
+    }
+    const aria = el.getAttribute && el.getAttribute('aria-label');
+    if (aria && aria.length <= 60) {
+      const sel = `${tag}[aria-label="${String(aria).replace(/"/g, '\\"')}"]`;
+      if (scope.querySelector && isUniqueMatch(scope, sel, el)) return sel;
+    }
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+      const t = cur.tagName.toLowerCase();
+      if (cur.id) {
+        parts.unshift('#' + cssEscapeIdent(cur.id));
+        break;
+      }
+      let prevCnt = 0;
+      let sib = cur.previousElementSibling;
+      while (sib) {
+        if (sib.tagName === cur.tagName) prevCnt++;
+        sib = sib.previousElementSibling;
+      }
+      let hasNextSame = false;
+      if (prevCnt === 0) {
+        let ns = cur.nextElementSibling;
+        while (ns) {
+          if (ns.tagName === cur.tagName) {
+            hasNextSame = true;
+            break;
+          }
+          ns = ns.nextElementSibling;
+        }
+      }
+      parts.unshift(prevCnt > 0 || hasNextSame ? `${t}:nth-of-type(${prevCnt + 1})` : t);
+      cur = cur.parentElement;
+      if (!cur || cur.nodeType !== 1 || cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
+    }
+    return parts.join(' > ');
+  }
+
+  const interactiveSel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[onclick],[tabindex]';
+  const hasCheckVisibility = typeof Element !== 'undefined' && typeof Element.prototype.checkVisibility === 'function';
+  const entries = [];
+  let totalFound = 0;
+
+  function walkChild(root, inShadow, depth) {
+    if (!root || depth > 4 || entries.length >= maxItems) return;
+    const matches = root.querySelectorAll(interactiveSel);
+    totalFound += matches.length;
+    for (let i = 0; i < matches.length; i++) {
+      if (entries.length >= maxItems) break;
+      const el = matches[i];
+      if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'hidden') continue;
+      let rawText;
+      let placeholder;
+      if (filterLower) {
+        rawText = fastText(el);
+        placeholder = el.getAttribute('placeholder') || '';
+        const matchHay = `${el.tagName} ${el.getAttribute('role') || ''} ${rawText} ${placeholder}`.toLowerCase();
+        if (!matchHay.includes(filterLower)) continue;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      if (hasCheckVisibility) {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      } else {
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+      }
+      if (!filterLower) {
+        rawText = fastText(el);
+        placeholder = el.getAttribute('placeholder') || '';
+      }
+      entries.push({
+        item: {
+          tag: el.tagName.toLowerCase(),
+          role: el.getAttribute('role') || undefined,
+          type: el.getAttribute('type') || undefined,
+          text: rawText || undefined,
+          placeholder: placeholder || undefined,
+          value: 'value' in el && el.tagName !== 'BUTTON' ? String(el.value ?? '').slice(0, 40) || undefined : undefined,
+          checked: typeof el.checked === 'boolean' ? el.checked : undefined,
+          disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true' || undefined,
+          inViewport: true,
+          inFrame: true,
+          crossOriginFrame: true,
+          inShadow: inShadow || undefined,
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+          left: Math.round(r.left),
+          top: Math.round(r.top),
+          w: Math.round(r.width),
+          h: Math.round(r.height),
+          selector: uniqueSelector(el, root),
+        },
+      });
+    }
+    const startNode = root.nodeType === 9 && root.body ? root.body : root;
+    const stack = [];
+    for (let c = startNode.lastElementChild; c; c = c.previousElementSibling) {
+      if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+    }
+    while (stack.length && entries.length < maxItems) {
+      const node = stack.pop();
+      if (node.shadowRoot) walkChild(node.shadowRoot, true, depth + 1);
+      if (node.tagName === 'IFRAME') continue;
+      for (let c = node.lastElementChild; c; c = c.previousElementSibling) {
+        if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+      }
+    }
+  }
+
+  walkChild(document, false, 0);
+  return {
+    skipped: false,
+    url: location.href,
+    totalFound,
+    items: entries.map((e) => e.item),
+  };
+}
+
+function pageGetIframeOffsetFunc(frameUrl, scrollIntoViewFirst) {
+  const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
+  const iframes = [];
+  function collectIframes(root, win, offX, offY, depth) {
+    if (!root || depth > 5) return;
+    const list = root.querySelectorAll ? root.querySelectorAll('iframe') : [];
+    for (let i = 0; i < list.length; i++) {
+      const node = list[i];
+      iframes.push({ node, win, offX, offY });
+      try {
+        if (node.contentDocument && node.contentWindow) {
+          const ir = node.getBoundingClientRect();
+          const cs = win.getComputedStyle(node);
+          const bl = parseFloat(cs.borderLeftWidth) || 0;
+          const bt = parseFloat(cs.borderTopWidth) || 0;
+          const pl = parseFloat(cs.paddingLeft) || 0;
+          const pt = parseFloat(cs.paddingTop) || 0;
+          collectIframes(node.contentDocument, node.contentWindow, offX + ir.left + bl + pl, offY + ir.top + bt + pt, depth + 1);
+        }
+      } catch {
+        /* cross-origin */
+      }
+    }
+    const startNode = root.nodeType === 9 && root.body ? root.body : root;
+    const stack = [];
+    for (let c = startNode.lastElementChild; c; c = c.previousElementSibling) {
+      if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+    }
+    while (stack.length) {
+      const n = stack.pop();
+      if (n.shadowRoot) collectIframes(n.shadowRoot, win, offX, offY, depth + 1);
+      for (let c = n.lastElementChild; c; c = c.previousElementSibling) {
+        if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+      }
+    }
+  }
+  collectIframes(document, window, 0, 0, 0);
+  if (!iframes.length) return { offX: 0, offY: 0, matched: false };
+
+  let target = null;
+  if (frameUrl) {
+    const targetLower = String(frameUrl).toLowerCase();
+    for (const entry of iframes) {
+      const rawSrc = entry.node.getAttribute('src') || entry.node.src || '';
+      if (!rawSrc) continue;
+      let absSrc = rawSrc;
+      try {
+        absSrc = new URL(rawSrc, location.href).href;
+      } catch {
+        /* ignore */
+      }
+      if (absSrc.toLowerCase() === targetLower || rawSrc.toLowerCase() === targetLower) {
+        target = entry;
+        break;
+      }
+    }
+    if (!target) {
+      for (const entry of iframes) {
+        const rawSrc = entry.node.getAttribute('src') || entry.node.src || '';
+        if (rawSrc && (targetLower.includes(rawSrc.toLowerCase()) || rawSrc.toLowerCase().includes(targetLower))) {
+          target = entry;
+          break;
+        }
+      }
+    }
+  }
+  if (!target && iframes.length === 1) target = iframes[0];
+  if (!target) return { offX: 0, offY: 0, matched: false };
+
+  if (scrollIntoViewFirst) {
+    try {
+      target.node.scrollIntoView({ block: 'center', inline: 'center' });
+    } catch {
+      /* ignore */
+    }
+  }
+  const ir = target.node.getBoundingClientRect();
+  const cs = target.win.getComputedStyle(target.node);
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const pl = parseFloat(cs.paddingLeft) || 0;
+  const pt = parseFloat(cs.paddingTop) || 0;
+  return {
+    offX: Math.round(target.offX + ir.left + bl + pl),
+    offY: Math.round(target.offY + ir.top + bt + pt),
+    matched: true,
   };
 }
 
@@ -1150,11 +1550,11 @@ async function pageFetchFunc(url, method, headers, body, maxChars) {
 
 function pageSelectFunc(selector, value, label, index) {
   const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
-  function findSelect(root, depth) {
+  function findSelect(root, win, inFrame, inShadow, depth) {
     if (!root || depth > 5) return null;
     try {
       const hit = root.querySelector(selector);
-      if (hit) return hit;
+      if (hit) return { el: hit, win, inFrame, inShadow };
     } catch {
       /* ignore */
     }
@@ -1166,13 +1566,13 @@ function pageSelectFunc(selector, value, label, index) {
     while (stack.length) {
       const el = stack.pop();
       if (el.shadowRoot) {
-        const s = findSelect(el.shadowRoot, depth + 1);
+        const s = findSelect(el.shadowRoot, win, inFrame, true, depth + 1);
         if (s) return s;
       }
       if (el.tagName === 'IFRAME') {
         try {
-          if (el.contentDocument) {
-            const s = findSelect(el.contentDocument, depth + 1);
+          if (el.contentDocument && el.contentWindow) {
+            const s = findSelect(el.contentDocument, el.contentWindow, true, inShadow, depth + 1);
             if (s) return s;
           }
         } catch {
@@ -1187,10 +1587,11 @@ function pageSelectFunc(selector, value, label, index) {
     return null;
   }
 
-  const sel = findSelect(document, 0);
-  if (!sel || sel.tagName !== 'SELECT') {
-    return { ok: false, error: `找不到 <select> 元素: ${selector}` };
+  const found = findSelect(document, window, window !== window.top, false, 0);
+  if (!found || !found.el || found.el.tagName !== 'SELECT') {
+    return { ok: false, notFound: true, error: `找不到 <select> 元素: ${selector}` };
   }
+  const { el: sel, win, inFrame, inShadow } = found;
   const opts = Array.from(sel.options);
   let targetIdx = -1;
   if (index != null && Number.isInteger(index) && index >= 0 && index < opts.length) {
@@ -1204,15 +1605,55 @@ function pageSelectFunc(selector, value, label, index) {
   if (targetIdx < 0) {
     return {
       ok: false,
+      notFound: false,
+      optionNotFound: true,
       error: '未找到匹配的 option',
       available: opts.slice(0, 30).map((o, i) => ({ index: i, value: o.value, label: o.text.trim() })),
     };
   }
+  try {
+    sel.scrollIntoView({ block: 'center', inline: 'center' });
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (typeof sel.focus === 'function') sel.focus({ preventScroll: true });
+    sel.dispatchEvent(new win.FocusEvent('focus', { bubbles: false, composed: true }));
+    sel.dispatchEvent(new win.FocusEvent('focusin', { bubbles: true, composed: true }));
+  } catch {
+    /* ignore */
+  }
+  const prevValue = String(sel.value ?? '');
+  const nextValue = opts[targetIdx].value;
   sel.selectedIndex = targetIdx;
-  sel.value = opts[targetIdx].value;
-  sel.dispatchEvent(new Event('input', { bubbles: true }));
-  sel.dispatchEvent(new Event('change', { bubbles: true }));
-  return { ok: true, index: targetIdx, value: opts[targetIdx].value, label: opts[targetIdx].text.trim() };
+  const desc = win.HTMLSelectElement && Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'value');
+  if (desc && desc.set) desc.set.call(sel, nextValue);
+  else sel.value = nextValue;
+  if (sel._valueTracker && typeof sel._valueTracker.setValue === 'function') {
+    sel._valueTracker.setValue(prevValue === nextValue && nextValue !== '' ? '' : prevValue);
+  }
+  try {
+    sel.dispatchEvent(new win.InputEvent('input', { bubbles: true, composed: true, inputType: 'insertReplacementText', data: nextValue }));
+  } catch {
+    sel.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+  }
+  sel.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
+  try {
+    if (typeof sel.blur === 'function') sel.blur();
+    sel.dispatchEvent(new win.FocusEvent('blur', { bubbles: false, composed: true }));
+    sel.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true, composed: true }));
+  } catch {
+    /* ignore */
+  }
+  return {
+    ok: true,
+    index: targetIdx,
+    value: nextValue,
+    label: opts[targetIdx].text.trim(),
+    ...(inFrame ? { inFrame: true } : {}),
+    ...(inShadow ? { inShadow: true } : {}),
+    ...(window !== window.top ? { frameUrl: location.href } : {}),
+  };
 }
 
 function pageStorageGetFunc(area, key, includeValues, maxKeys) {
@@ -1305,11 +1746,11 @@ function pageScrollFunc(dx, dy, selector) {
 
 function pageDomClickFunc(selector) {
   const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
-  function findDeep(root, inFrame, inShadow, depth) {
+  function findDeep(root, win, inFrame, inShadow, depth) {
     if (!root || depth > 5) return null;
     try {
       const hit = root.querySelector(selector);
-      if (hit) return { el: hit, inFrame, inShadow };
+      if (hit) return { el: hit, win, inFrame, inShadow };
     } catch {
       /* ignore */
     }
@@ -1321,13 +1762,13 @@ function pageDomClickFunc(selector) {
     while (stack.length) {
       const el = stack.pop();
       if (el.shadowRoot) {
-        const s = findDeep(el.shadowRoot, inFrame, true, depth + 1);
+        const s = findDeep(el.shadowRoot, win, inFrame, true, depth + 1);
         if (s) return s;
       }
       if (el.tagName === 'IFRAME') {
         try {
-          if (el.contentDocument) {
-            const s = findDeep(el.contentDocument, true, inShadow, depth + 1);
+          if (el.contentDocument && el.contentWindow) {
+            const s = findDeep(el.contentDocument, el.contentWindow, true, inShadow, depth + 1);
             if (s) return s;
           }
         } catch {
@@ -1342,9 +1783,9 @@ function pageDomClickFunc(selector) {
     return null;
   }
 
-  const found = findDeep(document, false, false, 0);
-  if (!found) return { clicked: false };
-  const { el, inFrame, inShadow } = found;
+  const found = findDeep(document, window, window !== window.top, false, 0);
+  if (!found) return { clicked: false, notFound: true };
+  const { el, win, inFrame, inShadow } = found;
   try {
     el.scrollIntoView({ block: 'center', inline: 'center' });
   } catch {
@@ -1355,7 +1796,54 @@ function pageDomClickFunc(selector) {
   } catch {
     /* ignore */
   }
-  el.click();
+  const r = el.getBoundingClientRect();
+  const cx = Math.round(r.left + r.width / 2);
+  const cy = Math.round(r.top + r.height / 2);
+  if (typeof win.PointerEvent === 'function') {
+    for (const type of ['pointerdown', 'pointerup']) {
+      try {
+        el.dispatchEvent(
+          new win.PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clientX: cx,
+            clientY: cy,
+            button: 0,
+            buttons: type === 'pointerdown' ? 1 : 0,
+            pointerId: 1,
+            pointerType: 'mouse',
+            view: win,
+          }),
+        );
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  for (const type of ['mousedown', 'mouseup']) {
+    try {
+      el.dispatchEvent(
+        new win.MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          clientX: cx,
+          clientY: cy,
+          button: 0,
+          buttons: type === 'mousedown' ? 1 : 0,
+          view: win,
+        }),
+      );
+    } catch {
+      /* ignore */
+    }
+  }
+  if (typeof el.click === 'function') {
+    el.click();
+  } else {
+    el.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, view: win }));
+  }
   const text = String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.value || '')
     .replace(/\s+/g, ' ')
     .trim()
@@ -1367,7 +1855,465 @@ function pageDomClickFunc(selector) {
     ...(text ? { text } : {}),
     ...(inFrame ? { inFrame: true } : {}),
     ...(inShadow ? { inShadow: true } : {}),
+    ...(window !== window.top ? { frameUrl: location.href } : {}),
   };
+}
+
+function pageDomFillFunc(selector, text, clear) {
+  const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
+  function findDeep(root, win, inFrame, inShadow, depth, frameChain) {
+    if (!root || depth > 5) return null;
+    try {
+      const hit = root.querySelector(selector);
+      if (hit) return { el: hit, win, inFrame, inShadow, frameChain };
+    } catch {
+      /* ignore */
+    }
+    const startNode = root.nodeType === 9 && root.body ? root.body : root;
+    const stack = [];
+    for (let c = startNode.lastElementChild; c; c = c.previousElementSibling) {
+      if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+    }
+    while (stack.length) {
+      const el = stack.pop();
+      if (el.shadowRoot) {
+        const s = findDeep(el.shadowRoot, win, inFrame, true, depth + 1, frameChain);
+        if (s) return s;
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument && el.contentWindow) {
+            const s = findDeep(el.contentDocument, el.contentWindow, true, inShadow, depth + 1, frameChain.concat({ node: el, win }));
+            if (s) return s;
+          }
+        } catch {
+          /* cross-origin */
+        }
+        continue;
+      }
+      for (let c = el.lastElementChild; c; c = c.previousElementSibling) {
+        if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
+      }
+    }
+    return null;
+  }
+
+  const found = findDeep(document, window, window !== window.top, false, 0, []);
+  if (!found) return { found: false, notFound: true };
+  const { el, win, inFrame, inShadow, frameChain } = found;
+  const tag = el.tagName.toLowerCase();
+  const strText = String(text ?? '');
+  try {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  } catch {
+    /* ignore */
+  }
+
+  const nonTextInput = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden']);
+  const isNativeText =
+    el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !nonTextInput.has(String(el.type || 'text').toLowerCase()));
+
+  if (isNativeText) {
+    try {
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+      el.dispatchEvent(new win.FocusEvent('focus', { bubbles: false, composed: true }));
+      el.dispatchEvent(new win.FocusEvent('focusin', { bubbles: true, composed: true }));
+    } catch {
+      /* ignore */
+    }
+    const prevValue = String(el.value ?? '');
+    const targetVal = clear !== false ? strText : prevValue + strText;
+    const proto = el.tagName === 'TEXTAREA' ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+    const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    if (desc && desc.set) desc.set.call(el, targetVal);
+    else el.value = targetVal;
+    if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+      el._valueTracker.setValue(prevValue === targetVal && targetVal !== '' ? '' : prevValue);
+    }
+    try {
+      el.dispatchEvent(
+        new win.InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: strText === '' && clear !== false ? 'deleteContentBackward' : 'insertText',
+          data: strText,
+        }),
+      );
+    } catch {
+      el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
+    try {
+      if (typeof el.blur === 'function') el.blur();
+      el.dispatchEvent(new win.FocusEvent('blur', { bubbles: false, composed: true }));
+      el.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true, composed: true }));
+    } catch {
+      /* ignore */
+    }
+    return {
+      found: true,
+      filled: true,
+      via: 'dom',
+      tag,
+      length: targetVal.length,
+      inFrame: !!inFrame,
+      inShadow: !!inShadow,
+      ...(window !== window.top ? { frameUrl: location.href } : {}),
+    };
+  }
+
+  if (el.isContentEditable) {
+    try {
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+      el.dispatchEvent(new win.FocusEvent('focus', { bubbles: false, composed: true }));
+      el.dispatchEvent(new win.FocusEvent('focusin', { bubbles: true, composed: true }));
+    } catch {
+      /* ignore */
+    }
+    const prevText = String(el.textContent ?? '');
+    const targetVal = clear !== false ? strText : prevText + strText;
+    el.textContent = targetVal;
+    try {
+      el.dispatchEvent(
+        new win.InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: strText === '' && clear !== false ? 'deleteContentBackward' : 'insertText',
+          data: strText,
+        }),
+      );
+    } catch {
+      el.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+    }
+    el.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
+    try {
+      if (typeof el.blur === 'function') el.blur();
+      el.dispatchEvent(new win.FocusEvent('blur', { bubbles: false, composed: true }));
+      el.dispatchEvent(new win.FocusEvent('focusout', { bubbles: true, composed: true }));
+    } catch {
+      /* ignore */
+    }
+    return {
+      found: true,
+      filled: true,
+      via: 'dom-contenteditable',
+      tag,
+      length: targetVal.length,
+      inFrame: !!inFrame,
+      inShadow: !!inShadow,
+      ...(window !== window.top ? { frameUrl: location.href } : {}),
+    };
+  }
+
+  let offX = 0;
+  let offY = 0;
+  for (let i = 0; i < frameChain.length; i++) {
+    const { node, win: pwin } = frameChain[i];
+    const ir = node.getBoundingClientRect();
+    const cs = pwin.getComputedStyle(node);
+    offX += ir.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+    offY += ir.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+  }
+  const r = el.getBoundingClientRect();
+  return {
+    found: true,
+    editable: false,
+    cx: Math.round(r.left + offX + r.width / 2),
+    cy: Math.round(r.top + offY + r.height / 2),
+    tag,
+    inFrame: !!inFrame,
+    inShadow: !!inShadow,
+    ...(window !== window.top ? { frameUrl: location.href } : {}),
+  };
+}
+
+async function pageAudioSniffFunc(opts) {
+  const { triggerPlay = true, waitMs = 450, selector = null } = opts || {};
+  const AUDIO_EXT_RE = /\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)(\?|#|$)/i;
+  const candidates = [];
+  const seenUrls = new Set();
+  const discoveredMedia = new Set();
+
+  function addCandidate(url, source, mime) {
+    const u = String(url || '').trim();
+    if (!u || u === 'about:blank') return;
+    const key = `${source}::${u}`;
+    if (seenUrls.has(key)) return;
+    seenUrls.add(key);
+    candidates.push({ url: u, source, ...(mime ? { mime: String(mime) } : {}) });
+  }
+
+  function silenceMedia(el) {
+    try {
+      el.muted = true;
+      el.defaultMuted = true;
+      el.volume = 0;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function scanMediaRoots(root, depth) {
+    if (!root || depth > 6) return;
+    const mediaEls = root.querySelectorAll ? root.querySelectorAll('audio,video') : [];
+    for (let i = 0; i < mediaEls.length; i++) {
+      const m = mediaEls[i];
+      discoveredMedia.add(m);
+      silenceMedia(m);
+      const sources = [];
+      if (m.currentSrc) sources.push({ u: m.currentSrc, t: '' });
+      if (m.src) sources.push({ u: m.src, t: '' });
+      const attrSrc = m.getAttribute && m.getAttribute('src');
+      if (attrSrc) {
+        try {
+          sources.push({ u: new URL(attrSrc, location.href).href, t: '' });
+        } catch {
+          sources.push({ u: attrSrc, t: '' });
+        }
+      }
+      const childSources = m.querySelectorAll ? m.querySelectorAll('source') : [];
+      for (let j = 0; j < childSources.length; j++) {
+        const s = childSources[j];
+        const su = s.src || s.getAttribute('src') || '';
+        if (su) {
+          try {
+            sources.push({ u: new URL(su, location.href).href, t: s.type || '' });
+          } catch {
+            sources.push({ u: su, t: s.type || '' });
+          }
+        }
+      }
+      for (const item of sources) {
+        addCandidate(item.u, 'media-element', item.t);
+      }
+    }
+    const allEls = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < allEls.length; i++) {
+      if (allEls[i].shadowRoot) scanMediaRoots(allEls[i].shadowRoot, depth + 1);
+    }
+  }
+
+  function scanPerformance() {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return;
+    const entries = performance.getEntriesByType('resource') || [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const name = String(e.name || '');
+      const initType = String(e.initiatorType || '').toLowerCase();
+      const ct = String(e.contentType || '');
+      if (AUDIO_EXT_RE.test(name) || initType === 'audio' || initType === 'media' || /^audio\//i.test(ct)) {
+        addCandidate(name, 'performance', ct);
+      }
+    }
+  }
+
+  function findDeepSelector(root, sel, depth) {
+    if (!root || depth > 6) return null;
+    try {
+      const hit = root.querySelector(sel);
+      if (hit) return hit;
+    } catch {
+      return null;
+    }
+    const allEls = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < allEls.length; i++) {
+      if (allEls[i].shadowRoot) {
+        const s = findDeepSelector(allEls[i].shadowRoot, sel, depth + 1);
+        if (s) return s;
+      }
+    }
+    return null;
+  }
+
+  scanMediaRoots(document, 0);
+  scanPerformance();
+
+  let needsTrigger = false;
+  if (triggerPlay !== false) {
+    if (candidates.length === 0) {
+      needsTrigger = true;
+    } else {
+      for (const m of discoveredMedia) {
+        if (!m.currentSrc && !m.src) {
+          needsTrigger = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (needsTrigger) {
+    const hookedMedia = new Set();
+    const origPlay = window.__agentOrigMediaPlay || HTMLMediaElement.prototype.play;
+    window.__agentOrigMediaPlay = origPlay;
+    window.__agentHookedMedia = hookedMedia;
+    try {
+      HTMLMediaElement.prototype.play = function () {
+        try {
+          this.muted = true;
+          this.defaultMuted = true;
+          this.volume = 0;
+          hookedMedia.add(this);
+          const u = this.currentSrc || this.src || (this.getAttribute && this.getAttribute('src')) || '';
+          if (u) addCandidate(u, 'play-hook', '');
+        } catch {
+          /* ignore */
+        }
+        try {
+          const ret = origPlay.apply(this, arguments);
+          if (ret && typeof ret.catch === 'function') ret.catch(() => {});
+          return ret;
+        } catch {
+          return Promise.resolve();
+        }
+      };
+
+      for (const m of discoveredMedia) {
+        silenceMedia(m);
+        try {
+          const p = m.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch {
+          /* ignore */
+        }
+      }
+
+      if (selector) {
+        const targetEl = findDeepSelector(document, selector, 0);
+        if (targetEl) {
+          if (targetEl.tagName === 'AUDIO' || targetEl.tagName === 'VIDEO') {
+            silenceMedia(targetEl);
+            try {
+              const p = targetEl.play();
+              if (p && typeof p.catch === 'function') p.catch(() => {});
+            } catch {
+              /* ignore */
+            }
+          } else if (typeof targetEl.click === 'function') {
+            try {
+              targetEl.click();
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      } else if (candidates.length === 0) {
+        const btnSels = ['[aria-label*="play" i]', '[title*="播放"]', '[title*="play" i]', '.play-btn', 'button[class*="play" i]'];
+        for (const bs of btnSels) {
+          const btn = findDeepSelector(document, bs, 0);
+          if (btn && typeof btn.click === 'function') {
+            try {
+              btn.click();
+              break;
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+
+      await new Promise((r) => setTimeout(r, waitMs));
+    } finally {
+      HTMLMediaElement.prototype.play = origPlay;
+      for (const m of discoveredMedia) {
+        try {
+          silenceMedia(m);
+          m.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+      for (const hm of hookedMedia) {
+        try {
+          silenceMedia(hm);
+          const u = hm.currentSrc || hm.src || '';
+          if (u) addCandidate(u, 'play-hook', '');
+          hm.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    scanMediaRoots(document, 0);
+    scanPerformance();
+  }
+
+  return {
+    url: location.href,
+    candidates,
+  };
+}
+
+function pageAudioCleanupPlaybackFunc() {
+  try {
+    if (window.__agentOrigMediaPlay && HTMLMediaElement.prototype.play !== window.__agentOrigMediaPlay) {
+      HTMLMediaElement.prototype.play = window.__agentOrigMediaPlay;
+    }
+  } catch {
+    /* ignore */
+  }
+  function pauseRoot(root, depth) {
+    if (!root || depth > 6) return;
+    const media = root.querySelectorAll ? root.querySelectorAll('audio,video') : [];
+    for (let i = 0; i < media.length; i++) {
+      try {
+        media[i].muted = true;
+        media[i].volume = 0;
+        media[i].pause();
+      } catch {
+        /* ignore */
+      }
+    }
+    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) pauseRoot(all[i].shadowRoot, depth + 1);
+    }
+  }
+  pauseRoot(document, 0);
+  if (window.__agentHookedMedia) {
+    for (const m of window.__agentHookedMedia) {
+      try {
+        m.muted = true;
+        m.volume = 0;
+        m.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { cleaned: true };
+}
+
+async function pageAudioBlobDownloadFunc(url, tempDownloadName, token) {
+  const resp = await fetch(url, { credentials: 'include' });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const blob = await resp.blob();
+  if (!blob || blob.size === 0) throw new Error('Empty audio blob');
+  const objUrl = URL.createObjectURL(blob);
+  window.__agentAudioBlobs = window.__agentAudioBlobs || {};
+  window.__agentAudioBlobs[token] = objUrl;
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = tempDownloadName;
+  a.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+  (document.body || document.documentElement).appendChild(a);
+  a.click();
+  a.remove();
+  return {
+    mime: blob.type || resp.headers.get('content-type') || '',
+    size: blob.size,
+  };
+}
+
+function pageAudioRevokeBlobFunc(token) {
+  try {
+    if (window.__agentAudioBlobs && window.__agentAudioBlobs[token]) {
+      URL.revokeObjectURL(window.__agentAudioBlobs[token]);
+      delete window.__agentAudioBlobs[token];
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 function pageDomClickAtFunc(x, y) {
@@ -1460,6 +2406,489 @@ async function execLight(tabId, func, args, world = 'ISOLATED') {
     args,
   });
   return res && res[0] ? res[0].result : null;
+}
+
+async function execLightFrame(tabId, frameId, func, args, world = 'ISOLATED') {
+  const res = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [Number(frameId)] },
+    world,
+    func,
+    args,
+  });
+  return res && res[0] ? res[0].result : null;
+}
+
+async function execLightFrames(tabId, func, args, { world = 'MAIN', frameId = null, allFrames = true } = {}) {
+  if (frameId != null) {
+    const fid = Number(frameId);
+    const res = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [fid] },
+      world,
+      func,
+      args,
+    });
+    const out = res && res[0] ? res[0].result : null;
+    if (out && fid !== 0 && out.found !== false && out.notFound !== true) {
+      return { ...out, frameId: fid, inFrame: true };
+    }
+    return out;
+  }
+
+  const mainRes = await execLight(tabId, func, args, world);
+  if (mainRes && mainRes.found !== false && mainRes.notFound !== true) {
+    return mainRes;
+  }
+  if (allFrames === false) return mainRes;
+
+  const allRes = await chrome.scripting
+    .executeScript({
+      target: { tabId, allFrames: true },
+      world,
+      func,
+      args,
+    })
+    .catch(() => []);
+  for (const entry of allRes) {
+    if (!entry || entry.frameId === 0 || !entry.result) continue;
+    const r = entry.result;
+    if (r.found !== false && r.notFound !== true) {
+      return { ...r, frameId: entry.frameId, inFrame: true };
+    }
+  }
+  return mainRes;
+}
+
+const MIME_TO_AUDIO_EXT = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/aac': 'aac',
+  'audio/x-aac': 'aac',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/flac': 'flac',
+  'audio/webm': 'weba',
+  'video/webm': 'weba',
+};
+
+function extFromMimeOrUrl(mime, url) {
+  const cleanMime = String(mime || '').split(';')[0].trim().toLowerCase();
+  if (MIME_TO_AUDIO_EXT[cleanMime]) return MIME_TO_AUDIO_EXT[cleanMime];
+  const m = String(url || '').match(/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)(\?|#|$)/i);
+  if (m) return m[1].toLowerCase();
+  return 'mp3';
+}
+
+function buildTargetAudioFilename(hint, mime, url) {
+  const ext = extFromMimeOrUrl(mime, url);
+  if (hint && typeof hint === 'string') {
+    const parts = hint.split(/[\\/]+/).filter((s) => s && s !== '.' && s !== '..');
+    let base = parts.length ? parts[parts.length - 1] : '';
+    base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+    if (base) {
+      if (!/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)$/i.test(base)) {
+        base = `${base}.${ext}`;
+      }
+      return `agent_edge_audio/${base}`;
+    }
+  }
+  return `agent_edge_audio/${Date.now()}.${ext}`;
+}
+
+function isValidAgentAudioPath(p) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return false;
+  const segs = p.split(/[\\/]+/);
+  if (segs.includes('..')) return false;
+  return /(?:^|[\\/])agent_edge_audio[\\/]/i.test(p);
+}
+
+function normPathCmp(p) {
+  return String(p || '').replace(/[\\/]+/g, '/').toLowerCase();
+}
+
+async function waitForDownloadCompletion(downloadId, timeoutMs) {
+  const checkNow = async () => {
+    const list = await chrome.downloads.search({ id: downloadId }).catch(() => []);
+    return list && list[0] ? list[0] : null;
+  };
+  const immediate = await checkNow();
+  if (immediate && immediate.state === 'complete') return immediate;
+  if (immediate && immediate.state === 'interrupted') {
+    throw new Error(`下载中断: ${immediate.error || 'INTERRUPTED'}`);
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let pollTimer = null;
+    let endTimer = null;
+
+    const cleanup = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      if (endTimer) clearTimeout(endTimer);
+      chrome.downloads.onChanged.removeListener(onChanged);
+    };
+
+    const done = (err, item) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(item);
+    };
+
+    const inspect = async () => {
+      const it = await checkNow();
+      if (!it) return;
+      if (it.state === 'complete') done(null, it);
+      else if (it.state === 'interrupted') done(new Error(`下载中断: ${it.error || 'INTERRUPTED'}`));
+    };
+
+    const onChanged = (delta) => {
+      if (!delta || delta.id !== downloadId) return;
+      if (delta.state && (delta.state.current === 'complete' || delta.state.current === 'interrupted')) {
+        inspect();
+      }
+    };
+
+    chrome.downloads.onChanged.addListener(onChanged);
+    pollTimer = setInterval(inspect, 250);
+    endTimer = setTimeout(() => done(new Error(`音频下载超时 ${timeoutMs}ms`)), timeoutMs);
+    inspect();
+  });
+}
+
+async function downloadViaFrameFetch(tabId, candidate, targetFilename, timeoutMs) {
+  const token = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  const ext = extFromMimeOrUrl(candidate.mime, candidate.url);
+  const tempDownloadName = `__agent_edge_audio_${token}.${ext}`;
+
+  let resolveDownloadId;
+  const downloadIdPromise = new Promise((resolve) => {
+    resolveDownloadId = resolve;
+  });
+  pendingAudioRenames.set(token, { targetFilename, resolveDownloadId });
+
+  const t0 = Date.now();
+  try {
+    const execRes = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [candidate.frameId] },
+      world: 'MAIN',
+      func: pageAudioBlobDownloadFunc,
+      args: [candidate.url, tempDownloadName, token],
+    });
+    const info = execRes && execRes[0] ? execRes[0].result : null;
+    if (!info) throw new Error('frame fetch 返回为空');
+
+    const rem = Math.max(1000, timeoutMs - (Date.now() - t0));
+    let dlId = await Promise.race([
+      downloadIdPromise,
+      (async () => {
+        const deadline = Date.now() + Math.min(rem, 8000);
+        while (Date.now() < deadline) {
+          const found = await chrome.downloads.search({ query: [tempDownloadName] }).catch(() => []);
+          const hit = found.find((d) => String(d.filename || '').includes(tempDownloadName));
+          if (hit) return hit.id;
+          await sleep(150);
+        }
+        return null;
+      })(),
+    ]);
+    if (dlId == null) throw new Error('未能捕获帧内音频下载任务');
+
+    const leftMs = Math.max(1000, timeoutMs - (Date.now() - t0));
+    const item = await waitForDownloadCompletion(dlId, leftMs);
+    return { item, mime: info.mime || item.mime || candidate.mime || '', size: info.size || item.fileSize || 0 };
+  } finally {
+    pendingAudioRenames.delete(token);
+    await chrome.scripting
+      .executeScript({
+        target: { tabId, frameIds: [candidate.frameId] },
+        world: 'MAIN',
+        func: pageAudioRevokeBlobFunc,
+        args: [token],
+      })
+      .catch(() => {});
+  }
+}
+
+async function capturePageAudio(params) {
+  const tabId = params.tabId;
+  const allFrames = params.allFrames !== false;
+  const triggerPlay = params.triggerPlay !== false;
+  const waitMs = Math.max(100, Math.min(3000, Number(params.waitMs ?? 450)));
+  const timeoutMs = Math.max(1000, Math.min(120000, Number(params.timeoutMs ?? 30000)));
+  const selector = params.selector || null;
+  const urlPattern = params.urlPattern || null;
+  const filenameHint = params.filename || null;
+
+  let lock = tabMuteLocks.get(tabId);
+  if (!lock) {
+    const tab = await chrome.tabs.get(tabId);
+    const wasMuted = !!(tab.mutedInfo && tab.mutedInfo.muted);
+    lock = { count: 1, wasMuted };
+    tabMuteLocks.set(tabId, lock);
+    if (!wasMuted) {
+      await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
+    }
+  } else {
+    lock.count++;
+  }
+
+  try {
+    const frameResults = await chrome.scripting.executeScript({
+      target: allFrames ? { tabId, allFrames: true } : { tabId },
+      world: 'MAIN',
+      func: pageAudioSniffFunc,
+      args: [{ triggerPlay, waitMs, selector }],
+    });
+
+    const sourceRank = { 'media-element': 0, 'play-hook': 1, performance: 2 };
+    const byUrl = new Map();
+    for (const r of frameResults || []) {
+      if (!r || !r.result || !Array.isArray(r.result.candidates)) continue;
+      const fid = r.frameId ?? 0;
+      const furl = r.result.url || '';
+      for (const c of r.result.candidates) {
+        if (!c || !c.url) continue;
+        if (urlPattern && !safeMatches(c.url, urlPattern)) continue;
+        const existing = byUrl.get(c.url);
+        const rank = sourceRank[c.source] ?? 9;
+        if (!existing || rank < (sourceRank[existing.source] ?? 9)) {
+          byUrl.set(c.url, {
+            url: c.url,
+            source: c.source,
+            ...(c.mime ? { mime: c.mime } : {}),
+            frameId: fid,
+            frameUrl: furl,
+          });
+        }
+      }
+    }
+
+    const candidates = Array.from(byUrl.values()).sort(
+      (a, b) => (sourceRank[a.source] ?? 9) - (sourceRank[b.source] ?? 9),
+    );
+    if (!candidates.length) {
+      throw new Error('未在页面或 iframe 中检测到音频资源');
+    }
+
+    let lastErr = null;
+    for (const cand of candidates) {
+      const targetFilename = buildTargetAudioFilename(filenameHint, cand.mime, cand.url);
+      const isBlobOrData = /^(blob|data):/i.test(cand.url);
+      let item = null;
+      let resolvedMime = cand.mime || '';
+      let finalSource = cand.source;
+      let fallbackSize = 0;
+
+      if (!isBlobOrData) {
+        const directEntry = { targetFilename, createdAt: Date.now() };
+        let urlQueue = pendingDirectAudioByUrl.get(cand.url);
+        if (!urlQueue) {
+          urlQueue = [];
+          pendingDirectAudioByUrl.set(cand.url, urlQueue);
+        }
+        urlQueue.push(directEntry);
+        let dlId = null;
+        try {
+          dlId = await chrome.downloads.download({
+            url: cand.url,
+            filename: targetFilename,
+            saveAs: false,
+            conflictAction: 'uniquify',
+          });
+          pendingDirectAudioById.set(dlId, { targetFilename, url: cand.url });
+          item = await waitForDownloadCompletion(dlId, timeoutMs);
+          resolvedMime = item.mime || resolvedMime;
+        } catch (e) {
+          lastErr = e;
+          const msg = String((e && e.message) || e);
+          if (/SERVER_FORBIDDEN|SERVER_UNAUTHORIZED|NETWORK_FAILED|403|401|INTERRUPTED/i.test(msg)) {
+            item = null;
+          } else {
+            continue;
+          }
+        } finally {
+          if (dlId != null) pendingDirectAudioById.delete(dlId);
+          const idx = urlQueue.indexOf(directEntry);
+          if (idx >= 0) urlQueue.splice(idx, 1);
+          if (urlQueue.length === 0 && pendingDirectAudioByUrl.get(cand.url) === urlQueue) {
+            pendingDirectAudioByUrl.delete(cand.url);
+          }
+        }
+      }
+
+      if (!item) {
+        try {
+          const fb = await downloadViaFrameFetch(tabId, cand, targetFilename, timeoutMs);
+          item = fb.item;
+          resolvedMime = fb.mime || resolvedMime;
+          fallbackSize = fb.size || 0;
+          finalSource = isBlobOrData ? 'blob-fetch' : 'frame-fetch';
+        } catch (e) {
+          lastErr = e;
+          continue;
+        }
+      }
+
+      const filePath = item.filename || '';
+      if (!filePath || filePath.includes('\0') || filePath.split(/[\\/]+/).includes('..')) {
+        throw new Error(`下载文件路径非法: ${filePath}`);
+      }
+      let needsRelocate = false;
+      if (!isValidAgentAudioPath(filePath)) {
+        needsRelocate = true;
+        await chrome.downloads.erase({ id: item.id }).catch(() => {});
+      }
+      return {
+        success: true,
+        filePath,
+        audioUrl: cand.url,
+        downloadId: item.id,
+        mime: resolvedMime || `audio/${extFromMimeOrUrl(resolvedMime, cand.url)}`,
+        fileSize: Number(item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : item.bytesReceived || fallbackSize || 0),
+        source: finalSource,
+        frameUrl: cand.frameUrl,
+        frameId: cand.frameId,
+        ...(needsRelocate ? { needsRelocate: true, targetFilename } : {}),
+        candidates: candidates.map(({ url, source, mime, frameId, frameUrl }) => ({
+          url,
+          source,
+          ...(mime ? { mime } : {}),
+          frameId,
+          frameUrl,
+        })),
+      };
+    }
+
+    throw lastErr || new Error('所有候选音频均下载失败');
+  } finally {
+    try {
+      await chrome.scripting
+        .executeScript({
+          target: allFrames ? { tabId, allFrames: true } : { tabId },
+          world: 'MAIN',
+          func: pageAudioCleanupPlaybackFunc,
+        })
+        .catch(() => {});
+    } finally {
+      lock.count--;
+      if (lock.count <= 0) {
+        tabMuteLocks.delete(tabId);
+        if (!lock.wasMuted) {
+          await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+        }
+      }
+    }
+  }
+}
+
+async function cleanupDownloadedAudio(params) {
+  const { filePath = null, filePaths = null, downloadId = null, all = false } = params || {};
+  const reqPaths = [];
+  if (filePath != null) reqPaths.push(String(filePath));
+  if (Array.isArray(filePaths)) {
+    for (const p of filePaths) {
+      if (p != null) reqPaths.push(String(p));
+    }
+  }
+  if (!reqPaths.length && downloadId == null && all !== true) {
+    throw new Error('audio.cleanup 需要 filePath、filePaths、downloadId 或 all: true');
+  }
+  for (const p of reqPaths) {
+    if (!isValidAgentAudioPath(p)) {
+      throw new Error(`禁止清理 agent_edge_audio 目录以外的路径: ${p}`);
+    }
+  }
+
+  const allItems = await chrome.downloads.search({ limit: 0 });
+  const matched = [];
+  const seenIds = new Set();
+
+  if (downloadId != null) {
+    const idNum = Number(downloadId);
+    const byId = allItems.filter((it) => it.id === idNum);
+    for (const it of byId) {
+      if (!isValidAgentAudioPath(it.filename || '')) {
+        throw new Error(`禁止清理 agent_edge_audio 目录以外的下载项 (downloadId=${idNum}): ${it.filename || ''}`);
+      }
+      if (!seenIds.has(it.id)) {
+        seenIds.add(it.id);
+        matched.push(it);
+      }
+    }
+  }
+
+  if (reqPaths.length) {
+    const cmpSet = new Set(reqPaths.map(normPathCmp));
+    for (const it of allItems) {
+      if (!it.filename) continue;
+      if (cmpSet.has(normPathCmp(it.filename))) {
+        if (!isValidAgentAudioPath(it.filename)) {
+          throw new Error(`禁止清理 agent_edge_audio 目录以外的文件: ${it.filename}`);
+        }
+        if (!seenIds.has(it.id)) {
+          seenIds.add(it.id);
+          matched.push(it);
+        }
+      }
+    }
+  }
+
+  if (all === true) {
+    for (const it of allItems) {
+      if (it.filename && isValidAgentAudioPath(it.filename) && !seenIds.has(it.id)) {
+        seenIds.add(it.id);
+        matched.push(it);
+      }
+    }
+  }
+
+  const removedPaths = [];
+  const erasedDownloadIds = [];
+  for (const it of matched) {
+    if (it.exists) {
+      await chrome.downloads.removeFile(it.id).catch(() => {});
+    }
+    await chrome.downloads.erase({ id: it.id }).catch(() => {});
+    if (it.filename) removedPaths.push(it.filename);
+    erasedDownloadIds.push(it.id);
+  }
+
+  return { removedPaths, erasedDownloadIds };
+}
+
+function matchCrossOriginIframeRect(childUrl, crossOriginIframes, pageUrl) {
+  if (!Array.isArray(crossOriginIframes) || !crossOriginIframes.length) return { left: 0, top: 0 };
+  const target = String(childUrl || '').toLowerCase();
+  for (const fr of crossOriginIframes) {
+    if (!fr || !fr.src) continue;
+    let abs = fr.src;
+    try {
+      abs = new URL(fr.src, pageUrl).href;
+    } catch {
+      /* ignore */
+    }
+    if (abs.toLowerCase() === target || fr.src.toLowerCase() === target) {
+      return { left: fr.left || 0, top: fr.top || 0 };
+    }
+  }
+  for (const fr of crossOriginIframes) {
+    if (!fr || !fr.src) continue;
+    const raw = fr.src.toLowerCase();
+    if (target.includes(raw) || raw.includes(target)) {
+      return { left: fr.left || 0, top: fr.top || 0 };
+    }
+  }
+  if (crossOriginIframes.length === 1) {
+    return { left: crossOriginIframes[0].left || 0, top: crossOriginIframes[0].top || 0 };
+  }
+  return { left: 0, top: 0 };
 }
 
 async function withWindowFocusLock(tabId, fn, { restoreFocus = true, timeoutMs = 15000 } = {}) {
@@ -1753,7 +3182,7 @@ async function handle(msg) {
 
     case 'status.get':
       return {
-        version: chrome.runtime.getManifest().version,
+        version: chrome.runtime.getManifest().version || VERSION,
         clientId: clientId || 'ext',
         wsUrl,
         connected: !!(socket && socket.readyState === WebSocket.OPEN),
@@ -1839,17 +3268,175 @@ async function handle(msg) {
       throw new Error(`未知 nav.history 操作: ${op}`);
     }
 
-    case 'dom.read':
-      return await execLight(params.tabId, pageReadFunc, [params.selector || null, params.maxChars || 4000]);
+    case 'dom.read': {
+      const selector = params.selector || null;
+      const maxChars = Number(params.maxChars || 4000);
+      const includeFrames = params.includeFrames !== false;
+      const mainRes = await execLight(params.tabId, pageReadFunc, [selector, maxChars]);
+      if (!includeFrames) return mainRes;
+
+      if (selector) {
+        if (mainRes && mainRes.found) return mainRes;
+        const allRes = await chrome.scripting
+          .executeScript({
+            target: { tabId: params.tabId, allFrames: true },
+            world: 'ISOLATED',
+            func: pageReadFunc,
+            args: [selector, maxChars],
+          })
+          .catch(() => []);
+        for (const r of allRes) {
+          if (r && r.frameId !== 0 && r.result && r.result.found) {
+            return {
+              ...r.result,
+              frameId: r.frameId,
+              frameUrl: r.result.url,
+              inFrame: true,
+              crossOriginFrame: !!r.result.crossOriginFrame,
+            };
+          }
+        }
+        return mainRes;
+      }
+
+      const allRes = await chrome.scripting
+        .executeScript({
+          target: { tabId: params.tabId, allFrames: true },
+          world: 'ISOLATED',
+          func: pageReadFunc,
+          args: [null, maxChars],
+        })
+        .catch(() => []);
+      if (!allRes.length) return mainRes;
+
+      const childFrames = [];
+      for (const r of allRes) {
+        if (!r || r.frameId === 0 || !r.result) continue;
+        const txt = String(r.result.text || '').trim();
+        if (!txt) continue;
+        childFrames.push({
+          frameId: r.frameId,
+          url: r.result.url || '',
+          title: r.result.title || '',
+          textLength: r.result.textLength || txt.length,
+          text: txt,
+        });
+      }
+      if (!childFrames.length) return mainRes;
+
+      const base = mainRes || {
+        title: '',
+        url: '',
+        visibilityState: 'visible',
+        dpr: 1,
+        viewport: { w: 0, h: 0 },
+        scroll: { x: 0, y: 0 },
+        text: '',
+      };
+      const parts = [];
+      if (base.text) parts.push(base.text);
+      for (const f of childFrames) {
+        parts.push(`[iframe: ${f.url}]\n${f.text}`);
+      }
+      const combined = parts.join('\n\n');
+      return {
+        ...base,
+        textLength: combined.length,
+        truncated: combined.length > maxChars,
+        text: combined.slice(0, maxChars),
+        frameCount: childFrames.length,
+        frames: childFrames,
+      };
+    }
 
     case 'dom.snapshot': {
+      const maxItems = Number(params.max || 80);
+      const viewportOnly = !!params.viewportOnly;
+      const filterText = params.filter || '';
+      const drawMarks = !!params.drawMarks;
+      const rootSelector = params.rootSelector || null;
+      const includeFrames = params.includeFrames !== false;
+
       const snap = await execLight(params.tabId, pageSnapshotFunc, [
-        params.max || 80,
-        !!params.viewportOnly,
-        params.filter || '',
-        !!params.drawMarks,
-        params.rootSelector || null,
+        maxItems,
+        viewportOnly,
+        filterText,
+        includeFrames ? false : drawMarks,
+        rootSelector,
       ]);
+
+      if (snap && includeFrames && snap.hasCrossOriginFrames) {
+        const childResults = await chrome.scripting
+          .executeScript({
+            target: { tabId: params.tabId, allFrames: true },
+            world: 'ISOLATED',
+            func: pageSnapshotChildFrameFunc,
+            args: [maxItems, viewportOnly, filterText],
+          })
+          .catch(() => []);
+        const vh = snap.viewport ? snap.viewport.h : 0;
+        const vw = snap.viewport ? snap.viewport.w : 0;
+        const extraInView = [];
+        const extraOffView = [];
+        let extraFrameCount = 0;
+        let extraTotal = 0;
+
+        for (const r of childResults) {
+          if (!r || r.frameId === 0 || !r.result || r.result.skipped) continue;
+          extraFrameCount++;
+          extraTotal += Number(r.result.totalFound || 0);
+          const off = matchCrossOriginIframeRect(r.result.url, snap.crossOriginIframes, snap.url);
+          const frameOffset = { left: off.left, top: off.top };
+          for (const it of r.result.items || []) {
+            const left = it.left + off.left;
+            const top = it.top + off.top;
+            const x = it.x + off.left;
+            const y = it.y + off.top;
+            const inViewport = top + it.h > 0 && left + it.w > 0 && top < vh && left < vw;
+            if (viewportOnly && !inViewport) continue;
+            const mergedItem = {
+              ...it,
+              inViewport,
+              inFrame: true,
+              crossOriginFrame: true,
+              frameId: r.frameId,
+              frameUrl: r.result.url || '',
+              frameOffset,
+              x,
+              y,
+              left,
+              top,
+            };
+            if (inViewport) extraInView.push(mergedItem);
+            else extraOffView.push(mergedItem);
+          }
+        }
+
+        const mainItems = Array.isArray(snap.items) ? snap.items : [];
+        const mainInView = mainItems.filter((it) => it.inViewport);
+        const mainOffView = mainItems.filter((it) => !it.inViewport);
+        const combined = (viewportOnly ? mainInView.concat(extraInView) : mainInView.concat(extraInView, mainOffView, extraOffView)).slice(
+          0,
+          maxItems,
+        );
+        for (let i = 0; i < combined.length; i++) {
+          combined[i].idx = i + 1;
+          combined[i].ref = `e${i + 1}`;
+        }
+        snap.items = combined;
+        snap.frameCount = Number(snap.frameCount || 0) + extraFrameCount;
+        snap.totalFound = Number(snap.totalFound || 0) + extraTotal;
+      }
+
+      if (snap) {
+        delete snap.hasCrossOriginFrames;
+        delete snap.crossOriginIframes;
+      }
+
+      if (includeFrames && drawMarks && snap && Array.isArray(snap.items) && snap.items.length) {
+        await execLight(params.tabId, pageDrawMarksFunc, [snap.items], 'ISOLATED');
+      }
+
       if (snap && Array.isArray(snap.items)) {
         const refMap = new Map();
         for (const it of snap.items) {
@@ -1870,6 +3457,21 @@ async function handle(msg) {
       const item = map ? map.get(key) : null;
       if (!item) throw new Error(`找不到元素句柄 ${raw}，请先运行 snapshot`);
       if (params.ensureVisible && !item.inViewport) {
+        if (item.frameId != null && item.frameId !== 0) {
+          const off = await execLight(params.tabId, pageGetIframeOffsetFunc, [item.frameUrl || null, true], 'ISOLATED');
+          const offX = off && off.matched ? off.offX : item.frameOffset ? item.frameOffset.left : 0;
+          const offY = off && off.matched ? off.offY : item.frameOffset ? item.frameOffset.top : 0;
+          if (item.selector) {
+            const loc = await execLightFrame(params.tabId, item.frameId, pageLocateFunc, [item.selector, 'locate', false], 'ISOLATED');
+            if (loc) {
+              item.x = Math.round(loc.cx + offX);
+              item.y = Math.round(loc.cy + offY);
+              item.frameOffset = { left: offX, top: offY };
+              item.inViewport = true;
+              return item;
+            }
+          }
+        }
         if (item.selector) {
           const loc = await execLight(params.tabId, pageLocateFunc, [item.selector, 'locate', false]);
           if (loc) {
@@ -1914,23 +3516,111 @@ async function handle(msg) {
     case 'dom.fillPrep':
       return await execLight(params.tabId, pageLocateFunc, [params.selector, 'fillPrep', params.clear !== false], 'MAIN');
 
+    case 'dom.fill': {
+      if (!params.selector) throw new Error('dom.fill 需要 selector');
+      const text = String(params.text ?? '');
+      const clear = params.clear !== false;
+      const res = await execLightFrames(params.tabId, pageDomFillFunc, [params.selector, text, clear], {
+        world: 'MAIN',
+        frameId: params.frameId ?? null,
+        allFrames: params.allFrames !== false,
+      });
+      if (!res || res.found === false || res.notFound === true) {
+        throw new Error(`找不到元素: ${params.selector}`);
+      }
+      if (res.editable === false) {
+        let cx = res.cx;
+        let cy = res.cy;
+        if (res.frameId != null && res.frameId !== 0) {
+          const off = await execLight(params.tabId, pageGetIframeOffsetFunc, [res.frameUrl || null, true], 'ISOLATED');
+          if (off && off.matched) {
+            cx += off.offX;
+            cy += off.offY;
+          }
+        }
+        const doCdpFill = async () => {
+          await cdp(params.tabId, 'Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x: Math.round(cx),
+            y: Math.round(cy),
+            button: 'left',
+            clickCount: 1,
+            buttons: 1,
+          });
+          await cdp(params.tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x: Math.round(cx),
+            y: Math.round(cy),
+            button: 'left',
+            clickCount: 1,
+            buttons: 0,
+          });
+          if (text) {
+            await cdp(params.tabId, 'Input.insertText', { text });
+          }
+        };
+        const t = await chrome.tabs.get(params.tabId).catch(() => null);
+        if (t && !t.active) {
+          await withWindowFocusLock(params.tabId, doCdpFill, { restoreFocus: true, timeoutMs: 12000 });
+        } else {
+          await doCdpFill();
+        }
+        return {
+          filled: true,
+          via: 'cdp',
+          tag: res.tag,
+          length: text.length,
+          inFrame: !!res.inFrame,
+          inShadow: !!res.inShadow,
+          ...(res.frameId != null ? { frameId: res.frameId } : {}),
+          ...(res.frameUrl ? { frameUrl: res.frameUrl } : {}),
+        };
+      }
+      return {
+        filled: true,
+        via: res.via || 'dom',
+        tag: res.tag,
+        length: res.length,
+        inFrame: !!res.inFrame,
+        inShadow: !!res.inShadow,
+        ...(res.frameId != null ? { frameId: res.frameId } : {}),
+        ...(res.frameUrl ? { frameUrl: res.frameUrl } : {}),
+      };
+    }
+
     case 'dom.select': {
-      const res = await execLight(
+      const res = await execLightFrames(
         params.tabId,
         pageSelectFunc,
         [params.selector, params.value ?? null, params.label ?? null, params.index ?? null],
-        'MAIN',
+        {
+          world: 'MAIN',
+          frameId: params.frameId ?? null,
+          allFrames: params.allFrames !== false,
+        },
       );
-      if (res && res.ok === false) throw new Error(res.error || 'select 失败');
+      if (!res || res.ok === false) throw new Error((res && res.error) || 'select 失败');
       return res;
     }
 
     case 'dom.click': {
       if (!params.selector) throw new Error('dom.click 需要 selector');
-      const res = await execLight(params.tabId, pageDomClickFunc, [params.selector], 'MAIN');
+      const res = await execLightFrames(params.tabId, pageDomClickFunc, [params.selector], {
+        world: 'MAIN',
+        frameId: params.frameId ?? null,
+        allFrames: params.allFrames !== false,
+      });
       if (!res || !res.clicked) throw new Error(`找不到元素: ${params.selector}`);
       return res;
     }
+
+    case 'audio.capture':
+    case 'capture_page_audio':
+      return await capturePageAudio(params);
+
+    case 'audio.cleanup':
+    case 'cleanup_downloaded_audio':
+      return await cleanupDownloadedAudio(params);
 
     case 'page.fetch':
       return await execLight(
@@ -2396,7 +4086,7 @@ chrome.alarms.onAlarm.addListener((a) => {
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg && msg.type === 'status.get') {
     reply({
-      version: chrome.runtime.getManifest().version,
+      version: chrome.runtime.getManifest().version || VERSION,
       clientId: clientId || 'ext',
       wsUrl,
       connected: !!(socket && socket.readyState === WebSocket.OPEN),
