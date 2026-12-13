@@ -4,7 +4,19 @@
       "command": "node",
       "args": [
         "<PATH_TO_AGENT_EDGE_BRIDGE>/bridge/mcp-server.mjs"
-      ]
+      ],
+      "env": {
+        "BRIDGE_BROWSER": "edge"
+      }
+    },
+    "chrome-bridge": {
+      "command": "node",
+      "args": [
+        "<PATH_TO_AGENT_EDGE_BRIDGE>/bridge/mcp-server.mjs"
+      ],
+      "env": {
+        "BRIDGE_BROWSER": "chrome"
+      }
     }
   }
 }

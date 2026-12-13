@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.6.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.6.1）
 //
 // 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
 // 支持 zero-bar 只读 / Snapshot 2.0 (iframe+ShadowDOM+ref+SoM) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
@@ -62,6 +62,8 @@ import {
   renewLease,
   listLeases,
   setDefaultAgentId,
+  setDefaultClientId,
+  setDefaultBrowser,
   closeTabs,
   closeBlankTabs,
   detach,
@@ -74,6 +76,8 @@ import {
 
 const rawArgs = process.argv.slice(2);
 let leadingAgent = '';
+let leadingBrowser = '';
+let leadingClient = '';
 const normArgs = [];
 for (let i = 0; i < rawArgs.length; i++) {
   const a = rawArgs[i];
@@ -81,6 +85,14 @@ for (let i = 0; i < rawArgs.length; i++) {
     leadingAgent = rawArgs[++i];
   } else if (!normArgs.length && a.startsWith('--agent=')) {
     leadingAgent = a.slice(8);
+  } else if (!normArgs.length && a === '--browser' && rawArgs[i + 1]) {
+    leadingBrowser = rawArgs[++i];
+  } else if (!normArgs.length && a.startsWith('--browser=')) {
+    leadingBrowser = a.slice(10);
+  } else if (!normArgs.length && a === '--client' && rawArgs[i + 1]) {
+    leadingClient = rawArgs[++i];
+  } else if (!normArgs.length && a.startsWith('--client=')) {
+    leadingClient = a.slice(9);
   } else {
     normArgs.push(a);
   }
@@ -93,7 +105,7 @@ const VALUE_FLAGS = new Set([
   'x', 'y', 'dx', 'file', 'f', 'filter', 'type', 'level', 'limit', 'method',
   'body', 'headers', 'value', 'label', 'index', 'area', 'key', 'prompt',
   'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
-  'agent', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
+  'agent', 'browser', 'client', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
 ]);
 
 function parseArgs(args) {
@@ -314,6 +326,14 @@ async function runStep(step) {
 
 const { pos, flags } = parseArgs(rest);
 if (flags.agent || leadingAgent) setDefaultAgentId(String(flags.agent || leadingAgent));
+if (flags.browser || leadingBrowser) {
+  const br = flags.browser !== undefined ? optStrFlag(flags, 'browser') : leadingBrowser;
+  setDefaultBrowser(br);
+}
+if (flags.client || leadingClient) {
+  const cid = flags.client !== undefined ? optStrFlag(flags, 'client') : leadingClient;
+  setDefaultClientId(cid);
+}
 
 const cmds = {
   async health() {
@@ -954,9 +974,9 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.6.0) — 用法: edge-ctl <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v1.6.1) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
-标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （所有命令均支持 --agent <id> 携带并发租约身份）
+标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
 生命周期、租约与历史:
   health [--ensure] | start | stop | restart

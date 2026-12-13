@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v1.6.0)
+# Agent Edge Bridge (v1.6.1)
 
 [English](#english) | [中文](#中文)
 
@@ -13,6 +13,9 @@
 ### Highlights
 
 - **Zero External Dependencies**: Pure Node.js standard library (`node >= 18`, no `npm install`), ~23–60 MB RSS footprint.
+- **Deterministic Dual-Browser Routing (v1.6.1)**:
+  - **UA-Aware Browser Isolation**: Automatically identifies connected extensions (`edge`, `chrome`, `opera`, `vivaldi`) via their `hello` UA, exposes `browser` + `ua` per entry in `GET /health`, and routes requests deterministically by `clientId` > `browser` (`BRIDGE_BROWSER` / `--browser edge|chrome`) > `primary` (never silently falling back to the wrong browser when an explicit `browser` is offline).
+  - **Preferred Primary Policy**: Defaults to preferring `edge` as primary when both Edge and Chrome share the local bridge (`--prefer-browser edge|chrome|none` / `BRIDGE_PREFER_BROWSER`), preventing Chrome wakeups from stealing default CLI / downstream-script traffic while keeping single-browser Chrome setups 100% seamless.
 - **Silent Audio Capture & Modern Framework Filling (v1.6.0)**:
   - **Zero-Playback Native Audio Extraction (`capture_page_audio`)**: Applies a refcounted tab mute lock plus forced media muting across all frames (including cross-origin `<iframe>` & Open Shadow DOM), sniffs `<audio>`/`<video>`/`<source>` + Performance resource entries (auto-triggering lazy-loaded players with a temporary `HTMLMediaElement.prototype.play` hook and pausing immediately), and saves directly via Edge's native download pipeline into `Downloads/agent_edge_audio/` returning an absolute local `filePath` (zero Base64, with `blob:`/403 frame-fetch `<a download>` + bridge atomic relocation fallback).
   - **Confined Audio Cleanup (`cleanup_downloaded_audio`)**: Strictly confined to `Downloads/agent_edge_audio/` (blocks `..` traversal, UNC/drive-relative paths, and symlinks), removing files from disk and erasing Edge download history by `filePath`, `filePaths`, `downloadId`, or `all`.
@@ -122,7 +125,7 @@ agent-edge-bridge/
 
 ### CLI Quick Reference (`edge-ctl`)
 
-Target `<tab>` accepts `<tabId>`, `--active`, or `--url <regex>` (and `--agent <id>` before or after the subcommand for leased multi-agent isolation).
+Target `<tab>` accepts `<tabId>`, `--active`, or `--url <regex>` (plus `--browser edge|chrome`, `--client <id>`, and `--agent <id>` before or after the subcommand).
 
 ```bash
 edge-ctl health
@@ -153,7 +156,9 @@ edge-ctl detach --all
 | `BRIDGE_HTTP_PORT` | `9224` | Local HTTP RPC port |
 | `BRIDGE_HTTP` | `http://127.0.0.1:9224` | Client/CLI target URL |
 | `BRIDGE_TOKEN` | *(empty)* | Optional Bearer/query auth token for all endpoints |
-| `BRIDGE_CLIENT_ID` | *(empty)* | Route requests to a specific Edge profile `clientId` |
+| `BRIDGE_CLIENT_ID` | *(empty)* | Route requests to a specific extension `clientId` (overrides `BRIDGE_BROWSER`) |
+| `BRIDGE_BROWSER` | *(empty)* | Route requests to a specific browser type (`edge`, `chrome`, etc.) |
+| `BRIDGE_PREFER_BROWSER` | `edge` | Preferred primary browser when multiple browsers connect (`edge`, `chrome`, or `none`) |
 | `BRIDGE_AGENT_ID` | *(empty)* | Default multi-agent lease identity (`mcp-server` auto-generates one per process) |
 
 ### Verification & Self-Tests
@@ -175,6 +180,9 @@ npm run smoke      # Live Edge browser smoke test
 ### 核心特性
 
 - **零第三方依赖**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`），桥进程常驻内存仅约 **23–60 MB RSS**。
+- **双浏览器确定性路由与零串台（v1.6.1）**：
+  - **基于 UA 的浏览器类型识别与隔离**：自动识别已连扩展的浏览器类型（`edge` / `chrome` / `opera` / `vivaldi`），在 `GET /health` 的 `extensions[]` 中暴露 `browser` 与 `ua`；路由严格按 `clientId` > `browser`（`BRIDGE_BROWSER` / `--browser edge|chrome`）> `primary` 解析，显式指定离线浏览器时直接报错绝不静默串台。
+  - **主浏览器偏好策略**：当 Edge 与 Chrome 同时接入同一本地桥时，默认优先选举 Edge 为 `primary`（可通过 `--prefer-browser edge|chrome|none` 或 `BRIDGE_PREFER_BROWSER` 调整），防止 Chrome 抢占默认流量；纯 Chrome 单浏览器用户仍无缝自动升主。
 - **静默网页抓音与现代框架自动填题（v1.6.0）**：
   - **零外放原生音频捕获（`capture_page_audio`）**：叠加标签页引用计数静音锁与全框媒体静音，穿透同源/跨域 `<iframe>` 与 Open Shadow DOM 多源嗅探音频（支持懒加载触发 + 脱离 DOM 的 `Audio.prototype.play` 钩子并在等待后立即暂停），走 Edge 原生下载通道落盘至 `Downloads/agent_edge_audio/` 并直接返回本地 `filePath`（严禁回传 Base64，内置 `blob:`/`403` 帧内 `fetch` + `<a download>` 及本地桥原子重定位兜底）。
   - **安全目录音频清理（`cleanup_downloaded_audio`）**：严格限定在 `Downloads/agent_edge_audio/` 根目录（拦截 `..` 遍历、UNC/盘符相对路径与符号链接），支持按 `filePath`、`filePaths`、`downloadId` 或 `all` 删除磁盘文件并擦除 Edge 下载记录。

@@ -3,10 +3,16 @@ name: edge-browser-control
 description: Controls the user's real, already-open Microsoft Edge browser on Windows via a local extension bridge (list tabs, zero-bar read/snapshot across iframes & Shadow DOM, network/console capture, same-origin fetch, eval, screenshot/Set-of-Mark/PDF, click/fill/select/upload/drag/press/dialog, batch, or web terminals). Use when operating a site with the user's live Edge login state, reading live DOM/screenshots in Edge, or when the built-in browser subagent lacks login state.
 ---
 
-# 控制用户真实的 Edge（扩展桥 v1.6.0）
+# 控制用户真实的 Edge / Chrome（扩展桥 v1.6.1）
 
-用于在**不重启浏览器**的前提下操作用户正在用的 Edge（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
+用于在**不重启浏览器**的前提下操作用户正在用的 Edge 或 Chrome（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
 统一权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（全局命令 `edge-ctl` 已加入 PATH，计划任务 `Agent-Edge-Bridge` 后台守护）。
+
+## 浏览器路由（Edge vs Chrome）
+
+- **操作 Edge**：使用 MCP **`edge-bridge`**（设置 `"BRIDGE_BROWSER": "edge"`）；桥服务端默认优先选举 Edge 为主连接（`--prefer-browser edge`），CLI 直接 `edge-ctl ...` 或 `edge-ctl --browser edge ...`。
+- **操作 Chrome**：使用 MCP **`chrome-bridge`**（设置 `"BRIDGE_BROWSER": "chrome"`）；CLI 使用 `edge-ctl --browser chrome ...`（或 `$env:BRIDGE_BROWSER = "chrome"`；多 Profile 时可用 `--client <id>` / `BRIDGE_CLIENT_ID` 锁定）。
+- 两者共享同一本地桥（`ws://127.0.0.1:9223` / `http://127.0.0.1:9224`），互不串台；`edge-ctl health` 的 `extensions[]` 会标注每个实例的 `browser` 与 `ua`。
 
 ## 同窗口多 Agent 并发规范
 
@@ -77,4 +83,4 @@ JS 代码可直接导入：`runtime/bridge/client.mjs`。
 - 刚升级扩展后，请在 Edge 的 `edge://extensions/` 点一下 **Agent Edge Bridge** 刷新 🔄 以激活新版本。
 - `chrome.debugger` 无法访问 `edge://` 或 `chrome://` 页面。
 - 日志位置：`runtime\bridge\bridge.log`（超过 1 MB 自动轮转为 `.1`）；开机自启管理：`install-autostart.ps1 [-Status|-Uninstall]`；macOS/Linux 启动脚本：`start-bridge.sh [start|stop|restart|status]`。
-- 若启用鉴权，可设置环境变量 `BRIDGE_TOKEN`（WS/HTTP 全端点生效）；多 Edge Profile 并存时可用 `BRIDGE_CLIENT_ID` 路由指定实例。
+- 若启用鉴权，可设置环境变量 `BRIDGE_TOKEN`（WS/HTTP 全端点生效）；双浏览器或多 Profile 并存时可用 `--browser edge|chrome` / `BRIDGE_BROWSER` 或 `--client <id>` / `BRIDGE_CLIENT_ID` 路由指定实例（`BRIDGE_PREFER_BROWSER=edge|chrome|none` 可配置默认主浏览器偏好）。

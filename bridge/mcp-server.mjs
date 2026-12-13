@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.6.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.6.1）
 //
 // 暴露 9 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio
@@ -69,7 +69,7 @@ import {
   cleanupDownloadedAudio,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '1.6.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '1.6.1' };
 const AGENT_ID = process.env.BRIDGE_AGENT_ID || `mcp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
 setDefaultAgentId(AGENT_ID);
 const HEALTH_CACHE_MS = 30_000;

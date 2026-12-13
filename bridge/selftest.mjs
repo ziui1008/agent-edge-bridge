@@ -370,12 +370,20 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '1.6.0', 'health 在线且版本为 1.6.0');
+  assert(h.extensionConnected === true && h.version === '1.6.1', 'health 在线且版本为 1.6.1');
 
-  const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '') => {
+  const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
       headers: { 'content-type': 'application/json', ...(agentId ? { 'x-agent-id': agentId } : {}) },
-      body: { method, params, timeoutMs, waitConnectMs, ...(clientId ? { clientId } : {}), ...(agentId ? { agentId } : {}) },
+      body: {
+        method,
+        params,
+        timeoutMs,
+        waitConnectMs,
+        ...(clientId ? { clientId } : {}),
+        ...(browser ? { browser } : {}),
+        ...(agentId ? { agentId } : {}),
+      },
     });
     return { status: r.status, ...JSON.parse(r.text) };
   };
@@ -896,6 +904,152 @@ try {
         /* ignore if non-empty */
       }
     }
+  }
+
+  console.log('\n[8] 双浏览器（Edge / Chrome）确定性路由与隔离回归');
+  const chExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://chrome-real' });
+  attachFakeExtHandler(chExt, 'chrome-inst');
+  const chromeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36';
+  const edgeUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0';
+  let edExt = null;
+  let edExt2 = null;
+  let noPrefBridge = null;
+  try {
+    // 1) Chrome 先连成为 primary
+    chExt.sendJson({ type: 'hello', version: '1.6.0', clientId: 'cid-chrome', ua: chromeUa });
+    await sleep(120);
+    const hChromeOnly = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+    assert(
+      hChromeOnly.preferredBrowser === 'edge' &&
+        hChromeOnly.extensionCount === 1 &&
+        hChromeOnly.extensions?.[0]?.browser === 'chrome' &&
+        hChromeOnly.extensions?.[0]?.isPrimary === true &&
+        hChromeOnly.extensions?.[0]?.ua === chromeUa,
+      '仅 Chrome 在线时 Chrome 为 primary 且 /health 暴露 browser/ua',
+    );
+
+    // 2) Edge 后连自动晋升为 primary，不踢掉 Chrome
+    edExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://edge-real' });
+    attachFakeExtHandler(edExt, 'edge-inst');
+    edExt.sendJson({ type: 'hello', version: '1.6.0', clientId: 'cid-edge', ua: edgeUa });
+    await sleep(150);
+
+    const hDual = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
+    const edgeInfo = (hDual.extensions || []).find((e) => e.clientId === 'cid-edge');
+    const chromeInfo = (hDual.extensions || []).find((e) => e.clientId === 'cid-chrome');
+    assert(
+      hDual.extensionCount === 2 &&
+        hDual.multiProfileDetected === true &&
+        edgeInfo?.browser === 'edge' &&
+        edgeInfo?.isPrimary === true &&
+        chromeInfo?.browser === 'chrome' &&
+        chromeInfo?.isPrimary === false,
+      'Edge 后连自动晋升 primary，Chrome 保持在线 standby',
+    );
+
+    // 3) 默认走 Edge；browser=chrome 走 Chrome；clientId 优先于 browser
+    const rDef = await rpcCall('whoami');
+    const rCh = await rpcCall('whoami', {}, 5000, 0, '', '', 'chrome');
+    const rEd = await rpcCall('whoami', {}, 5000, 0, '', '', 'edge');
+    const rOverride = await rpcCall('whoami', {}, 5000, 0, 'cid-chrome', '', 'edge');
+    assert(
+      rDef.ok && rDef.result?.who === 'edge-inst' && rCh.ok && rCh.result?.who === 'chrome-inst' && rEd.ok && rEd.result?.who === 'edge-inst' && rOverride.ok && rOverride.result?.who === 'chrome-inst',
+      '默认路由到 Edge，browser=chrome 路由到 Chrome，显式 clientId 覆盖 browser',
+    );
+
+    // 4) GET /tabs?browser=chrome & 离线浏览器绝不串台
+    const tabsCh = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/tabs?browser=chrome')).text);
+    const rMissingBr = await rpcCall('whoami', {}, 5000, 0, '', '', 'firefox');
+    assert(
+      tabsCh.ok === true && Array.isArray(tabsCh.tabs) && rMissingBr.ok === false && /browser=firefox/.test(rMissingBr.error || ''),
+      'GET /tabs?browser=chrome 成功且未知/离线 browser 拒绝串台',
+      rMissingBr.error || '',
+    );
+
+    // 5) 跨浏览器 tab.removed 不误删另一个浏览器的同号 tabId 租约
+    const edgeClaim = await rpcCall('tab.claim', { tabId: 7777 }, 5000, 0, '', 'edgeAgent', 'edge');
+    chExt.sendJson({ type: 'tab.removed', tabId: 7777 });
+    await sleep(80);
+    const leasesAfterChromeClose = await rpcCall('tab.leases', {}, 5000);
+    assert(
+      edgeClaim.ok && leasesAfterChromeClose.result?.leases?.some((l) => l.tabId === 7777 && l.clientId === 'cid-edge'),
+      'Chrome 触发 tab.removed 不误删 Edge 同号 tabId 租约',
+    );
+    edExt.sendJson({ type: 'tab.removed', tabId: 7777 });
+    await sleep(80);
+    const leasesAfterEdgeClose = await rpcCall('tab.leases', {}, 5000);
+    assert(
+      !leasesAfterEdgeClose.result?.leases?.some((l) => l.tabId === 7777),
+      'Edge 自身触发 tab.removed 正常释放租约',
+    );
+
+    // 6) Edge 断开 -> Chrome 秒级晋升；Edge 重连 -> Edge 再次夺回 primary
+    edExt.sock.destroy();
+    await sleep(150);
+    const rWhileEdgeDown = await rpcCall('whoami');
+    const rEdgeDownExplicit = await rpcCall('whoami', {}, 5000, 0, '', '', 'edge');
+    assert(
+      rWhileEdgeDown.ok && rWhileEdgeDown.result?.who === 'chrome-inst' && rEdgeDownExplicit.ok === false && /browser=edge/.test(rEdgeDownExplicit.error || ''),
+      'Edge 离线后 Chrome 晋升 primary，显式 browser=edge 报错不串台',
+    );
+
+    // 验证 waitConnectMs 等待目标 browser 重连
+    const waitEdgePromise = rpcCall('whoami', {}, 5000, 3000, '', '', 'edge');
+    await sleep(180);
+    edExt2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://edge-real' });
+    attachFakeExtHandler(edExt2, 'edge-inst-2');
+    edExt2.sendJson({ type: 'hello', version: '1.6.0', clientId: 'cid-edge', ua: edgeUa });
+    const rReclaimed = await waitEdgePromise;
+    const rDefAfterReclaim = await rpcCall('whoami');
+    assert(
+      rReclaimed.ok && rReclaimed.result?.who === 'edge-inst-2' && rDefAfterReclaim.ok && rDefAfterReclaim.result?.who === 'edge-inst-2',
+      'Edge 重连唤醒 waitConnectMs 并重新夺回 primary',
+    );
+
+    // 7) CLI --browser 标志透传回归
+    const ctlEnv = { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`, BRIDGE_WS_PORT: String(WS_PORT) };
+    const runCtlRoute = (args) =>
+      new Promise((resolveRun) => {
+        const child = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...args], {
+          cwd: HERE,
+          env: ctlEnv,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => (stdout += d.toString()));
+        child.stderr.on('data', (d) => (stderr += d.toString()));
+        child.on('exit', (code) => resolveRun({ code, stdout, stderr }));
+      });
+    const ctlCh = await runCtlRoute(['--browser', 'chrome', 'rpc', 'whoami']);
+    const ctlEd = await runCtlRoute(['rpc', 'whoami', '--browser', 'edge']);
+    assert(
+      ctlCh.code === 0 && ctlCh.stdout.includes('chrome-inst') && ctlEd.code === 0 && ctlEd.stdout.includes('edge-inst-2'),
+      'ctl --browser chrome / --browser edge（前置与后置写法）路由正确',
+    );
+
+    // 8) --prefer-browser none 保持严格先来先得
+    noPrefBridge = await spawnBridge(19231, 19232, ['--prefer-browser', 'none']);
+    const npCh = await wsHandshake(19231, { origin: 'chrome-extension://np-ch' });
+    attachFakeExtHandler(npCh, 'np-chrome');
+    npCh.sendJson({ type: 'hello', version: '1.6.0', clientId: 'np-ch', ua: chromeUa });
+    await sleep(100);
+    const npEd = await wsHandshake(19231, { origin: 'chrome-extension://np-ed' });
+    attachFakeExtHandler(npEd, 'np-edge');
+    npEd.sendJson({ type: 'hello', version: '1.6.0', clientId: 'np-ed', ua: edgeUa });
+    await sleep(120);
+    const npWho = JSON.parse(
+      (await httpReq(19232, 'POST', '/rpc', { headers: { 'content-type': 'application/json' }, body: { method: 'whoami', params: {} } })).text,
+    );
+    assert(npWho.ok && npWho.result?.who === 'np-chrome', '--prefer-browser none 保持严格先来先得不自动抢占');
+    npCh.sock.destroy();
+    npEd.sock.destroy();
+  } finally {
+    chExt.sock.destroy();
+    if (edExt) edExt.sock.destroy();
+    if (edExt2) edExt2.sock.destroy();
+    if (noPrefBridge) noPrefBridge.child.kill('SIGKILL');
+    await sleep(60);
   }
 
   if (mainBridge) {

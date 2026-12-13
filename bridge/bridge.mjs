@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.6.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.6.1）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
@@ -43,7 +43,13 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.6.0';
+const VERSION = '1.6.1';
+const PREFER_BROWSER = (() => {
+  const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
+  if (!raw || raw === 'edge' || raw === 'msedge' || raw === 'microsoft-edge') return 'edge';
+  if (raw === 'chrome' || raw === 'google-chrome' || raw === 'chromium') return 'chrome';
+  return raw;
+})();
 const IS_WIN32 = process.platform === 'win32';
 const AUDIO_DIR = resolve(homedir(), 'Downloads', 'agent_edge_audio');
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
@@ -129,7 +135,7 @@ function checkTokenFromReq(req, reqUrl) {
 
 /* ------------------------------------------------------- 多端注册与状态 */
 
-const clients = new Map(); // WsConnection -> { conn, info, clientId, connectedAt, lastSeen, standbyLogged }
+const clients = new Map(); // WsConnection -> { conn, info, clientId, browser, connectedAt, lastSeen, standbyLogged }
 let primary = null;
 const pending = new Map(); // id -> { resolve, reject, timer, conn }
 const connectWaiters = [];
@@ -162,15 +168,38 @@ function getAliveEntries() {
   return list;
 }
 
+function normalizeBrowser(v) {
+  if (v == null) return '';
+  const s = String(v).trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'msedge' || s === 'microsoft-edge' || s === 'edge') return 'edge';
+  if (s === 'google-chrome' || s === 'chromium' || s === 'chrome') return 'chrome';
+  return s;
+}
+
+function detectBrowserFromUa(ua) {
+  const s = String(ua || '');
+  if (!s) return 'unknown';
+  if (/\bEdg(?:A|iOS)?\//i.test(s)) return 'edge';
+  if (/\bOPR\//i.test(s)) return 'opera';
+  if (/\bVivaldi\//i.test(s)) return 'vivaldi';
+  if (/\bChrome\//i.test(s)) return 'chrome';
+  return 'unknown';
+}
+
 function pickPrimary() {
   if (isEntryAlive(primary)) return primary;
   primary = null;
-  for (const entry of clients.values()) {
-    if (isEntryAlive(entry)) {
-      primary = entry;
-      break;
+  const alive = getAliveEntries();
+  if (!alive.length) return null;
+  if (PREFER_BROWSER && PREFER_BROWSER !== 'none') {
+    const preferred = alive.find((e) => e.browser === PREFER_BROWSER);
+    if (preferred) {
+      primary = preferred;
+      return primary;
     }
   }
+  primary = alive[0];
   return primary;
 }
 
@@ -182,24 +211,46 @@ function findClientById(targetClientId) {
   return null;
 }
 
+function findClientByBrowser(targetBrowser) {
+  const norm = normalizeBrowser(targetBrowser);
+  if (!norm || norm === 'any' || norm === 'auto') return null;
+  if (isEntryAlive(primary) && primary.browser === norm) return primary;
+  for (const entry of clients.values()) {
+    if (entry.browser === norm && isEntryAlive(entry)) return entry;
+  }
+  return null;
+}
+
+function resolveTargetClient({ clientId = '', browser = '' } = {}) {
+  const cid = String(clientId || '').trim();
+  if (cid) return findClientById(cid);
+  const br = normalizeBrowser(browser);
+  if (br && br !== 'any' && br !== 'auto') return findClientByBrowser(br);
+  return pickPrimary();
+}
+
 function resolveConnectWaiters() {
-  while (connectWaiters.length) {
-    const w = connectWaiters.shift();
-    clearTimeout(w.timer);
-    w.resolve(true);
+  for (let i = connectWaiters.length - 1; i >= 0; i--) {
+    const w = connectWaiters[i];
+    if (resolveTargetClient(w.targetSpec)) {
+      connectWaiters.splice(i, 1);
+      clearTimeout(w.timer);
+      w.resolve(true);
+    }
   }
 }
 
-function waitForExtension(waitConnectMs) {
-  if (pickPrimary()) return Promise.resolve(true);
+function waitForExtension(waitConnectMs, targetSpec = {}) {
+  if (resolveTargetClient(targetSpec)) return Promise.resolve(true);
   if (!waitConnectMs || waitConnectMs <= 0) return Promise.resolve(false);
   return new Promise((resolve) => {
     const entry = {
+      targetSpec,
       resolve,
       timer: setTimeout(() => {
         const idx = connectWaiters.indexOf(entry);
         if (idx >= 0) connectWaiters.splice(idx, 1);
-        resolve(!!pickPrimary());
+        resolve(!!resolveTargetClient(targetSpec));
       }, waitConnectMs),
     };
     connectWaiters.push(entry);
@@ -215,19 +266,28 @@ function failPendingForConn(conn, reason) {
   }
 }
 
-async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, targetClientId = '') {
+async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, targetClientId = '', targetBrowser = '') {
   const safeTimeout = Math.max(50, Math.min(300_000, Number(timeoutMs) || 30_000));
   const safeWaitConnect = Math.max(0, Math.min(60_000, Number(waitConnectMs) || 0));
-  if (!pickPrimary() && safeWaitConnect > 0) {
-    await waitForExtension(safeWaitConnect);
+  const targetSpec = { clientId: targetClientId, browser: targetBrowser };
+  if (!resolveTargetClient(targetSpec) && safeWaitConnect > 0) {
+    await waitForExtension(safeWaitConnect, targetSpec);
   }
-  const target = targetClientId ? findClientById(targetClientId) : pickPrimary();
+  const target = resolveTargetClient(targetSpec);
+  const normBrowser = normalizeBrowser(targetBrowser);
   rpcCount++;
   return new Promise((resolve, reject) => {
     if (!target) {
       rpcErrorCount++;
       if (targetClientId) {
         reject(new Error(`找不到在线的指定扩展实例: clientId=${targetClientId}`));
+        return;
+      }
+      if (normBrowser && normBrowser !== 'any' && normBrowser !== 'auto') {
+        const online = getAliveEntries()
+          .map((e) => `${e.browser || 'unknown'}[${e.clientId || 'unknown'}]`)
+          .join(', ');
+        reject(new Error(`找不到在线的指定浏览器扩展: browser=${normBrowser}（当前在线: ${online || '无'}）`));
         return;
       }
       const hadAny = clients.size > 0;
@@ -304,7 +364,7 @@ const ws = createWsServer({
   },
   onConnection(conn, req) {
     const now = Date.now();
-    const entry = { conn, info: { connectedAt: now }, clientId: null, connectedAt: now, lastSeen: now, standbyLogged: false };
+    const entry = { conn, info: { connectedAt: now }, clientId: null, browser: 'unknown', connectedAt: now, lastSeen: now, standbyLogged: false };
     clients.set(conn, entry);
     log('extension connected from', req.socket.remoteAddress, req.headers.origin || '(no-origin)');
 
@@ -333,6 +393,7 @@ const ws = createWsServer({
       if (msg.type === 'hello') {
         entry.info = { ...entry.info, ...msg, connectedAt: entry.connectedAt };
         entry.clientId = msg.clientId || null;
+        entry.browser = detectBrowserFromUa(msg.ua);
 
         // 同一 clientId 的 Service Worker 重连时，关掉旧连接并继承主身份
         if (entry.clientId) {
@@ -351,12 +412,32 @@ const ws = createWsServer({
           }
         }
 
+        const curPrimary = pickPrimary();
+        if (
+          PREFER_BROWSER &&
+          PREFER_BROWSER !== 'none' &&
+          entry.browser === PREFER_BROWSER &&
+          curPrimary &&
+          curPrimary !== entry &&
+          curPrimary.browser !== PREFER_BROWSER
+        ) {
+          const prevId = curPrimary.clientId || 'unknown';
+          const prevBrowser = curPrimary.browser || 'unknown';
+          primary = entry;
+          curPrimary.standbyLogged = true;
+          log(
+            `promoted preferred browser [${entry.browser}] [${entry.clientId || 'unknown'}] to primary; [${prevBrowser}] [${prevId}] is now standby`,
+          );
+        }
+
         const activePrimary = pickPrimary();
         if (activePrimary && activePrimary !== entry && !entry.standbyLogged) {
           entry.standbyLogged = true;
-          log(`INFO: standby extension connected [${entry.clientId || 'unknown'}]; primary remains [${activePrimary.clientId || 'unknown'}]`);
+          log(
+            `INFO: standby extension connected [${entry.browser}] [${entry.clientId || 'unknown'}]; primary remains [${activePrimary.browser}] [${activePrimary.clientId || 'unknown'}]`,
+          );
         }
-        log('hello: ext', msg.version, msg.clientId ? `[${msg.clientId}]` : '', '|', String(msg.ua || '').slice(0, 50));
+        log('hello: ext', msg.version, `[${entry.browser}]`, msg.clientId ? `[${msg.clientId}]` : '', '|', String(msg.ua || '').slice(0, 50));
         resolveConnectWaiters();
         return;
       }
@@ -369,8 +450,13 @@ const ws = createWsServer({
       if (msg.type === 'tab.removed') {
         const tid = Number(msg.tabId);
         if (Number.isFinite(tid) && tid > 0) {
-          tabLeases.delete(tid);
-          tabQueues.delete(tid);
+          const lease = tabLeases.get(tid);
+          if (lease && (!lease.clientId || !entry.clientId || lease.clientId === entry.clientId)) {
+            tabLeases.delete(tid);
+          }
+          if (!lease || !lease.clientId || !entry.clientId || lease.clientId === entry.clientId) {
+            tabQueues.delete(tid);
+          }
         }
         return;
       }
@@ -677,7 +763,8 @@ function assertTabAccess(tabId, agentId, method, params) {
   );
 }
 
-async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitConnectMs = 0, clientId = '', agentId = '' } = {}) {
+async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitConnectMs = 0, clientId = '', browser = '', agentId = '' } = {}) {
+  const targetSpec = { clientId, browser };
   if (method === 'tab.leases') {
     const now = Date.now();
     pruneExpiredLeases(now);
@@ -697,10 +784,10 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     if (!owner) throw new HttpError(400, 'tab.claim 需要 agentId');
     const ttlMs = Math.max(1000, Math.min(MAX_LEASE_TTL_MS, Number(params.ttlMs || DEFAULT_LEASE_TTL_MS)));
 
-    if (!pickPrimary() && waitConnectMs > 0) {
-      await waitForExtension(Math.max(0, Math.min(60_000, Number(waitConnectMs) || 0)));
+    if (!resolveTargetClient(targetSpec) && waitConnectMs > 0) {
+      await waitForExtension(Math.max(0, Math.min(60_000, Number(waitConnectMs) || 0)), targetSpec);
     }
-    const targetEntry = clientId ? findClientById(clientId) : pickPrimary();
+    const targetEntry = resolveTargetClient(targetSpec);
     const effClientId = targetEntry ? targetEntry.clientId || '' : clientId || '';
 
     let tabId = null;
@@ -710,22 +797,22 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       tabId = Number(params.tabId);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
     } else if (params.url) {
-      const r = await rpc('tab.create', { url: params.url, active: params.active === true }, timeoutMs, waitConnectMs, clientId);
+      const r = await rpc('tab.create', { url: params.url, active: params.active === true }, timeoutMs, waitConnectMs, clientId, browser);
       tabId = Number(r && r.id);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new Error('tab.create 未返回有效 tabId');
       created = true;
       createdUrl = (r && r.url) || params.url;
     } else {
-      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId);
+      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
       const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-      if (!hit || !hit.id) throw new Error('Edge 当前没有任何标签页');
+      if (!hit || !hit.id) throw new Error('浏览器当前没有任何标签页');
       tabId = Number(hit.id);
     }
 
     const existing = tabLeases.get(tabId);
     if (existing && existing.agentId !== owner && !params.force) {
       if (created) {
-        await rpc('tab.close', { tabIds: [tabId] }, 5000, 0, clientId).catch(() => {});
+        await rpc('tab.close', { tabIds: [tabId] }, 5000, 0, clientId, browser).catch(() => {});
       }
       const remSec = Math.max(1, Math.round((existing.expiresAt - now) / 1000));
       throw new HttpError(409, `Tab ${tabId} 已被 agent "${existing.agentId}" 独占锁定（剩余 ${remSec}s）`);
@@ -741,7 +828,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       expiresAt: now + ttlMs,
     };
     tabLeases.set(tabId, lease);
-    rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId).catch(() => {});
+    rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId, browser).catch(() => {});
     return {
       claimed: true,
       created,
@@ -797,18 +884,18 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     }
 
     if (params.close === true && released.length > 0) {
-      await rpc('tab.close', { tabIds: released }, 15_000, waitConnectMs, clientId).catch(() => {});
+      await rpc('tab.close', { tabIds: released }, 15_000, waitConnectMs, clientId, browser).catch(() => {});
     } else {
       for (const id of released) {
-        rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, clientId).catch(() => {});
+        rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, clientId, browser).catch(() => {});
       }
     }
     return { released, count: released.length, closed: !!params.close && released.length > 0 };
   }
 
   if (method === 'tabs.list') {
-    const tabs = await rpc('tabs.list', params, timeoutMs, waitConnectMs, clientId);
-    return annotateAndSyncTabs(tabs, clientId || pickPrimary()?.clientId || '');
+    const tabs = await rpc('tabs.list', params, timeoutMs, waitConnectMs, clientId, browser);
+    return annotateAndSyncTabs(tabs, resolveTargetClient(targetSpec)?.clientId || clientId || '');
   }
 
   if (method === 'audio.cleanup' || method === 'cleanup_downloaded_audio') {
@@ -843,7 +930,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       explicitTargets.set(normalizePathForCompare(valid), valid);
     }
 
-    const extTarget = clientId ? findClientById(clientId) : pickPrimary();
+    const extTarget = resolveTargetClient(targetSpec);
     if (hasDownloadId && !extTarget) {
       throw new HttpError(503, '扩展未连接，无法按 downloadId 清理');
     }
@@ -872,7 +959,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
         ...(isAll ? { all: true } : {}),
       };
       try {
-        const extRes = await rpc('audio.cleanup', extParams, timeoutMs, waitConnectMs, clientId);
+        const extRes = await rpc('audio.cleanup', extParams, timeoutMs, waitConnectMs, clientId, browser);
         if (Array.isArray(extRes?.removedPaths)) {
           for (const p of extRes.removedPaths) {
             if (typeof p === 'string' && p.trim() && !hasDotDotSegment(p)) {
@@ -989,7 +1076,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
         : [];
     for (const id of ids) assertTabAccess(id, effAgent, method, params);
     const runClose = async () => {
-      const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+      const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
       for (const id of ids) tabLeases.delete(id);
       return res;
     };
@@ -1000,12 +1087,12 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
   if (params && params.tabId !== undefined) {
     assertTabAccess(params.tabId, effAgent, method, params);
     if (needsTabSerialization(method, params)) {
-      res = await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId));
+      res = await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId, browser));
     } else {
-      res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+      res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
     }
   } else {
-    res = await rpc(method, params, timeoutMs, waitConnectMs, clientId);
+    res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
   }
 
   if ((method === 'audio.capture' || method === 'capture_page_audio') && res && typeof res.filePath === 'string') {
@@ -1081,12 +1168,15 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         extensionConnected: !!activePrimary,
         extensionCount: alive.length,
         multiProfileDetected: alive.length > 1,
+        preferredBrowser: PREFER_BROWSER,
         extension: activePrimary ? activePrimary.info : null,
         extensions: alive.map((e) => ({
           clientId: e.clientId || null,
+          browser: e.browser || 'unknown',
           version: e.info?.version || null,
           isPrimary: !!activePrimary && e === activePrimary,
           lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
+          ua: e.info?.ua || null,
         })),
         lastSeenAgoSec: activePrimary ? Math.round((now - activePrimary.lastSeen) / 1000) : null,
         node: process.version,
@@ -1108,9 +1198,10 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         return json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const waitConnectMs = Number(url.searchParams.get('waitConnectMs') || 0);
-      const clientId = url.searchParams.get('clientId') || '';
-      const rawTabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId);
-      const tabs = annotateAndSyncTabs(rawTabs, clientId || pickPrimary()?.clientId || '');
+      const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
+      const browser = url.searchParams.get('browser') || String(req.headers['x-bridge-browser'] || '').trim();
+      const rawTabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
+      const tabs = annotateAndSyncTabs(rawTabs, resolveTargetClient({ clientId, browser })?.clientId || clientId || '');
       return json(res, 200, { ok: true, tabs });
     }
 
@@ -1121,7 +1212,8 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       const tabIdParam = url.searchParams.get('tabId');
       const tabId = tabIdParam === 'active' ? 'active' : Number(tabIdParam);
       if (!tabId) return json(res, 400, { ok: false, error: 'tabId required' });
-      const clientId = url.searchParams.get('clientId') || '';
+      const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
+      const browser = url.searchParams.get('browser') || String(req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(url.searchParams.get('agentId') || req.headers['x-agent-id'] || '').trim();
       assertTabAccess(tabId, agentId, 'screenshot', {});
 
@@ -1148,6 +1240,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           25_000,
           0,
           clientId,
+          browser,
         ),
       );
       const buf = Buffer.from(r.data, 'base64');
@@ -1171,13 +1264,16 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         if (e instanceof HttpError) return json(res, e.status, { ok: false, error: e.message });
         return json(res, 400, { ok: false, error: 'bad json' });
       }
-      const { method, params, timeoutMs, waitConnectMs, clientId } = body;
+      const { method, params, timeoutMs, waitConnectMs } = body;
+      const clientId = String(body.clientId || req.headers['x-bridge-client-id'] || '').trim();
+      const browser = String(body.browser || req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(body.agentId || req.headers['x-agent-id'] || '').trim();
       if (!method) return json(res, 400, { ok: false, error: 'method required' });
       const result = await handleBridgeRpc(method, params || {}, {
         timeoutMs: timeoutMs || 60_000,
         waitConnectMs: Number(waitConnectMs || 0),
-        clientId: clientId || '',
+        clientId,
+        browser,
         agentId,
       });
       return json(res, 200, { ok: true, result });

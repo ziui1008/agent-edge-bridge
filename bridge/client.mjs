@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.6.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.6.1）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -14,8 +14,36 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = (process.env.BRIDGE_HTTP || 'http://127.0.0.1:9224').replace(/\/$/, '');
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const DEFAULT_CLIENT_ID = process.env.BRIDGE_CLIENT_ID || '';
+function normalizeBrowserName(v) {
+  if (v == null) return '';
+  const s = String(v).trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'msedge' || s === 'microsoft-edge' || s === 'edge') return 'edge';
+  if (s === 'google-chrome' || s === 'chromium' || s === 'chrome') return 'chrome';
+  return s;
+}
+
+let defaultClientId = (process.env.BRIDGE_CLIENT_ID || '').trim();
+let defaultBrowser = normalizeBrowserName(process.env.BRIDGE_BROWSER || '');
 let defaultAgentId = process.env.BRIDGE_AGENT_ID || '';
+
+export function setDefaultClientId(id) {
+  defaultClientId = id ? String(id).trim() : '';
+  return defaultClientId;
+}
+
+export function getDefaultClientId() {
+  return defaultClientId;
+}
+
+export function setDefaultBrowser(browser) {
+  defaultBrowser = normalizeBrowserName(browser);
+  return defaultBrowser;
+}
+
+export function getDefaultBrowser() {
+  return defaultBrowser;
+}
 
 export function setDefaultAgentId(id) {
   defaultAgentId = id ? String(id).trim() : '';
@@ -116,14 +144,25 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
 
 /* ------------------------------------------------------------------ RPC */
 
-export async function rpc(method, params = {}, timeoutMs = 30000, waitConnectMs = 0, clientId = DEFAULT_CLIENT_ID, agentId = defaultAgentId) {
+export async function rpc(
+  method,
+  params = {},
+  timeoutMs = 30000,
+  waitConnectMs = 0,
+  clientId = defaultClientId,
+  agentId = defaultAgentId,
+  browser = defaultBrowser,
+) {
+  const effClientId = clientId ? String(clientId).trim() : '';
+  const effBrowser = normalizeBrowserName(browser);
   const effAgent = agentId ? String(agentId).trim() : '';
   const bodyObj = {
     method,
     params,
     timeoutMs,
     ...(waitConnectMs > 0 ? { waitConnectMs } : {}),
-    ...(clientId ? { clientId } : {}),
+    ...(effClientId ? { clientId: effClientId } : {}),
+    ...(effBrowser ? { browser: effBrowser } : {}),
     ...(effAgent ? { agentId: effAgent } : {}),
   };
   const { status, buf } = await request('POST', '/rpc', {
@@ -209,7 +248,34 @@ export async function shutdownBridge() {
   return JSON.parse(buf.toString('utf8'));
 }
 
-export async function ensureReady({ autoStart = false, waitSec = 5 } = {}) {
+function isTargetReadyInHealth(h, { clientId = defaultClientId, browser = defaultBrowser } = {}) {
+  if (!h || !h.ok) return false;
+  const cid = String(clientId || '').trim();
+  const br = normalizeBrowserName(browser);
+  const exts = Array.isArray(h.extensions) ? h.extensions : [];
+  if (cid) {
+    if (exts.length) return exts.some((e) => e && e.clientId === cid);
+    return !!(h.extensionConnected && h.extension?.clientId === cid);
+  }
+  if (br && br !== 'any' && br !== 'auto') {
+    if (exts.length) {
+      return exts.some((e) => {
+        if (!e) return false;
+        const eb = normalizeBrowserName(e.browser);
+        if (eb) return eb === br;
+        const ua = String(e.ua || '');
+        if (!ua) return false;
+        return br === 'edge' ? /\bEdg(?:A|iOS)?\//i.test(ua) : br === 'chrome' ? /\bChrome\//i.test(ua) && !/\bEdg(?:A|iOS)?\//i.test(ua) : false;
+      });
+    }
+    const ua = String(h.extension?.ua || '');
+    if (!h.extensionConnected || !ua) return false;
+    return br === 'edge' ? /\bEdg(?:A|iOS)?\//i.test(ua) : br === 'chrome' ? /\bChrome\//i.test(ua) && !/\bEdg(?:A|iOS)?\//i.test(ua) : false;
+  }
+  return !!h.extensionConnected;
+}
+
+export async function ensureReady({ autoStart = false, waitSec = 5, clientId = defaultClientId, browser = defaultBrowser } = {}) {
   let h = null;
   try {
     h = await health();
@@ -222,25 +288,37 @@ export async function ensureReady({ autoStart = false, waitSec = 5 } = {}) {
       throw new Error(`自动启动桥失败（${BRIDGE}）。请查看 ${join(HERE, 'bridge.log.err')}`);
     }
   }
-  if (!h.extensionConnected) {
+  if (!isTargetReadyInHealth(h, { clientId, browser })) {
     const deadline = Date.now() + waitSec * 1000;
     while (Date.now() < deadline) {
       await sleep(300);
       try {
         h = await health();
-        if (h.extensionConnected) return h;
+        if (isTargetReadyInHealth(h, { clientId, browser })) return h;
       } catch {
         /* ignore */
       }
+    }
+    const cid = String(clientId || '').trim();
+    const br = normalizeBrowserName(browser);
+    if (cid) {
+      throw new Error(`桥在跑，但指定的扩展实例未连上（clientId=${cid}）。请确认目标浏览器已打开且扩展已启用。`);
+    }
+    if (br && br !== 'any' && br !== 'auto') {
+      throw new Error(`桥在跑，但指定的浏览器扩展未连上（browser=${br}）。请确认目标浏览器已打开且「Agent Edge Bridge」已启用。`);
     }
     throw new Error('桥在跑，但扩展没连上。打开 Edge → edge://extensions → 确认「Agent Edge Bridge」已启用，再点扩展图标看状态。');
   }
   return h;
 }
 
-export async function listTabs(clientId = DEFAULT_CLIENT_ID) {
-  const qs = clientId ? `?clientId=${encodeURIComponent(clientId)}` : '';
-  const { buf } = await request('GET', `/tabs${qs}`, { timeoutMs: 10000 });
+export async function listTabs(clientId = defaultClientId, browser = defaultBrowser) {
+  const qs = new URLSearchParams();
+  if (clientId) qs.set('clientId', String(clientId).trim());
+  const br = normalizeBrowserName(browser);
+  if (br) qs.set('browser', br);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { buf } = await request('GET', `/tabs${suffix}`, { timeoutMs: 10000 });
   const j = JSON.parse(buf.toString('utf8'));
   if (!j.ok) throw new Error(j.error || 'tabs.list 失败');
   return j.tabs || [];
@@ -947,8 +1025,9 @@ export async function claimTab({
     },
     15000,
     0,
-    DEFAULT_CLIENT_ID,
+    defaultClientId,
     owner,
+    defaultBrowser,
   );
   if (res && res.created && url && settleMs > 0) await sleep(settleMs);
   return res;
