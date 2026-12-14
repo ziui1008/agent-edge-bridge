@@ -98,7 +98,9 @@ agent-edge-bridge/
 │       └── network.js            # Zero-yellow-bar MAIN-world Fetch/XHR light sniffer
 └── skill/
     └── edge-browser-control/
-        └── SKILL.md              # Antigravity / Agent skill definition
+        ├── SKILL.md              # Antigravity / Agent skill playbook
+        └── references/
+            └── cli-and-mcp-reference.md  # On-demand CLI, steps[] & client.mjs reference
 ```
 
 ### Quick Start

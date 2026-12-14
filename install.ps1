@@ -95,6 +95,7 @@ if ($Uninstall) {
 }
 
 $sourceSkillMd = Join-Path $PSScriptRoot 'skill\edge-browser-control\SKILL.md'
+$sourceSkillRefs = Join-Path $PSScriptRoot 'skill\edge-browser-control\references'
 $sourceBridge = Join-Path $PSScriptRoot 'bridge'
 $sourceExt = Join-Path $PSScriptRoot 'extension'
 $sourcePkg = Join-Path $PSScriptRoot 'package.json'
@@ -115,6 +116,11 @@ New-Item -ItemType Directory -Path $targetExt -Force | Out-Null
 
 if (Test-Path $sourceSkillMd) {
   Copy-Item -Path $sourceSkillMd -Destination (Join-Path $TargetDir 'SKILL.md') -Force
+}
+if (Test-Path $sourceSkillRefs) {
+  $targetRefs = Join-Path $TargetDir 'references'
+  New-Item -ItemType Directory -Path $targetRefs -Force | Out-Null
+  Copy-Item -Path (Join-Path $sourceSkillRefs '*') -Destination $targetRefs -Recurse -Force
 }
 if (Test-Path $sourcePkg) {
   Copy-Item -Path $sourcePkg -Destination (Join-Path $targetRuntime 'package.json') -Force
