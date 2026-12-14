@@ -1,4 +1,4 @@
-// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.0.0）
+// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.0.1）
 //
 // 统一支持：
 //   - Windows: 计划任务 Agent-Edge-Bridge（wscript.exe + bridge-hidden.vbs，免管理员无黑框）
@@ -64,7 +64,8 @@ export function getServiceDescriptor({
 
   if (platform === 'darwin') {
     const plistPath = join(home, 'Library', 'LaunchAgents', `${MAC_LABEL}.plist`);
-    const programArgs = [nodePath, bridgeEntry, ...extraArgs];
+    // 传 --no-stdout-log 避免同时被 --log 轮转写入和 StandardOutPath 重定向双写
+    const programArgs = [nodePath, bridgeEntry, ...extraArgs, '--no-stdout-log'];
     const content = [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',

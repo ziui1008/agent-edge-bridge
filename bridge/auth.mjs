@@ -1,4 +1,4 @@
-// auth.mjs — 本地安全令牌管理（零依赖 v2.0.0）
+// auth.mjs — 本地安全令牌管理（零依赖 v2.0.1）
 //
 // 负责在用户目录 ~/.agent-edge-bridge/token 生成/读取/轮换仅当前用户可读的本地密钥，
 // 并提供常量时间比对，供 bridge.mjs / client.mjs / ctl.mjs / mcp-server.mjs 共享。
@@ -46,17 +46,25 @@ export function writeTokenFileAtomic(filePath, token) {
   const abs = resolve(filePath);
   const dir = dirname(abs);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${abs}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, `${String(token).trim()}\n`, { encoding: 'utf8', mode: 0o600 });
-  tightenPermissions(dir, tmp);
+  const content = `${String(token).trim()}\n`;
+  const tmp = `${abs}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  let renamed = false;
   try {
-    renameSync(tmp, abs);
-  } catch {
-    writeFileSync(abs, `${String(token).trim()}\n`, { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+    tightenPermissions(dir, tmp);
     try {
-      unlinkSync(tmp);
+      renameSync(tmp, abs);
+      renamed = true;
     } catch {
-      /* ignore */
+      writeFileSync(abs, content, { encoding: 'utf8', mode: 0o600 });
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
     }
   }
   tightenPermissions(dir, abs);
@@ -65,20 +73,42 @@ export function writeTokenFileAtomic(filePath, token) {
 
 export function ensureLocalTokenFile(filePath = getDefaultTokenPath()) {
   const abs = resolve(filePath);
-  if (existsSync(abs)) {
+  const readExisting = () => {
     try {
       const existing = readFileSync(abs, 'utf8').trim();
       if (existing.length >= 16) {
         tightenPermissions(dirname(abs), abs);
-        return { token: existing, path: abs, created: false };
+        return existing;
       }
     } catch {
-      /* regenerate if unreadable */
+      /* ignore */
     }
+    return '';
+  };
+
+  const first = readExisting();
+  if (first) {
+    return { token: first, path: abs, created: false };
   }
+
+  const dir = dirname(abs);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const token = generateToken();
-  writeTokenFileAtomic(abs, token);
-  return { token, path: abs, created: true };
+  try {
+    // 原子排他创建，防止并发启动双进程各自写入不同令牌导致 401
+    writeFileSync(abs, `${token}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    tightenPermissions(dir, abs);
+    return { token, path: abs, created: true };
+  } catch (e) {
+    if (e && e.code === 'EEXIST') {
+      const winner = readExisting();
+      if (winner) {
+        return { token: winner, path: abs, created: false };
+      }
+    }
+    writeTokenFileAtomic(abs, token);
+    return { token, path: abs, created: true };
+  }
 }
 
 export function rotateLocalToken(filePath = getDefaultTokenPath()) {

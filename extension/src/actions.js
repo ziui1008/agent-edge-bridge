@@ -138,7 +138,7 @@ export function parseKeyCombo(combo) {
 
 /* ------------------------------------------- R5 后台连截稳态 captureWithPrimer */
 
-export async function captureWithPrimer(tabId, captureParams, { primerMs = 120, timeoutMs = 12000 } = {}) {
+export async function captureWithPrimer(tabId, captureParams, { primerMs = 220, timeoutMs = 12000 } = {}) {
   let st = shotState.get(tabId);
   if (!st) {
     st = { lastSuccessAt: 0, pendingDrain: null, consecutiveSlow: 0 };
@@ -150,8 +150,8 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 120, 
   }
 
   const now = Date.now();
-  const warm = st.lastSuccessAt > 0 && now - st.lastSuccessAt < 2500 && st.consecutiveSlow === 0;
-  const effectivePrimerMs = warm ? Math.max(primerMs, 260) : primerMs;
+  const warm = st.lastSuccessAt > 0 && now - st.lastSuccessAt < 4000 && st.consecutiveSlow === 0;
+  const effectivePrimerMs = warm ? Math.max(primerMs, 360) : primerMs;
 
   const t0 = Date.now();
   let err1 = null;
@@ -233,9 +233,9 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 120, 
       st.pendingDrain = drainRef;
     }
     const elapsed = Date.now() - t0;
-    if (succeeded && elapsed <= effectivePrimerMs) {
+    if (succeeded && elapsed <= Math.max(effectivePrimerMs, 600)) {
       st.consecutiveSlow = 0;
-    } else if (!succeeded || elapsed > effectivePrimerMs) {
+    } else if (!succeeded || elapsed > Math.max(effectivePrimerMs, 600)) {
       st.consecutiveSlow = Math.min(20, (st.consecutiveSlow || 0) + 1);
     }
   }
@@ -1924,10 +1924,12 @@ export async function handleActionRpc(method, params) {
       }
 
       const downButtons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
-      const runRawCdp = async () => {
+      const runRawCdp = async (cdpState = null) => {
+        if (cdpState && cdpState.aborted) throw new Error('CDP click aborted');
         if (hover) {
           await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
         }
+        if (cdpState && cdpState.aborted) throw new Error('CDP click aborted');
         await cdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mousePressed',
           x: px,
@@ -1936,6 +1938,7 @@ export async function handleActionRpc(method, params) {
           clickCount,
           buttons: downButtons,
         });
+        if (cdpState) cdpState.pressed = true;
         if (holdMs > 0) await sleep(holdMs);
         await cdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mouseReleased',
@@ -1945,6 +1948,7 @@ export async function handleActionRpc(method, params) {
           clickCount,
           buttons: 0,
         });
+        if (cdpState) cdpState.released = true;
         return { clicked: true, via: 'cdp', x: px, y: py, hovered: hover };
       };
 
@@ -2038,17 +2042,33 @@ export async function handleActionRpc(method, params) {
         const boundMs = Math.max(200, Number(cdpTimeoutMs) || 2500);
         let timer = null;
         let timedOut = false;
+        const cdpState = { pressed: false, released: false, aborted: false };
         try {
           return await Promise.race([
-            runRawCdp(),
+            runRawCdp(cdpState),
             new Promise((_, reject) => {
               timer = setTimeout(() => {
                 timedOut = true;
+                cdpState.aborted = true;
                 reject(new Error(`CDP click 超时 ${boundMs}ms`));
               }, boundMs);
             }),
           ]);
         } catch (err) {
+          // 若 mousePressed 已发出：补发 mouseReleased 防粘滞，且不重复触发 DOM 二次点击避免双提交
+          if (cdpState.pressed) {
+            if (!cdpState.released) {
+              cdp(tabId, 'Input.dispatchMouseEvent', {
+                type: 'mouseReleased',
+                x: px,
+                y: py,
+                button,
+                clickCount,
+                buttons: 0,
+              }).catch(() => {});
+            }
+            throw err;
+          }
           const fb = await tryDomFallback(timedOut ? 'cdp_timeout' : 'cdp_error');
           if (fb) return fb;
           throw err;

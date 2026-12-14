@@ -15,9 +15,23 @@ import {
 import { log } from './utils.js';
 
 let rpcHandler = null;
+let configPromise = null;
 
 export function setRpcHandler(fn) {
   rpcHandler = typeof fn === 'function' ? fn : null;
+}
+
+function detachAndCloseSocket(sock) {
+  if (!sock) return;
+  try {
+    sock.onopen = null;
+    sock.onclose = null;
+    sock.onerror = null;
+    sock.onmessage = null;
+    sock.close();
+  } catch {
+    /* ignore */
+  }
 }
 
 export function clearTimers() {
@@ -35,18 +49,23 @@ export function clearTimers() {
   }
 }
 
-export function send(obj) {
-  if (wsState.socket && wsState.socket.readyState === WebSocket.OPEN) {
-    wsState.socket.send(JSON.stringify(obj));
+export function send(obj, targetSock = null) {
+  const sock = targetSock || wsState.socket;
+  if (!sock || sock !== wsState.socket || sock.readyState !== WebSocket.OPEN) return false;
+  try {
+    sock.send(JSON.stringify(obj));
     return true;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 export function scheduleReconnect() {
   if (wsState.reconnectTimer) clearTimeout(wsState.reconnectTimer);
   const exp = Math.min(wsState.reconnectAttempt, 5);
-  const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * (2 ** exp)) + Math.round(Math.random() * 400);
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * (2 ** exp));
+  // ±20% 比例抖动且总延迟封顶 24s，严格小于 MV3 30s SW 休眠窗口
+  const delay = Math.min(24000, Math.round(base * (0.8 + Math.random() * 0.4)));
   wsState.reconnectAttempt++;
   wsState.reconnectTimer = setTimeout(() => {
     wsState.reconnectTimer = null;
@@ -54,20 +73,29 @@ export function scheduleReconnect() {
   }, delay);
 }
 
-export async function loadConfig() {
-  try {
-    const data = await chrome.storage.local.get(['wsUrl', 'clientId', 'bridgeToken']);
-    if (data.wsUrl) wsState.wsUrl = data.wsUrl;
-    if (typeof data.bridgeToken === 'string') wsState.token = data.bridgeToken.trim();
-    if (data.clientId) {
-      wsState.clientId = data.clientId;
-    } else {
-      wsState.clientId = Math.random().toString(36).slice(2, 10);
-      chrome.storage.local.set({ clientId: wsState.clientId }).catch(() => {});
+export async function loadConfig({ force = false } = {}) {
+  if (!force && configPromise) return configPromise;
+  const p = (async () => {
+    try {
+      const data = await chrome.storage.local.get(['wsUrl', 'clientId', 'bridgeToken']);
+      if (data.wsUrl) wsState.wsUrl = data.wsUrl;
+      if (typeof data.bridgeToken === 'string') wsState.token = data.bridgeToken.trim();
+      if (data.clientId) {
+        wsState.clientId = data.clientId;
+      } else {
+        wsState.clientId = Math.random().toString(36).slice(2, 10);
+        chrome.storage.local.set({ clientId: wsState.clientId }).catch(() => {});
+      }
+    } catch {
+      if (!wsState.clientId) wsState.clientId = Math.random().toString(36).slice(2, 10);
     }
-  } catch {
-    if (!wsState.clientId) wsState.clientId = Math.random().toString(36).slice(2, 10);
-  }
+  })();
+  configPromise = p;
+  return p;
+}
+
+export function ensureConfigLoaded() {
+  return loadConfig({ force: false });
 }
 
 export function buildWsConnectUrl(baseWsUrl, token) {
@@ -87,13 +115,14 @@ export function forceReconnect(reason) {
   wsState.lastError = reason || '连接已失效，正在重连';
   wsState.reconnectAttempt = 0;
   clearTimers();
-  try {
-    wsState.socket && wsState.socket.close();
-  } catch {
-    /* ignore */
+  if (wsState.reconnectTimer) {
+    clearTimeout(wsState.reconnectTimer);
+    wsState.reconnectTimer = null;
   }
+  const prev = wsState.socket;
   wsState.socket = null;
   wsState.connecting = false;
+  detachAndCloseSocket(prev);
   connect();
 }
 
@@ -111,12 +140,14 @@ export function connect() {
     wsState.socket = sock;
   } catch (e) {
     wsState.connecting = false;
+    wsState.socket = null;
     wsState.lastError = String((e && e.message) || e);
     scheduleReconnect();
     return;
   }
 
   sock.onopen = () => {
+    if (wsState.socket !== sock) return;
     wsState.connecting = false;
     wsState.reconnectAttempt = 0;
     wsState.lastError = '';
@@ -131,23 +162,31 @@ export function connect() {
     } catch {
       /* ignore */
     }
-    send({
-      type: 'hello',
-      clientId: wsState.clientId || 'ext',
-      ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-      version: manifestVer,
-    });
+    send(
+      {
+        type: 'hello',
+        clientId: wsState.clientId || 'ext',
+        ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        version: manifestVer,
+      },
+      sock,
+    );
     clearTimers();
     const timer = setInterval(() => {
+      if (wsState.socket !== sock) {
+        clearInterval(timer);
+        return;
+      }
       const tNow = Date.now();
       const gap = tNow - wsState.lastTickAt;
       wsState.lastTickAt = tNow;
 
       if (gap > PING_MS + 10_000) {
-        send({ type: 'ping', wake: true, t: tNow });
+        send({ type: 'ping', wake: true, t: tNow }, sock);
         if (wsState.wakeProbeTimer) clearTimeout(wsState.wakeProbeTimer);
         wsState.wakeProbeTimer = setTimeout(() => {
           wsState.wakeProbeTimer = null;
+          if (wsState.socket !== sock) return;
           if (wsState.lastPongAt < tNow) {
             forceReconnect('休眠唤醒后心跳未响应，强制重连');
           }
@@ -159,20 +198,23 @@ export function connect() {
         forceReconnect('心跳超时，强制重连');
         return;
       }
-      send({ type: 'ping', t: tNow });
+      send({ type: 'ping', t: tNow }, sock);
     }, PING_MS);
     wsState.pingTimer = timer;
     globalThis.__pingTimer = timer;
   };
 
   sock.onclose = () => {
+    if (wsState.socket !== sock) return;
+    wsState.socket = null;
     wsState.connecting = false;
     clearTimers();
     scheduleReconnect();
   };
 
   sock.onerror = () => {
-    wsState.lastError = 'WebSocket 连接失败（桥没启动？端口不对？）';
+    if (wsState.socket !== sock) return;
+    wsState.lastError = 'WebSocket 连接失败（桥没启动？端口不对？或 Strict 鉴权需配对令牌）';
     try {
       sock.close();
     } catch {
@@ -181,6 +223,7 @@ export function connect() {
   };
 
   sock.onmessage = (ev) => {
+    if (wsState.socket !== sock) return;
     wsState.lastPongAt = Date.now();
     let msg;
     try {
@@ -189,28 +232,32 @@ export function connect() {
       return;
     }
     if (msg.type === 'ping') {
-      send({ type: 'pong', t: Date.now() });
+      send({ type: 'pong', t: Date.now() }, sock);
       return;
     }
     if (msg.type === 'pong' || msg.type === 'welcome') return;
     if (!msg.id) return;
+    const originSock = sock;
     if (!rpcHandler) {
-      send({ id: msg.id, ok: false, error: 'RPC handler not initialized' });
+      send({ id: msg.id, ok: false, error: 'RPC handler not initialized' }, originSock);
       return;
     }
     Promise.resolve()
       .then(() => rpcHandler(msg))
-      .then((result) => send({ id: msg.id, ok: true, result }))
+      .then((result) => send({ id: msg.id, ok: true, result }, originSock))
       .catch((err) => {
         const errMsg = String((err && err.message) || err);
         recordRecentError(msg.method, errMsg);
-        send({
-          id: msg.id,
-          ok: false,
-          error: errMsg,
-          ...(err && err.code ? { errorCode: err.code } : {}),
-          ...(err && err.data ? { errorData: err.data } : {}),
-        });
+        send(
+          {
+            id: msg.id,
+            ok: false,
+            error: errMsg,
+            ...(err && err.code ? { errorCode: err.code } : {}),
+            ...(err && err.data ? { errorData: err.data } : {}),
+          },
+          originSock,
+        );
       });
   };
 }
@@ -235,36 +282,22 @@ export function getStatusSnapshot() {
   };
 }
 
-export function setWsUrlAndReconnect(url) {
+export async function setWsUrlAndReconnect(url) {
   wsState.wsUrl = url;
   try {
-    chrome.storage.local.set({ wsUrl: url });
+    await chrome.storage.local.set({ wsUrl: url });
   } catch {
     /* ignore */
   }
-  try {
-    wsState.socket && wsState.socket.close();
-  } catch {
-    /* ignore */
-  }
-  wsState.connecting = false;
-  wsState.reconnectAttempt = 0;
-  setTimeout(connect, 300);
+  forceReconnect('');
 }
 
-export function setTokenAndReconnect(token) {
+export async function setTokenAndReconnect(token) {
   wsState.token = String(token || '').trim();
   try {
-    chrome.storage.local.set({ bridgeToken: wsState.token });
+    await chrome.storage.local.set({ bridgeToken: wsState.token });
   } catch {
     /* ignore */
   }
-  try {
-    wsState.socket && wsState.socket.close();
-  } catch {
-    /* ignore */
-  }
-  wsState.connecting = false;
-  wsState.reconnectAttempt = 0;
-  setTimeout(connect, 300);
+  forceReconnect('');
 }

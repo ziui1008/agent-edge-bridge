@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.0.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.0.1）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
 // 所有调试信息只能写 stderr；stdout 严格只输出换行分隔的 JSON-RPC 2.0 消息。
 
-import { writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import {
   sleep,
   rpc,
@@ -80,7 +80,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.0.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.0.1' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -776,9 +776,12 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'edge_shot': {
+      const out = args.outputPath;
+      if (!out || typeof out !== 'string') {
+        throw new Error('edge_shot requires outputPath');
+      }
       await ensureReadyFast();
       const tabId = await resolveTabFast(args.tab);
-      const out = args.outputPath;
       const format = args.format || (/\.pdf$/i.test(out) ? 'pdf' : /\.(jpe?g)$/i.test(out) ? 'jpeg' : 'png');
       if (format === 'pdf') {
         const buf = await printPdf(tabId, {
@@ -787,7 +790,7 @@ async function handleToolCall(name, args = {}) {
           pageRanges: args.pageRanges || '',
           scale: args.scale ? Number(args.scale) : 1,
         });
-        writeFileSync(out, buf);
+        await writeFile(out, buf);
         return { outputPath: out, format: 'pdf', bytes: buf.length, tabId };
       }
       const { buf, meta, marks } = await shot(tabId, {
@@ -805,7 +808,7 @@ async function handleToolCall(name, args = {}) {
         restoreFocus: args.restoreFocus !== false,
         wake: !!args.wake,
       });
-      writeFileSync(out, buf);
+      await writeFile(out, buf);
       return { outputPath: out, bytes: buf.length, tabId, ...meta, ...(marks ? { marks } : {}) };
     }
 
@@ -959,6 +962,20 @@ async function handleToolCall(name, args = {}) {
   }
 }
 
+function isIdempotentToolCall(name, args = {}) {
+  if (name === 'edge_read' || name === 'edge_shot') return true;
+  if (name === 'edge_tabs') {
+    const a = String(args.action || 'list');
+    return a === 'list' || a === 'health' || a === 'leases' || a === 'trace';
+  }
+  if (name === 'edge_net') {
+    const a = String(args.action || '');
+    return a === 'net_list' || a === 'net_body' || a === 'light_list' || a === 'mock_list' || a === 'console_list' || a === 'dialog_status' || a === 'storage_get' || a === 'cookies_get';
+  }
+  if (name === 'edge_download') return String(args.action || '') === 'list';
+  return false;
+}
+
 async function handleToolCallWithRetry(name, args = {}) {
   try {
     const out = await handleToolCall(name, args);
@@ -968,8 +985,10 @@ async function handleToolCallWithRetry(name, args = {}) {
     return out;
   } catch (e) {
     const msg = String((e && e.message) || e);
-    // 命中健康缓存期间桥或扩展刚重启：清缓存重试一次
-    if (/ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|扩展未连接|扩展连接已断开|已断开/.test(msg)) {
+    const isPreSendFailure = /ECONNREFUSED|桥没在跑|扩展未连接|找不到在线的指定/.test(msg);
+    const isMidFlightDisconnect = /ECONNRESET|EPIPE|socket hang up|扩展连接已断开|已断开/.test(msg);
+    // 连接前失败均可重连重试；发送后断连仅对幂等只读工具重试，防止重复提交表单或双击
+    if (isPreSendFailure || (isMidFlightDisconnect && isIdempotentToolCall(name, args))) {
       lastReadyAt = 0;
       await ensureReady({ autoStart: true, waitSec: 6 });
       lastReadyAt = Date.now();
@@ -981,8 +1000,18 @@ async function handleToolCallWithRetry(name, args = {}) {
 
 /* ----------------------------------------------------- Stdio JSON-RPC 2.0 */
 
+const MAX_STDIN_LINE_BYTES = 32 * 1024 * 1024;
+let closing = false;
+
 function writeMsg(obj) {
-  process.stdout.write(JSON.stringify(obj) + '\n');
+  if (closing || process.stdout.destroyed || process.stdout.writableEnded) return;
+  try {
+    process.stdout.write(JSON.stringify(obj) + '\n');
+  } catch (e) {
+    if (e && (e.code === 'EPIPE' || e.code === 'ERR_STREAM_DESTROYED')) {
+      finishExit();
+    }
+  }
 }
 
 async function dispatch(msg) {
@@ -1022,7 +1051,7 @@ async function dispatch(msg) {
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out, null, 2) }],
+              content: [{ type: 'text', text: typeof out === 'string' ? out : JSON.stringify(out) }],
             },
           });
         }
@@ -1051,8 +1080,8 @@ async function dispatch(msg) {
 }
 
 let buf = '';
+let searchPos = 0;
 const inflight = new Set();
-let closing = false;
 
 function handleLine(line) {
   const s = line.trim();
@@ -1072,7 +1101,7 @@ function handleLine(line) {
 function finishExit() {
   if (closing) return;
   closing = true;
-  Promise.allSettled([...inflight])
+  Promise.race([Promise.allSettled([...inflight]), sleep(1500)])
     .then(() => Promise.race([releaseTab({ agentId: AGENT_ID, all: true }).catch(() => {}), sleep(800)]))
     .finally(() => {
       closeHttpPool();
@@ -1080,15 +1109,35 @@ function finishExit() {
     });
 }
 
+process.stdout.on('error', (err) => {
+  if (err && (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED')) {
+    finishExit();
+  }
+});
+process.stdin.on('error', () => finishExit());
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
+  if (closing) return;
+  const prevLen = buf.length;
   buf += chunk;
-  const lines = buf.split(/\r?\n/);
-  buf = lines.pop() ?? '';
-  for (const line of lines) handleLine(line);
+  let nl;
+  while ((nl = buf.indexOf('\n', searchPos)) !== -1) {
+    const line = nl > 0 && buf.charCodeAt(nl - 1) === 13 ? buf.slice(0, nl - 1) : buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    searchPos = 0;
+    handleLine(line);
+  }
+  searchPos = buf.length > prevLen ? buf.length : searchPos;
+  if (buf.length > MAX_STDIN_LINE_BYTES) {
+    buf = '';
+    searchPos = 0;
+    writeMsg({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Input line exceeds max limit' } });
+  }
 });
 process.stdin.on('end', () => {
   if (buf.trim()) handleLine(buf);
+  buf = '';
+  searchPos = 0;
   finishExit();
 });
 process.on('SIGINT', finishExit);

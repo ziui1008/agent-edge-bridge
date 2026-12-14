@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.0.0）
+// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.0.1）
 //
 // 用法：
 //   npx agent-edge-bridge init [--yes] [--dir <path>] [--client <antigravity|claude-code|cursor|codex|windsurf|all|none>] [--browser <edge|chrome|both>] [--mode <npx|local>] [--no-service] [--dry-run]
@@ -29,8 +29,13 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
 
 function argOf(args, flag, def = '') {
-  const i = args.indexOf(flag);
-  return i >= 0 && args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : def;
+  const prefix = `${flag}=`;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === flag && args[i + 1] && !args[i + 1].startsWith('--')) return args[i + 1];
+    if (a.startsWith(prefix)) return a.slice(prefix.length);
+  }
+  return def;
 }
 
 function parseBrowserSelection(raw, detected) {
@@ -203,7 +208,7 @@ function runWizard(args) {
 }
 
 function printHelp() {
-  console.log(`Agent Edge Bridge CLI (v2.0.0)
+  console.log(`Agent Edge Bridge CLI (v2.0.1)
 
 用法：
   agent-edge-bridge init [选项]          一键导出扩展、生成本机令牌、配置 MCP 客户端与开机自启

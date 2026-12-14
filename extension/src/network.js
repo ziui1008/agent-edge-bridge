@@ -28,10 +28,15 @@ function pageLightNetInstallFunc(opts) {
       maxBodyChars,
       includeStatic,
       urlPattern,
+      urlRegex: null,
+      urlPatternLower: '',
       origFetch: window.fetch ? window.fetch.bind(window) : null,
       origFetchRaw: window.fetch || null,
+      wrappedFetch: null,
       origXhrOpen: XMLHttpRequest.prototype.open,
       origXhrSend: XMLHttpRequest.prototype.send,
+      wrappedXhrOpen: null,
+      wrappedXhrSend: null,
     };
     window[key] = st;
   }
@@ -40,6 +45,15 @@ function pageLightNetInstallFunc(opts) {
   st.maxBodyChars = maxBodyChars;
   st.includeStatic = includeStatic;
   st.urlPattern = urlPattern;
+  st.urlPatternLower = urlPattern.toLowerCase();
+  st.urlRegex = null;
+  if (urlPattern) {
+    try {
+      st.urlRegex = new RegExp(urlPattern, 'i');
+    } catch {
+      st.urlRegex = null;
+    }
+  }
   if (opts.clear !== false) {
     st.items = [];
   }
@@ -49,10 +63,10 @@ function pageLightNetInstallFunc(opts) {
     if (!s) return false;
     if (!st.includeStatic && staticRe.test(s)) return false;
     if (st.urlPattern) {
-      try {
-        if (!new RegExp(st.urlPattern, 'i').test(s)) return false;
-      } catch {
-        if (!s.toLowerCase().includes(st.urlPattern.toLowerCase())) return false;
+      if (st.urlRegex) {
+        if (!st.urlRegex.test(s)) return false;
+      } else if (!s.toLowerCase().includes(st.urlPatternLower)) {
+        return false;
       }
     }
     return true;
@@ -98,7 +112,7 @@ function pageLightNetInstallFunc(opts) {
     st.installed = true;
 
     if (typeof st.origFetchRaw === 'function') {
-      window.fetch = function agentEdgeLightFetch(input, init) {
+      const wrappedFetch = function agentEdgeLightFetch(input, init) {
         if (!st.enabled) return st.origFetchRaw.apply(this, arguments);
         const rawUrl = typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : String(input || '');
         const url = resolveUrl(rawUrl);
@@ -131,14 +145,43 @@ function pageLightNetInstallFunc(opts) {
               entry.ok = res.ok;
               const ct = res.headers ? res.headers.get('content-type') || '' : '';
               entry.contentType = ct.slice(0, 120);
-              if (/json|text|xml|javascript|form-urlencoded/i.test(ct) || !ct) {
-                res
-                  .clone()
-                  .text()
-                  .then((txt) => {
-                    entry.resBody = String(txt || '').slice(0, st.maxBodyChars);
-                  })
-                  .catch(() => {});
+              const cl = Number(res.headers ? res.headers.get('content-length') || '' : '');
+              const isSse = /text\/event-stream/i.test(ct);
+              const tooLarge = Number.isFinite(cl) && cl > 2 * 1024 * 1024;
+              if (!isSse && !tooLarge && (/json|text|xml|javascript|form-urlencoded/i.test(ct) || !ct)) {
+                const cloned = res.clone();
+                if (cloned.body && typeof cloned.body.getReader === 'function') {
+                  const reader = cloned.body.getReader();
+                  const decoder = new TextDecoder('utf-8', { fatal: false });
+                  const maxBytes = st.maxBodyChars * 4;
+                  let gotBytes = 0;
+                  let acc = '';
+                  (async () => {
+                    try {
+                      while (acc.length < st.maxBodyChars && gotBytes < maxBytes) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value) {
+                          gotBytes += value.byteLength;
+                          acc += decoder.decode(value, { stream: true });
+                        }
+                      }
+                      acc += decoder.decode();
+                      entry.resBody = acc.slice(0, st.maxBodyChars);
+                    } catch {
+                      /* ignore stream read error */
+                    } finally {
+                      reader.cancel().catch(() => {});
+                    }
+                  })();
+                } else {
+                  cloned
+                    .text()
+                    .then((txt) => {
+                      entry.resBody = String(txt || '').slice(0, st.maxBodyChars);
+                    })
+                    .catch(() => {});
+                }
               }
             } catch {
               /* opaque or cors response */
@@ -152,9 +195,11 @@ function pageLightNetInstallFunc(opts) {
         );
         return p;
       };
+      st.wrappedFetch = wrappedFetch;
+      window.fetch = wrappedFetch;
     }
 
-    XMLHttpRequest.prototype.open = function agentEdgeLightXhrOpen(method, url) {
+    const wrappedXhrOpen = function agentEdgeLightXhrOpen(method, url) {
       try {
         this.__aeLightMeta = {
           method: String(method || 'GET').toUpperCase(),
@@ -165,8 +210,10 @@ function pageLightNetInstallFunc(opts) {
       }
       return st.origXhrOpen.apply(this, arguments);
     };
+    st.wrappedXhrOpen = wrappedXhrOpen;
+    XMLHttpRequest.prototype.open = wrappedXhrOpen;
 
-    XMLHttpRequest.prototype.send = function agentEdgeLightXhrSend(body) {
+    const wrappedXhrSend = function agentEdgeLightXhrSend(body) {
       if (st.enabled && this.__aeLightMeta && shouldCapture(this.__aeLightMeta.url)) {
         const meta = this.__aeLightMeta;
         const t0 = Date.now();
@@ -211,6 +258,8 @@ function pageLightNetInstallFunc(opts) {
       }
       return st.origXhrSend.apply(this, arguments);
     };
+    st.wrappedXhrSend = wrappedXhrSend;
+    XMLHttpRequest.prototype.send = wrappedXhrSend;
   }
 
   st.enabled = true;
@@ -222,14 +271,18 @@ function pageLightNetStopFunc(opts) {
   if (!st) return { capturing: false, zeroYellowBar: true, count: 0 };
   st.enabled = false;
   if (st.installed) {
+    let allRestored = true;
     try {
-      if (st.origFetchRaw) window.fetch = st.origFetchRaw;
-      if (st.origXhrOpen) XMLHttpRequest.prototype.open = st.origXhrOpen;
-      if (st.origXhrSend) XMLHttpRequest.prototype.send = st.origXhrSend;
+      if (st.origFetchRaw && window.fetch === st.wrappedFetch) window.fetch = st.origFetchRaw;
+      else if (st.origFetchRaw && window.fetch !== st.origFetchRaw) allRestored = false;
+      if (st.origXhrOpen && XMLHttpRequest.prototype.open === st.wrappedXhrOpen) XMLHttpRequest.prototype.open = st.origXhrOpen;
+      else if (st.origXhrOpen && XMLHttpRequest.prototype.open !== st.origXhrOpen) allRestored = false;
+      if (st.origXhrSend && XMLHttpRequest.prototype.send === st.wrappedXhrSend) XMLHttpRequest.prototype.send = st.origXhrSend;
+      else if (st.origXhrSend && XMLHttpRequest.prototype.send !== st.origXhrSend) allRestored = false;
     } catch {
-      /* ignore */
+      allRestored = false;
     }
-    st.installed = false;
+    if (allRestored) st.installed = false;
   }
   const count = Array.isArray(st.items) ? st.items.length : 0;
   if (opts && opts.clear === true) st.items = [];

@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.0.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.0.1）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -7,15 +7,33 @@
 
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { openSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readLocalToken } from './auth.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = (process.env.BRIDGE_HTTP || 'http://127.0.0.1:9224').replace(/\/$/, '');
-function resolveAuthToken() {
-  return readLocalToken().token;
+
+let cachedToken = null;
+let cachedTokenEnvKey = '';
+
+function resolveAuthToken({ forceReload = false } = {}) {
+  const envTok = String(process.env.BRIDGE_TOKEN || '').trim();
+  if (envTok) return envTok;
+  const envKey = `${process.env.BRIDGE_TOKEN_FILE || ''}|${process.env.BRIDGE_NO_TOKEN_FILE || ''}|${process.env.AGENT_EDGE_BRIDGE_HOME || ''}`;
+  if (!forceReload && cachedToken !== null && cachedTokenEnvKey === envKey) {
+    return cachedToken;
+  }
+  const tok = readLocalToken().token;
+  cachedToken = tok;
+  cachedTokenEnvKey = envKey;
+  return tok;
+}
+
+export function clearAuthTokenCache() {
+  cachedToken = null;
+  cachedTokenEnvKey = '';
 }
 function normalizeBrowserName(v) {
   if (v == null) return '';
@@ -83,7 +101,17 @@ export const die = (msg) => {
 
 /* ------------------------------------------------------------- HTTP 底座 */
 
-function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null } = {}) {
+const MAX_HTTP_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+function parseJsonBuf(buf, status) {
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new Error(`桥返回的不是 JSON（HTTP ${status}）: ${buf.toString('utf8').slice(0, 200)}`);
+  }
+}
+
+function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null, authToken = '' } = {}) {
   const url = new URL(BRIDGE + path);
   const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {};
@@ -91,7 +119,6 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
     headers['content-type'] = 'application/json';
     headers['content-length'] = payload.length;
   }
-  const authToken = resolveAuthToken();
   if (authToken) {
     headers.authorization = `Bearer ${authToken}`;
   }
@@ -100,7 +127,15 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
       if (v != null && v !== '') headers[k] = String(v);
     }
   }
+  const safeTimeoutMs = Math.max(200, Number(timeoutMs) || 30000);
   return new Promise((resolvePromise, reject) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolvePromise(val);
+    };
     const sendOnce = (attempt) => {
       let gotResponse = false;
       const req = http.request(
@@ -115,17 +150,30 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
         (res) => {
           gotResponse = true;
           const chunks = [];
-          res.on('data', (c) => chunks.push(c));
-          res.on('end', () => {
-            const buf = chunks.length === 1 ? chunks[0] : chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
-            resolvePromise({ status: res.statusCode, buf });
+          let total = 0;
+          res.on('data', (c) => {
+            total += c.length;
+            if (total > MAX_HTTP_RESPONSE_BYTES) {
+              req.destroy(new Error(`响应体超过上限 (${MAX_HTTP_RESPONSE_BYTES} bytes)`));
+              return;
+            }
+            chunks.push(c);
           });
-          res.on('error', reject);
+          res.on('end', () => {
+            const buf = chunks.length === 1 ? chunks[0] : chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, total);
+            done(null, { status: res.statusCode, buf, headers: res.headers });
+          });
+          res.on('close', () => {
+            if (!res.complete) {
+              done(new Error(`连接在响应完整接收前意外关闭: ${method} ${path}`));
+            }
+          });
+          res.on('error', (err) => done(err));
         },
       );
       req.setNoDelay(true);
-      req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`请求超时 ${timeoutMs}ms: ${method} ${path}`));
+      req.setTimeout(safeTimeoutMs, () => {
+        req.destroy(new Error(`请求超时 ${safeTimeoutMs}ms: ${method} ${path}`));
       });
       req.on('error', (err) => {
         if (
@@ -137,13 +185,26 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
           sendOnce(1);
           return;
         }
-        reject(err);
+        done(err);
       });
       if (payload) req.write(payload);
       req.end();
     };
     sendOnce(0);
   });
+}
+
+async function request(method, path, opts = {}) {
+  const token1 = resolveAuthToken();
+  const res = await requestRaw(method, path, { ...opts, authToken: token1 });
+  // 若本地令牌刚被轮换或首次生成导致 401，自动刷新一次磁盘缓存并重试
+  if (res.status === 401 && !process.env.BRIDGE_TOKEN) {
+    const token2 = resolveAuthToken({ forceReload: true });
+    if (token2 && token2 !== token1) {
+      return await requestRaw(method, path, { ...opts, authToken: token2 });
+    }
+  }
+  return res;
 }
 
 /* ------------------------------------------------------------------ RPC */
@@ -160,27 +221,24 @@ export async function rpc(
   const effClientId = clientId ? String(clientId).trim() : '';
   const effBrowser = normalizeBrowserName(browser);
   const effAgent = agentId ? String(agentId).trim() : '';
-  const effTimeoutMs = params?.wake === true ? Math.max(Number(timeoutMs) || 30000, 30000) : timeoutMs;
+  const numTimeout = Number(timeoutMs) || 30000;
+  const numWaitConnect = Math.max(0, Number(waitConnectMs) || 0);
+  const effTimeoutMs = params?.wake === true ? Math.max(numTimeout, 30000) : numTimeout;
   const bodyObj = {
     method,
     params,
     timeoutMs: effTimeoutMs,
-    ...(waitConnectMs > 0 ? { waitConnectMs } : {}),
+    ...(numWaitConnect > 0 ? { waitConnectMs: numWaitConnect } : {}),
     ...(effClientId ? { clientId: effClientId } : {}),
     ...(effBrowser ? { browser: effBrowser } : {}),
     ...(effAgent ? { agentId: effAgent } : {}),
   };
   const { status, buf } = await request('POST', '/rpc', {
     body: bodyObj,
-    timeoutMs: effTimeoutMs + waitConnectMs + 2000,
+    timeoutMs: effTimeoutMs + numWaitConnect + 2000,
     headers: effAgent ? { 'x-agent-id': effAgent } : null,
   });
-  let body;
-  try {
-    body = JSON.parse(buf.toString('utf8'));
-  } catch {
-    throw new Error(`桥返回的不是 JSON（HTTP ${status}）: ${buf.toString('utf8').slice(0, 200)}`);
-  }
+  const body = parseJsonBuf(buf, status);
   if (!body.ok) {
     const err = new Error(body.error || `HTTP ${status}`);
     if (body.code) err.code = body.code;
@@ -191,13 +249,13 @@ export async function rpc(
 }
 
 export async function health() {
-  const { buf } = await request('GET', '/health', { timeoutMs: 4000 });
-  return JSON.parse(buf.toString('utf8'));
+  const { status, buf } = await request('GET', '/health', { timeoutMs: 4000 });
+  return parseJsonBuf(buf, status);
 }
 
 export async function v2Health() {
   const { status, buf } = await request('GET', '/v2/health', { timeoutMs: 4000 });
-  const j = JSON.parse(buf.toString('utf8'));
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
@@ -213,7 +271,7 @@ export async function v2ListTabs({ waitConnectMs = 0, clientId = defaultClientId
   if (browser) qs.set('browser', normalizeBrowserName(browser));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const { status, buf } = await request('GET', `/v2/tabs${suffix}`, { timeoutMs: 12000 });
-  const j = JSON.parse(buf.toString('utf8'));
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
@@ -234,22 +292,24 @@ export async function v2Rpc(
   const effClientId = clientId ? String(clientId).trim() : '';
   const effBrowser = normalizeBrowserName(browser);
   const effAgent = agentId ? String(agentId).trim() : '';
-  const effTimeoutMs = params?.wake === true ? Math.max(Number(timeoutMs) || 30000, 30000) : timeoutMs;
+  const numTimeout = Number(timeoutMs) || 30000;
+  const numWaitConnect = Math.max(0, Number(waitConnectMs) || 0);
+  const effTimeoutMs = params?.wake === true ? Math.max(numTimeout, 30000) : numTimeout;
   const bodyObj = {
     method,
     params,
     timeoutMs: effTimeoutMs,
-    ...(waitConnectMs > 0 ? { waitConnectMs } : {}),
+    ...(numWaitConnect > 0 ? { waitConnectMs: numWaitConnect } : {}),
     ...(effClientId ? { clientId: effClientId } : {}),
     ...(effBrowser ? { browser: effBrowser } : {}),
     ...(effAgent ? { agentId: effAgent } : {}),
   };
   const { status, buf } = await request('POST', '/v2/rpc', {
     body: bodyObj,
-    timeoutMs: effTimeoutMs + waitConnectMs + 2000,
+    timeoutMs: effTimeoutMs + numWaitConnect + 2000,
     headers: effAgent ? { 'x-agent-id': effAgent } : null,
   });
-  const j = JSON.parse(buf.toString('utf8'));
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
@@ -269,7 +329,7 @@ export async function v2Trace({ limit = 50, onlyErrors = false, method = '', bro
   if (clear) qs.set('clear', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const { status, buf } = await request('GET', `/v2/trace${suffix}`, { timeoutMs: 5000 });
-  const j = JSON.parse(buf.toString('utf8'));
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
@@ -288,72 +348,100 @@ export async function trace({ limit = 50, onlyErrors = false, method = '', brows
   if (clear) qs.set('clear', '1');
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   const { status, buf } = await request('GET', `/trace${suffix}`, { timeoutMs: 5000 });
-  const j = JSON.parse(buf.toString('utf8'));
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) throw new Error(j.error || `HTTP ${status}`);
   return j;
 }
 
-export async function startBridgeDetached({ waitSec = 6 } = {}) {
-  const url = new URL(BRIDGE);
-  const httpPort = Number(url.port || 9224);
-  const wsPort = Number(process.env.BRIDGE_WS_PORT || httpPort - 1);
+let startBridgeInflight = null;
+const ensureReadyInflight = new Map();
 
-  let startedViaTask = false;
-  if (httpPort === 9224 && wsPort === 9223 && process.platform === 'win32') {
-    try {
-      const r = spawnSync('schtasks.exe', ['/run', '/tn', 'Agent-Edge-Bridge'], {
-        windowsHide: true,
-        stdio: 'ignore',
-        timeout: 4000,
-      });
-      if (r.status === 0) startedViaTask = true;
-    } catch {
-      /* task not installed */
-    }
-  }
+export async function startBridgeDetached({ waitSec = 6, requireExtension = true } = {}) {
+  if (startBridgeInflight) return await startBridgeInflight;
+  const run = (async () => {
+    const url = new URL(BRIDGE);
+    const httpPort = Number(url.port || 9224);
+    const wsPort = Number(process.env.BRIDGE_WS_PORT || httpPort - 1);
 
-  if (!startedViaTask) {
-    const bridgePath = join(HERE, 'bridge.mjs');
-    const logOut = join(HERE, 'bridge.log');
-    const logErr = join(HERE, 'bridge.log.err');
-    const pidFile = join(HERE, 'bridge.pid');
-
-    const outFd = openSync(logOut, 'a');
-    const errFd = openSync(logErr, 'a');
-    const child = spawn(process.execPath, [bridgePath, '--port', String(wsPort), '--http', String(httpPort)], {
-      cwd: HERE,
-      detached: true,
-      windowsHide: true,
-      stdio: ['ignore', outFd, errFd],
-    });
-    child.unref();
-    if (child.pid) {
+    let startedViaTask = false;
+    if (httpPort === 9224 && wsPort === 9223 && process.platform === 'win32') {
       try {
-        writeFileSync(pidFile, String(child.pid) + '\n', 'utf8');
+        const r = spawnSync('schtasks.exe', ['/run', '/tn', 'Agent-Edge-Bridge'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 4000,
+        });
+        if (r.status === 0) startedViaTask = true;
       } catch {
-        /* ignore */
+        /* task not installed */
       }
     }
-  }
 
-  const deadline = Date.now() + waitSec * 1000;
-  let lastH = null;
-  while (Date.now() < deadline) {
-    try {
-      lastH = await health();
-      if (lastH && lastH.ok && lastH.extensionConnected) return lastH;
-    } catch {
-      /* starting */
+    if (!startedViaTask) {
+      const bridgePath = join(HERE, 'bridge.mjs');
+      const logOut = join(HERE, 'bridge.log');
+      const logErr = join(HERE, 'bridge.log.err');
+      const pidFile = join(HERE, 'bridge.pid');
+
+      let errFd = -1;
+      try {
+        errFd = openSync(logErr, 'a');
+        const child = spawn(
+          process.execPath,
+          [bridgePath, '--port', String(wsPort), '--http', String(httpPort), '--log', logOut, '--no-stdout-log'],
+          {
+            cwd: HERE,
+            detached: true,
+            windowsHide: true,
+            stdio: ['ignore', 'ignore', errFd],
+          },
+        );
+        child.unref();
+        if (child.pid) {
+          try {
+            writeFileSync(pidFile, String(child.pid) + '\n', 'utf8');
+          } catch {
+            /* ignore */
+          }
+        }
+      } finally {
+        if (errFd >= 0) {
+          try {
+            closeSync(errFd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     }
-    await sleep(250);
+
+    const deadline = Date.now() + waitSec * 1000;
+    let lastH = null;
+    let delayMs = 50;
+    while (Date.now() < deadline) {
+      try {
+        lastH = await health();
+        if (lastH && lastH.ok && (!requireExtension || lastH.extensionConnected)) return lastH;
+      } catch {
+        /* starting */
+      }
+      await sleep(delayMs);
+      delayMs = Math.min(200, Math.round(delayMs * 1.6));
+    }
+    return lastH;
+  })();
+  startBridgeInflight = run;
+  try {
+    return await run;
+  } finally {
+    if (startBridgeInflight === run) startBridgeInflight = null;
   }
-  return lastH;
 }
 
 export async function shutdownBridge() {
   const { status, buf } = await request('POST', '/shutdown', { body: {}, timeoutMs: 5000 });
   if (status >= 400) throw new Error(`关闭桥失败 HTTP ${status}: ${buf.toString('utf8')}`);
-  return JSON.parse(buf.toString('utf8'));
+  return parseJsonBuf(buf, status);
 }
 
 function isTargetReadyInHealth(h, { clientId = defaultClientId, browser = defaultBrowser } = {}) {
@@ -384,40 +472,56 @@ function isTargetReadyInHealth(h, { clientId = defaultClientId, browser = defaul
 }
 
 export async function ensureReady({ autoStart = false, waitSec = 5, clientId = defaultClientId, browser = defaultBrowser } = {}) {
-  let h = null;
-  try {
-    h = await health();
-  } catch {
-    if (!autoStart) {
-      throw new Error(`桥没在跑（${BRIDGE}）。启动：edge-ctl start  或  start-bridge.ps1`);
-    }
-    h = await startBridgeDetached({ waitSec });
-    if (!h) {
-      throw new Error(`自动启动桥失败（${BRIDGE}）。请查看 ${join(HERE, 'bridge.log.err')}`);
-    }
-  }
-  if (!isTargetReadyInHealth(h, { clientId, browser })) {
-    const deadline = Date.now() + waitSec * 1000;
-    while (Date.now() < deadline) {
-      await sleep(300);
-      try {
-        h = await health();
-        if (isTargetReadyInHealth(h, { clientId, browser })) return h;
-      } catch {
-        /* ignore */
+  const cid = String(clientId || '').trim();
+  const br = normalizeBrowserName(browser);
+  const key = `${autoStart ? 1 : 0}|${cid}|${br}`;
+  const existing = ensureReadyInflight.get(key);
+  if (existing) return await existing;
+
+  const run = (async () => {
+    const totalDeadline = Date.now() + Math.max(1, Number(waitSec) || 5) * 1000;
+    let h = null;
+    try {
+      h = await health();
+    } catch {
+      if (!autoStart) {
+        throw new Error(`桥没在跑（${BRIDGE}）。启动：edge-ctl start  或  start-bridge.ps1`);
+      }
+      const remSec = Math.max(1, (totalDeadline - Date.now()) / 1000);
+      h = await startBridgeDetached({ waitSec: remSec, requireExtension: false });
+      if (!h) {
+        throw new Error(`自动启动桥失败（${BRIDGE}）。请查看 ${join(HERE, 'bridge.log.err')}`);
       }
     }
-    const cid = String(clientId || '').trim();
-    const br = normalizeBrowserName(browser);
-    if (cid) {
-      throw new Error(`桥在跑，但指定的扩展实例未连上（clientId=${cid}）。请确认目标浏览器已打开且扩展已启用。`);
+    if (!isTargetReadyInHealth(h, { clientId: cid, browser: br })) {
+      let delayMs = 80;
+      while (Date.now() < totalDeadline) {
+        await sleep(delayMs);
+        delayMs = Math.min(250, Math.round(delayMs * 1.5));
+        try {
+          h = await health();
+          if (isTargetReadyInHealth(h, { clientId: cid, browser: br })) return h;
+        } catch {
+          /* ignore */
+        }
+      }
+      if (cid) {
+        throw new Error(`桥在跑，但指定的扩展实例未连上（clientId=${cid}）。请确认目标浏览器已打开且扩展已启用。`);
+      }
+      if (br && br !== 'any' && br !== 'auto') {
+        throw new Error(`桥在跑，但指定的浏览器扩展未连上（browser=${br}）。请确认目标浏览器已打开且「Agent Edge Bridge」已启用。`);
+      }
+      throw new Error('桥在跑，但扩展没连上。打开 Edge → edge://extensions → 确认「Agent Edge Bridge」已启用，再点扩展图标看状态。');
     }
-    if (br && br !== 'any' && br !== 'auto') {
-      throw new Error(`桥在跑，但指定的浏览器扩展未连上（browser=${br}）。请确认目标浏览器已打开且「Agent Edge Bridge」已启用。`);
-    }
-    throw new Error('桥在跑，但扩展没连上。打开 Edge → edge://extensions → 确认「Agent Edge Bridge」已启用，再点扩展图标看状态。');
+    return h;
+  })();
+
+  ensureReadyInflight.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (ensureReadyInflight.get(key) === run) ensureReadyInflight.delete(key);
   }
-  return h;
 }
 
 export async function listTabs(clientId = defaultClientId, browser = defaultBrowser) {
@@ -426,8 +530,8 @@ export async function listTabs(clientId = defaultClientId, browser = defaultBrow
   const br = normalizeBrowserName(browser);
   if (br) qs.set('browser', br);
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  const { buf } = await request('GET', `/tabs${suffix}`, { timeoutMs: 10000 });
-  const j = JSON.parse(buf.toString('utf8'));
+  const { status, buf } = await request('GET', `/tabs${suffix}`, { timeoutMs: 10000 });
+  const j = parseJsonBuf(buf, status);
   if (!j.ok) throw new Error(j.error || 'tabs.list 失败');
   return j.tabs || [];
 }
@@ -608,19 +712,55 @@ async function captureScreenshotRpc(tabId, opts, timeoutMs = 25000) {
   }
 }
 
+async function captureScreenshotBinary(tabId, opts, timeoutMs = 25000) {
+  const qs = new URLSearchParams();
+  qs.set('tabId', String(tabId));
+  qs.set('format', opts.format === 'jpeg' ? 'jpeg' : 'png');
+  if (opts.format === 'jpeg' && opts.quality != null) qs.set('quality', String(opts.quality));
+  if (opts.fullPage) qs.set('fullPage', '1');
+  if (opts.clip) {
+    const { x, y, width, height, scale } = opts.clip;
+    qs.set('clip', `${x},${y},${width},${height}${scale != null ? `,${scale}` : ''}`);
+  }
+  if (opts.autoFocus === false) qs.set('autoFocus', '0');
+  if (opts.restoreFocus === false) qs.set('restoreFocus', '0');
+  if (defaultClientId) qs.set('clientId', defaultClientId);
+  if (defaultBrowser) qs.set('browser', defaultBrowser);
+  if (defaultAgentId) qs.set('agentId', defaultAgentId);
+
+  const { status, buf, headers } = await request('GET', `/shot?${qs.toString()}`, {
+    timeoutMs: timeoutMs + 2000,
+    headers: defaultAgentId ? { 'x-agent-id': defaultAgentId } : null,
+  });
+  const ct = String(headers?.['content-type'] || '').toLowerCase();
+  if (status === 200 && ct.startsWith('image/')) {
+    return buf;
+  }
+  const j = parseJsonBuf(buf, status);
+  const err = new Error(j?.error?.message || j?.error || `HTTP ${status}`);
+  if (j?.code || j?.error?.code) err.code = j.code || j.error.code;
+  throw err;
+}
+
 export async function clip(
   tabId,
   { x, y, width, height, scale = 1.5, quality = 92, format = 'jpeg', fullPage = false, autoFocus = true, restoreFocus = true } = {},
 ) {
-  const r = await captureScreenshotRpc(tabId, {
+  const opts = {
     format,
     ...(format === 'jpeg' ? { quality } : {}),
     fullPage: !!fullPage,
     clip: { x, y, width, height, scale },
     autoFocus: autoFocus !== false,
     restoreFocus: restoreFocus !== false,
-  });
-  return Buffer.from(r.data, 'base64');
+  };
+  try {
+    return await captureScreenshotBinary(tabId, opts);
+  } catch (e) {
+    if (!/unknown method|not found/i.test(String(e?.message || ''))) throw e;
+    const r = await captureScreenshotRpc(tabId, opts);
+    return Buffer.from(r.data, 'base64');
+  }
 }
 
 export async function shot(
@@ -713,17 +853,26 @@ export async function shot(
       return { buf, meta: { format, ...rect, marked: !!mark }, ...(marks ? { marks } : {}) };
     }
 
-    const r = await captureScreenshotRpc(tabId, {
+    const shotOpts = {
       format,
       ...(format === 'jpeg' ? { quality } : {}),
       fullPage: !!fullPage,
       autoFocus: autoFocus !== false,
       restoreFocus: restoreFocus !== false,
-    });
-    const buf = Buffer.from(r.data, 'base64');
+    };
+    let buf;
+    let switchedFocus = false;
+    try {
+      buf = await captureScreenshotBinary(tabId, shotOpts);
+    } catch (e) {
+      if (!/unknown method|not found/i.test(String(e?.message || ''))) throw e;
+      const r = await captureScreenshotRpc(tabId, shotOpts);
+      buf = Buffer.from(r.data, 'base64');
+      switchedFocus = !!r.switchedFocus;
+    }
     return {
       buf,
-      meta: { format, fullPage, marked: !!mark, ...(r.switchedFocus ? { switchedFocus: true } : {}) },
+      meta: { format, fullPage, marked: !!mark, ...(switchedFocus ? { switchedFocus: true } : {}) },
       ...(marks ? { marks } : {}),
     };
   } finally {

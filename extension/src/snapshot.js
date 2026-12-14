@@ -387,6 +387,64 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     }
   }
 
+  const sibTagCache = new WeakMap();
+  const labelForCache = new WeakMap();
+
+  function getLabelForMap(scope) {
+    if (!scope || !scope.querySelectorAll) return null;
+    let map = labelForCache.get(scope);
+    if (map) return map;
+    map = new Map();
+    try {
+      const labels = scope.querySelectorAll('label');
+      for (let i = 0; i < labels.length; i++) {
+        const l = labels[i];
+        const f = l.getAttribute && l.getAttribute('for');
+        if (f && !map.has(f)) {
+          const t = String(l.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t) map.set(f, t.slice(0, 80));
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    labelForCache.set(scope, map);
+    return map;
+  }
+
+  function getSameTagSiblings(parent, tagName) {
+    if (!parent) return null;
+    let byTag = sibTagCache.get(parent);
+    if (!byTag) {
+      byTag = new Map();
+      const kids = parent.children;
+      if (kids && kids.length) {
+        for (let i = 0; i < kids.length; i++) {
+          const c = kids[i];
+          if (!c || c.nodeType !== 1) continue;
+          let arr = byTag.get(c.tagName);
+          if (!arr) {
+            arr = [];
+            byTag.set(c.tagName, arr);
+          }
+          arr.push(c);
+        }
+      } else {
+        for (let c = parent.lastElementChild; c; c = c.previousElementSibling) {
+          let arr = byTag.get(c.tagName);
+          if (!arr) {
+            arr = [];
+            byTag.set(c.tagName, arr);
+          }
+          arr.push(c);
+        }
+        for (const arr of byTag.values()) arr.reverse();
+      }
+      sibTagCache.set(parent, byTag);
+    }
+    return byTag.get(tagName) || null;
+  }
+
   function uniqueSelector(el, rootDoc) {
     const scope = rootDoc || document;
     if (el.id) {
@@ -400,12 +458,12 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     const name = el.getAttribute && el.getAttribute('name');
     const tag = el.tagName.toLowerCase();
     if (name) {
-      const sel = `${tag}[name="${String(name).replace(/"/g, '\\"')}"]`;
+      const sel = `${tag}[name="${String(name).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
       if (scope.querySelector && isUniqueMatch(scope, sel, el)) return sel;
     }
     const aria = el.getAttribute && el.getAttribute('aria-label');
     if (aria && aria.length <= 60) {
-      const sel = `${tag}[aria-label="${String(aria).replace(/"/g, '\\"')}"]`;
+      const sel = `${tag}[aria-label="${String(aria).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
       if (scope.querySelector && isUniqueMatch(scope, sel, el)) return sel;
     }
     const parts = [];
@@ -416,24 +474,13 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
         parts.unshift('#' + cssEscapeIdent(cur.id));
         break;
       }
-      let prevCnt = 0;
-      let sib = cur.previousElementSibling;
-      while (sib) {
-        if (sib.tagName === cur.tagName) prevCnt++;
-        sib = sib.previousElementSibling;
+      const same = getSameTagSiblings(cur.parentElement, cur.tagName);
+      if (same && same.length > 1) {
+        const idx = same.indexOf(cur);
+        parts.unshift(`${t}:nth-of-type(${idx >= 0 ? idx + 1 : 1})`);
+      } else {
+        parts.unshift(t);
       }
-      let hasNextSame = false;
-      if (prevCnt === 0) {
-        let ns = cur.nextElementSibling;
-        while (ns) {
-          if (ns.tagName === cur.tagName) {
-            hasNextSame = true;
-            break;
-          }
-          ns = ns.nextElementSibling;
-        }
-      }
-      parts.unshift(prevCnt > 0 || hasNextSame ? `${t}:nth-of-type(${prevCnt + 1})` : t);
       cur = cur.parentElement;
       if (!cur || cur.nodeType !== 1 || cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
     }
@@ -513,19 +560,14 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     }
     const ariaLabel = el.getAttribute && el.getAttribute('aria-label');
     if (ariaLabel && norm(ariaLabel)) return norm(ariaLabel).slice(0, 80);
+    if (el.labels && el.labels.length > 0) {
+      const t = collectLabelText(el.labels[0]);
+      if (t) return t.slice(0, 80);
+    }
     if (el.id) {
-      try {
-        const sel = 'label[for="' + cssEscapeIdent(el.id) + '"]';
-        const lbl =
-          (scope.querySelector && scope.querySelector(sel)) ||
-          (scope !== document && document.querySelector && document.querySelector(sel));
-        if (lbl) {
-          const t = norm(lbl.textContent);
-          if (t) return t.slice(0, 80);
-        }
-      } catch {
-        /* ignore */
-      }
+      const sMap = getLabelForMap(scope);
+      const hit = (sMap && sMap.get(el.id)) || (scope !== document && getLabelForMap(document)?.get(el.id));
+      if (hit) return hit;
     }
     let anc = typeof el.closest === 'function' ? el.closest('label') : null;
     if (!anc) {
@@ -628,9 +670,19 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
   const visitedRoots = new Set();
   const hasCheckVisibility = typeof Element !== 'undefined' && typeof Element.prototype.checkVisibility === 'function';
 
+  const INLINE_SCROLL_SKIP = {
+    HTML: 1, BODY: 1, SPAN: 1, A: 1, P: 1, B: 1, I: 1, EM: 1, STRONG: 1, SMALL: 1,
+    IMG: 1, BR: 1, HR: 1, LABEL: 1, INPUT: 1, BUTTON: 1, CODE: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+  };
+  const MAX_WALK_NODES = 15000;
+  const WALK_BUDGET_MS = 220;
+  const walkStartedAt = Date.now();
+  let walkedNodes = 0;
+
   function maybeRecordScrollContainer(node, win, root) {
     if (!node || node.nodeType !== 1 || scrollContainers.length >= 10 || scrollContainerSet.has(node)) return;
-    if (node.tagName === 'HTML' || node.tagName === 'BODY') return;
+    if (INLINE_SCROLL_SKIP[node.tagName]) return;
+    if (!node.firstElementChild && !node.lastElementChild && !(node.children && node.children.length)) return;
     const sh = Number(node.scrollHeight || 0);
     const ch = Number(node.clientHeight || 0);
     const roleAttr = String((node.getAttribute && node.getAttribute('role')) || '').toLowerCase();
@@ -753,6 +805,9 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
       if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
     }
     while (stack.length) {
+      if (++walkedNodes > MAX_WALK_NODES || (walkedNodes % 256 === 0 && Date.now() - walkStartedAt > WALK_BUDGET_MS)) {
+        break;
+      }
       const node = stack.pop();
       maybeRecordScrollContainer(node, win, root);
       if (node.shadowRoot) {
@@ -1784,19 +1839,23 @@ export function pageLocateFunc(target, mode, clear, locator) {
       if (!root || depth > MAX_DEPTH || visSet.has(root)) return;
       visSet.add(root);
       const list = root.querySelectorAll ? root.querySelectorAll(candSel) : [];
+      const needRole = loc.role != null && loc.role !== '';
+      const wantRole = needRole ? String(loc.role).trim().toLowerCase() : '';
+      const needLabel = loc.label != null && loc.label !== '';
+      const needName = loc.name != null && loc.name !== '';
+      const needText = loc.text != null && loc.text !== '';
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         if (el.id === '__agent_som_overlay') continue;
         if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'hidden') continue;
-        if (!isVisible(el, win)) continue;
-        const role = getImplicitRole(el);
-        if (loc.role != null && loc.role !== '' && role !== String(loc.role).trim().toLowerCase()) continue;
-        const lbl = getAssociatedLabel(el, root);
-        if (loc.label != null && loc.label !== '' && (!lbl || !normCmp(lbl, loc.label))) continue;
-        const txt = fastText(el);
+        if (needRole && getImplicitRole(el) !== wantRole) continue;
+        const txt = needText || needName ? fastText(el) : '';
+        if (needText && (!txt || !normCmp(txt, loc.text))) continue;
+        const lbl = needLabel || needName ? getAssociatedLabel(el, root) : '';
+        if (needLabel && (!lbl || !normCmp(lbl, loc.label))) continue;
         const accName = lbl || txt;
-        if (loc.name != null && loc.name !== '' && (!accName || !normCmp(accName, loc.name))) continue;
-        if (loc.text != null && loc.text !== '' && (!txt || !normCmp(txt, loc.text))) continue;
+        if (needName && (!accName || !normCmp(accName, loc.name))) continue;
+        if (!isVisible(el, win)) continue;
         matches.push({ el, root, win, offX, offY, inFrame, inShadow, shadowPath, frameChain });
         if (matches.length > nth) return;
       }
@@ -2321,9 +2380,11 @@ export async function pageWaitFunc(opts) {
     let pollTimer = null;
     let endTimer = null;
 
+    let mutThrottle = null;
     const finish = (ok) => {
       if (done) return;
       done = true;
+      if (mutThrottle) clearTimeout(mutThrottle);
       if (obs) {
         try {
           obs.disconnect();
@@ -2339,9 +2400,16 @@ export async function pageWaitFunc(opts) {
     const tick = () => {
       if (!done && check()) finish(true);
     };
+    const onMut = () => {
+      if (done || mutThrottle) return;
+      mutThrottle = setTimeout(() => {
+        mutThrottle = null;
+        tick();
+      }, 50);
+    };
 
     if (typeof MutationObserver !== 'undefined' && document.documentElement && (selector || locator || text)) {
-      obs = new MutationObserver(tick);
+      obs = new MutationObserver(onMut);
       obs.observe(document.documentElement, {
         childList: true,
         subtree: true,
@@ -2349,7 +2417,7 @@ export async function pageWaitFunc(opts) {
         characterData: !!text,
       });
     }
-    pollTimer = setInterval(tick, 120);
+    pollTimer = setInterval(tick, 140);
     endTimer = setTimeout(() => finish(false), timeoutMs);
   });
 }
@@ -2507,7 +2575,7 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
     return null;
   }
 
-  function findLocator(loc, includeHidden) {
+  function findLocatorSinglePass(loc) {
     const exact = !!loc.exact;
     const nth = Number.isInteger(loc.nth) && loc.nth >= 0 ? loc.nth : 0;
     const normCmp = (a, b) => {
@@ -2516,7 +2584,13 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       return exact ? sa === sb : sa.includes(sb);
     };
     const candSel = 'a[href],button,input,textarea,select,[role],[onclick],[tabindex]';
-    const matches = [];
+    const needRole = loc.role != null && loc.role !== '';
+    const wantRole = needRole ? String(loc.role).trim().toLowerCase() : '';
+    const needLabel = loc.label != null && loc.label !== '';
+    const needName = loc.name != null && loc.name !== '';
+    const needText = loc.text != null && loc.text !== '';
+    const visibleMatches = [];
+    let firstHidden = null;
     const vis = new Set();
     function scan(root, win, depth) {
       if (!root || depth > MAX_DEPTH || vis.has(root)) return;
@@ -2524,16 +2598,19 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       const list = root.querySelectorAll ? root.querySelectorAll(candSel) : [];
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
-        if (!includeHidden && !isVisible(el, win)) continue;
-        if (loc.role != null && loc.role !== '' && getImplicitRole(el) !== String(loc.role).trim().toLowerCase()) continue;
-        const lbl = getAssociatedLabel(el, root);
-        if (loc.label != null && loc.label !== '' && (!lbl || !normCmp(lbl, loc.label))) continue;
-        const txt = String(el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+        if (needRole && getImplicitRole(el) !== wantRole) continue;
+        const txt = needText || needName ? String(el.textContent || el.value || '').replace(/\s+/g, ' ').trim() : '';
+        if (needText && (!txt || !normCmp(txt, loc.text))) continue;
+        const lbl = needLabel || needName ? getAssociatedLabel(el, root) : '';
+        if (needLabel && (!lbl || !normCmp(lbl, loc.label))) continue;
         const accName = lbl || txt;
-        if (loc.name != null && loc.name !== '' && (!accName || !normCmp(accName, loc.name))) continue;
-        if (loc.text != null && loc.text !== '' && (!txt || !normCmp(txt, loc.text))) continue;
-        matches.push({ el, win });
-        if (matches.length > nth) return;
+        if (needName && (!accName || !normCmp(accName, loc.name))) continue;
+        if (isVisible(el, win)) {
+          visibleMatches.push({ el, win });
+          if (visibleMatches.length > nth) return;
+        } else if (!firstHidden) {
+          firstHidden = { el, win };
+        }
       }
       const startNode = root.nodeType === 9 && root.body ? root.body : root;
       if (!startNode) return;
@@ -2541,7 +2618,7 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       for (let c = startNode.lastElementChild; c; c = c.previousElementSibling) {
         if (!SKIP_SUBTREE[c.tagName]) stack.push(c);
       }
-      while (stack.length && matches.length <= nth) {
+      while (stack.length && visibleMatches.length <= nth) {
         const node = stack.pop();
         if (node.shadowRoot) scan(node.shadowRoot, win, depth + 1);
         if (node.tagName === 'IFRAME') {
@@ -2556,18 +2633,18 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       }
     }
     scan(document, window, 0);
-    return matches[nth] || null;
+    return { hit: visibleMatches[nth] || null, hasHidden: !!firstHidden };
   }
 
   function probe() {
     tries++;
     let hit = rawSel ? findDeep(document, window, 0, new Set()) : null;
     if (!hit && locator && typeof locator === 'object') {
-      hit = findLocator(locator, false);
-      if (!hit) {
-        const hiddenHit = findLocator(locator, true);
-        return hiddenHit ? { ready: false, found: true, reason: 'hidden' } : { ready: false, found: false, reason: 'not_found' };
+      const res = findLocatorSinglePass(locator);
+      if (!res.hit) {
+        return res.hasHidden ? { ready: false, found: true, reason: 'hidden' } : { ready: false, found: false, reason: 'not_found' };
       }
+      hit = res.hit;
     }
     if (!hit) return { ready: false, found: false, reason: 'not_found' };
     if (!isVisible(hit.el, hit.win)) return { ready: false, found: true, reason: 'hidden' };
@@ -2585,11 +2662,13 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
     let obs = null;
     let pollTimer = null;
     let endTimer = null;
+    let mutThrottle = null;
     let lastState = first;
 
     const finish = (st) => {
       if (done) return;
       done = true;
+      if (mutThrottle) clearTimeout(mutThrottle);
       if (obs) {
         try {
           obs.disconnect();
@@ -2605,12 +2684,19 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       lastState = probe();
       if (lastState.ready) finish(lastState);
     };
+    const onMut = () => {
+      if (done || mutThrottle) return;
+      mutThrottle = setTimeout(() => {
+        mutThrottle = null;
+        tick();
+      }, 50);
+    };
 
     if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-      obs = new MutationObserver(tick);
+      obs = new MutationObserver(onMut);
       obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
     }
-    pollTimer = setInterval(tick, 60);
+    pollTimer = setInterval(tick, 100);
     endTimer = setTimeout(() => finish(lastState), timeoutMs);
   });
 }
@@ -2649,15 +2735,18 @@ export async function waitForInteractive(
     throw new Error(`等待元素可交互超时 ${waitMs}ms (${reason}): ${selector || JSON.stringify(locator)}`);
   }
 
-  // 跨帧轮询等待
+  // 跨帧轮询等待（单次 allFrames 扫描 + 渐进退避避免高频 IPC 风暴）
   const deadline = Date.now() + waitMs;
   let last = first;
+  let pollDelay = 90;
   while (Date.now() < deadline) {
-    await sleep(80);
+    await sleep(pollDelay);
+    pollDelay = Math.min(220, Math.round(pollDelay * 1.4));
     last = await execLightFrames(tabId, pageWaitInteractiveFunc, [target, locator || null, 0], {
       world: 'MAIN',
       frameId: null,
       allFrames: true,
+      singlePass: true,
     });
     if (last && last.ready) return last;
   }
@@ -2750,12 +2839,14 @@ export async function handleSnapshotRpc(method, params) {
   switch (method) {
     case 'dom.read': {
       const selector = params.selector || null;
-      const maxChars = Number(params.maxChars || 4000);
+      const maxChars = Math.max(100, Math.min(200000, Number(params.maxChars || 4000)));
       const includeFrames = params.includeFrames !== false;
-      const mainRes = await execLight(params.tabId, pageReadFunc, [selector, maxChars]);
-      if (!includeFrames) return mainRes;
+      if (!includeFrames) {
+        return await execLight(params.tabId, pageReadFunc, [selector, maxChars]);
+      }
 
       if (selector) {
+        const mainRes = await execLight(params.tabId, pageReadFunc, [selector, maxChars]);
         if (mainRes && mainRes.found) return mainRes;
         const allRes = await chrome.scripting
           .executeScript({
@@ -2779,6 +2870,7 @@ export async function handleSnapshotRpc(method, params) {
         return mainRes;
       }
 
+      // 单次 allFrames 注入同时取回主帧与子帧，彻底消除主帧 innerText 重复回流
       const allRes = await chrome.scripting
         .executeScript({
           target: { tabId: params.tabId, allFrames: true },
@@ -2787,11 +2879,18 @@ export async function handleSnapshotRpc(method, params) {
           args: [null, maxChars],
         })
         .catch(() => []);
-      if (!allRes.length) return mainRes;
+      if (!allRes.length) {
+        return await execLight(params.tabId, pageReadFunc, [null, maxChars]);
+      }
 
+      let mainRes = null;
       const childFrames = [];
       for (const r of allRes) {
-        if (!r || r.frameId === 0 || !r.result) continue;
+        if (!r || !r.result) continue;
+        if (r.frameId === 0) {
+          mainRes = r.result;
+          continue;
+        }
         const txt = String(r.result.text || '').trim();
         if (!txt) continue;
         childFrames.push({
@@ -2830,7 +2929,7 @@ export async function handleSnapshotRpc(method, params) {
     }
 
     case 'dom.snapshot': {
-      const maxItems = Number(params.max || 80);
+      const maxItems = Math.max(1, Math.min(500, Number(params.max || 80)));
       const viewportOnly = !!params.viewportOnly;
       const filterText = params.filter || '';
       const drawMarks = !!params.drawMarks;

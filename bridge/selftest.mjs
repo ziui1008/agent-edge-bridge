@@ -378,7 +378,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.0.0', 'health 在线且版本为 2.0.0');
+  assert(h.extensionConnected === true && h.version === '2.0.1', 'health 在线且版本为 2.0.1');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1100,7 +1100,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '2.0.0' }),
+        getManifest: () => ({ version: '2.0.1' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1213,7 +1213,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.0.0' &&
+        stateMod.VERSION === '2.0.1' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2437,7 +2437,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.0.0' &&
+        init.result?.serverInfo?.version === '2.0.1' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2453,7 +2453,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.0.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.0.1 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2469,7 +2469,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '2.0.0', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.0.1', extensionConnected: true }));
           return;
         }
         if (req.url === '/rpc') {
@@ -2585,7 +2585,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.0.0' &&
+        trAll.version === '2.0.1' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2655,7 +2655,7 @@ try {
         v18Ext.sendJson({ id: msg.id, ok: true, result: { ok: true } });
       }
     });
-    v18Ext.sendJson({ type: 'hello', version: '2.0.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+    v18Ext.sendJson({ type: 'hello', version: '2.0.1', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
     await sleep(120);
 
     try {
@@ -2874,7 +2874,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.0.0' &&
+        v2AuthedHJ.data?.version === '2.0.1' &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -2900,8 +2900,8 @@ try {
     const chromeV2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v2chrome' });
     attachFakeExtHandler(chromeV2, 'v2-chrome');
     try {
-      edgeV2.sendJson({ type: 'hello', version: '2.0.0', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
-      chromeV2.sendJson({ type: 'hello', version: '2.0.0', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
+      edgeV2.sendJson({ type: 'hello', version: '2.0.1', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      chromeV2.sendJson({ type: 'hello', version: '2.0.1', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
       await sleep(100);
 
       const authHeaders = { 'content-type': 'application/json', authorization: `Bearer ${localTok}` };
@@ -3021,7 +3021,7 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.0.0' &&
+        packRes.version === '2.0.1' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&

@@ -3,7 +3,7 @@ name: edge-browser-control
 description: Controls the user's real, already-open Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge (zero-bar read/snapshot across iframes/Shadow DOM, Vue/React fill, concurrent tab leases, silent audio capture, network/console, shot/PDF). Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.0.0）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.0.1）
 
 用于在**不重启浏览器**的前提下操作用户正在用的 Edge 或 Chrome（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
 统一权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（全局命令 `edge-ctl` 已加入 PATH，计划任务 `Agent-Edge-Bridge` 后台守护）。

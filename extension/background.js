@@ -1,4 +1,4 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.0.0）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.0.1）
 //
 // 两条通道：
 //   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history，不弹黄条）
@@ -8,6 +8,8 @@ import { VERSION as STATE_VERSION, wsState } from './src/state.js';
 import {
   setRpcHandler,
   loadConfig,
+  ensureConfigLoaded,
+  forceReconnect,
   connect,
   send,
   getStatusSnapshot,
@@ -21,7 +23,7 @@ import { ACTION_METHODS, handleActionRpc } from './src/actions.js';
 import { MEDIA_METHODS, registerMediaListeners, handleMediaRpc } from './src/media.js';
 import { LIGHT_NET_METHODS, handleLightNetRpc } from './src/network.js';
 
-export const VERSION = STATE_VERSION || '2.0.0';
+export const VERSION = STATE_VERSION || '2.0.1';
 
 async function handle(msg) {
   const { method } = msg;
@@ -63,34 +65,47 @@ registerTabListeners({
 });
 registerMediaListeners();
 
+function ensureKeepaliveAlarm() {
+  try {
+    chrome.alarms.get('agent-keepalive', (existing) => {
+      if (!existing) {
+        chrome.alarms.create('agent-keepalive', { periodInMinutes: 0.5 });
+      }
+    });
+  } catch {
+    chrome.alarms.create('agent-keepalive', { periodInMinutes: 0.5 });
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  loadConfig().then(connect);
+  ensureKeepaliveAlarm();
+  ensureConfigLoaded().then(connect);
 });
 chrome.runtime.onStartup.addListener(() => {
-  loadConfig().then(connect);
+  ensureKeepaliveAlarm();
+  ensureConfigLoaded().then(connect);
 });
-chrome.alarms.create('agent-keepalive', { periodInMinutes: 0.5 });
+ensureKeepaliveAlarm();
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === 'agent-keepalive') connect();
+  if (a.name === 'agent-keepalive') {
+    ensureConfigLoaded().then(connect);
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg && msg.type === 'status.get') {
-    reply(getStatusSnapshot());
-    return false;
+    ensureConfigLoaded()
+      .then(() => reply(getStatusSnapshot()))
+      .catch(() => reply(getStatusSnapshot()));
+    return true;
   }
   if (msg && msg.type === 'reconnect') {
-    try {
-      wsState.socket && wsState.socket.close();
-    } catch {
-      /* ignore */
-    }
-    wsState.connecting = false;
-    wsState.reconnectAttempt = 0;
-    loadConfig().then(() => {
-      connect();
-      reply({ ok: true, wsUrl: wsState.wsUrl });
-    });
+    loadConfig({ force: true })
+      .then(() => {
+        forceReconnect('');
+        reply({ ok: true, wsUrl: wsState.wsUrl });
+      })
+      .catch((e) => reply({ ok: false, error: String((e && e.message) || e) }));
     return true;
   }
   if (msg && msg.type === 'detachAll') {
@@ -100,16 +115,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     return true;
   }
   if (msg && msg.type === 'setWsUrl' && msg.wsUrl) {
-    setWsUrlAndReconnect(msg.wsUrl);
-    reply({ ok: true, wsUrl: wsState.wsUrl });
+    setWsUrlAndReconnect(msg.wsUrl)
+      .then(() => reply({ ok: true, wsUrl: wsState.wsUrl }))
+      .catch((e) => reply({ ok: false, error: String((e && e.message) || e) }));
     return true;
   }
   if (msg && msg.type === 'setToken') {
-    setTokenAndReconnect(msg.token || '');
-    reply({ ok: true, hasToken: !!wsState.token });
+    setTokenAndReconnect(msg.token || '')
+      .then(() => reply({ ok: true, hasToken: !!wsState.token }))
+      .catch((e) => reply({ ok: false, error: String((e && e.message) || e) }));
     return true;
   }
   return false;
 });
 
-loadConfig().then(connect);
+ensureConfigLoaded().then(connect);

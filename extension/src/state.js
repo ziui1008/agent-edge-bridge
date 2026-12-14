@@ -1,9 +1,9 @@
 // src/state.js — 扩展全局共享常量、状态 Map 与 LRU 清理工具（零 chrome.* 顶层调用）
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.0.1';
 export const DEFAULT_WS = 'ws://127.0.0.1:9223';
 export const RECONNECT_MIN_MS = 1000;
-export const RECONNECT_MAX_MS = 30000;
+export const RECONNECT_MAX_MS = 20000; // 严格低于 MV3 30s SW 休眠窗口
 export const PING_MS = 15000;
 export const PONG_TIMEOUT_MS = 25000;
 export const WAKE_PROBE_MS = 3000;
@@ -27,6 +27,7 @@ export const wsState = {
 
 export const attached = new Set();
 export const attaching = new Map(); // tabId -> Promise
+export const tabGenerations = new Map(); // tabId -> monotonic generation counter
 export const enabledDomains = new Map(); // tabId -> Set<string>
 export const enablingDomains = new Map(); // "${tabId}:${domain}" -> Promise
 export const windowFocusStates = new Map(); // windowId -> { tail, waiters, savedActiveTabId, shouldRestore }
@@ -77,8 +78,20 @@ export function setSnapshotCache(tabId, entry) {
   }
 }
 
+export function getTabGeneration(tabId) {
+  return tabGenerations.get(tabId) || 0;
+}
+
+export function bumpTabGeneration(tabId) {
+  const next = (tabGenerations.get(tabId) || 0) + 1;
+  tabGenerations.set(tabId, next);
+  return next;
+}
+
 export function clearTabState(tabId, { keepRefs = false } = {}) {
+  bumpTabGeneration(tabId);
   attached.delete(tabId);
+  attaching.delete(tabId);
   enabledDomains.delete(tabId);
   const prefix = `${tabId}:`;
   for (const k of enablingDomains.keys()) {

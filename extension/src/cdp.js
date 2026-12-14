@@ -3,6 +3,7 @@
 import {
   attached,
   attaching,
+  getTabGeneration,
   enabledDomains,
   enablingDomains,
   netState,
@@ -41,19 +42,36 @@ export async function ensureAttached(tabId) {
   if (attached.has(tabId)) return;
   if (attaching.has(tabId)) return await attaching.get(tabId);
 
+  const gen = getTabGeneration(tabId);
   const p = (async () => {
     try {
       await chrome.debugger.attach({ tabId }, '1.3');
+      if (getTabGeneration(tabId) !== gen) {
+        // 附着期间收到 detach/关闭事件，立即回滚避免脏状态
+        await chrome.debugger.detach({ tabId }).catch(() => {});
+        throw new Error(`Tab ${tabId} debugger detached during attach`);
+      }
       attached.add(tabId);
     } catch (e) {
       const msg = String((e && e.message) || e);
+      if (/another debugger is already attached/i.test(msg)) {
+        throw new Error(`Tab ${tabId} 已被其他调试器占用（例如已打开 DevTools），请先关闭 DevTools 后重试`);
+      }
       if (/already attached/i.test(msg)) {
-        attached.add(tabId);
-        return;
+        try {
+          const targets = await chrome.debugger.getTargets();
+          const owned = targets.some((t) => t && t.tabId === tabId && t.attached);
+          if (owned && getTabGeneration(tabId) === gen) {
+            attached.add(tabId);
+            return;
+          }
+        } catch {
+          /* fall through */
+        }
       }
       throw e;
     } finally {
-      attaching.delete(tabId);
+      if (attaching.get(tabId) === p) attaching.delete(tabId);
     }
   })();
 
@@ -74,23 +92,25 @@ export async function cdp(tabId, method, params = {}) {
   }
 }
 
-export async function ensureDomain(tabId, domain, enableParams = {}) {
+export async function ensureDomain(tabId, domain, enableParams = {}, { forceReenable = false } = {}) {
   await ensureAttached(tabId);
+  const gen = getTabGeneration(tabId);
   let set = enabledDomains.get(tabId);
   if (!set) {
     set = new Set();
     enabledDomains.set(tabId, set);
   }
-  if (set.has(domain)) return;
+  if (!forceReenable && set.has(domain)) return;
 
   const key = `${tabId}:${domain}`;
-  if (enablingDomains.has(key)) return await enablingDomains.get(key);
+  if (!forceReenable && enablingDomains.has(key)) return await enablingDomains.get(key);
 
   const p = (async () => {
     try {
       let cur = enabledDomains.get(tabId);
-      if (cur && cur.has(domain)) return;
+      if (!forceReenable && cur && cur.has(domain)) return;
       await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`, enableParams);
+      if (getTabGeneration(tabId) !== gen) return;
       cur = enabledDomains.get(tabId);
       if (!cur) {
         cur = new Set();
@@ -98,7 +118,7 @@ export async function ensureDomain(tabId, domain, enableParams = {}) {
       }
       cur.add(domain);
     } finally {
-      enablingDomains.delete(key);
+      if (enablingDomains.get(key) === p) enablingDomains.delete(key);
     }
   })();
 
@@ -176,7 +196,8 @@ export function registerDebuggerListeners() {
           ns.items.push(entry);
           while (ns.items.length > ns.max) {
             const old = ns.items.shift();
-            if (old) ns.byId.delete(old.requestId);
+            // 仅当 byId 仍指向被淘汰对象时删除，避免重定向复用同 requestId 时误删新条目
+            if (old && ns.byId.get(old.requestId) === old) ns.byId.delete(old.requestId);
           }
         } else if (method === 'Network.responseReceived') {
           const entry = ns.byId.get(params.requestId);
@@ -244,58 +265,66 @@ export function registerDebuggerListeners() {
         if (ds) ds.pending = null;
       }
 
-      // 4) CDP Fetch 请求拦截与 Mock
+      // 4) CDP Fetch 请求拦截与 Mock（任意分支失败强制回退 continueRequest，绝不挂死标签页）
       if (method === 'Fetch.requestPaused') {
         const requestId = params.requestId;
-        const reqUrl = params.request?.url || '';
-        const reqMethod = String(params.request?.method || 'GET').toUpperCase();
-        const ms = mockState.get(tabId);
-        let matched = null;
-        if (ms && ms.enabled && Array.isArray(ms.rules)) {
-          for (const rule of ms.rules) {
-            if (rule.method && rule.method !== reqMethod) continue;
-            if (!safeMatches(reqUrl, rule.urlPattern)) continue;
-            matched = rule;
-            break;
-          }
-        }
-        if (!matched) {
+        const fallbackContinue = () =>
           chrome.debugger.sendCommand({ tabId }, 'Fetch.continueRequest', { requestId }).catch(() => {});
-        } else {
-          matched.hits = (matched.hits || 0) + 1;
-          if (matched.action === 'fail') {
-            chrome.debugger
-              .sendCommand({ tabId }, 'Fetch.failRequest', {
-                requestId,
-                errorReason: matched.errorReason || 'BlockedByClient',
-              })
-              .catch(() => {});
-          } else if (matched.action === 'continue') {
-            const merged = { ...(params.request?.headers || {}), ...(matched.requestHeaders || {}) };
-            const headers = Object.entries(merged).map(([name, value]) => ({ name, value: String(value) }));
-            chrome.debugger
-              .sendCommand({ tabId }, 'Fetch.continueRequest', {
-                requestId,
-                headers,
-                ...(matched.overrideUrl ? { url: matched.overrideUrl } : {}),
-                ...(matched.overrideMethod ? { method: matched.overrideMethod } : {}),
-              })
-              .catch(() => {});
-          } else {
-            const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({
-              name,
-              value: String(value),
-            }));
-            const bodyB64 = matched.isBase64 ? String(matched.body || '') : utf8ToBase64(matched.body ?? '');
-            chrome.debugger
-              .sendCommand({ tabId }, 'Fetch.fulfillRequest', {
-                requestId,
-                responseCode: Number(matched.status || 200),
-                responseHeaders,
-                body: bodyB64,
-              })
-              .catch(() => {});
+        try {
+          const reqUrl = params.request?.url || '';
+          const reqMethod = String(params.request?.method || 'GET').toUpperCase();
+          const ms = mockState.get(tabId);
+          let matched = null;
+          if (ms && ms.enabled && Array.isArray(ms.rules)) {
+            for (const rule of ms.rules) {
+              if (rule.method && rule.method !== reqMethod) continue;
+              if (!safeMatches(reqUrl, rule.urlPattern)) continue;
+              matched = rule;
+              break;
+            }
           }
+          if (!matched) {
+            fallbackContinue();
+          } else {
+            matched.hits = (matched.hits || 0) + 1;
+            if (matched.action === 'fail') {
+              chrome.debugger
+                .sendCommand({ tabId }, 'Fetch.failRequest', {
+                  requestId,
+                  errorReason: matched.errorReason || 'BlockedByClient',
+                })
+                .catch(fallbackContinue);
+            } else if (matched.action === 'continue') {
+              const merged = { ...(params.request?.headers || {}), ...(matched.requestHeaders || {}) };
+              const headers = Object.entries(merged).map(([name, value]) => ({ name, value: String(value) }));
+              chrome.debugger
+                .sendCommand({ tabId }, 'Fetch.continueRequest', {
+                  requestId,
+                  headers,
+                  ...(matched.overrideUrl ? { url: matched.overrideUrl } : {}),
+                  ...(matched.overrideMethod ? { method: matched.overrideMethod } : {}),
+                })
+                .catch(fallbackContinue);
+            } else {
+              const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({
+                name,
+                value: String(value),
+              }));
+              const statusNum = Number(matched.status);
+              const responseCode = Number.isInteger(statusNum) && statusNum >= 100 && statusNum <= 599 ? statusNum : 200;
+              const bodyB64 = matched.isBase64 ? String(matched.body || '') : utf8ToBase64(matched.body ?? '');
+              chrome.debugger
+                .sendCommand({ tabId }, 'Fetch.fulfillRequest', {
+                  requestId,
+                  responseCode,
+                  responseHeaders,
+                  body: bodyB64,
+                })
+                .catch(fallbackContinue);
+            }
+          }
+        } catch {
+          fallbackContinue();
         }
       }
     });
@@ -393,10 +422,15 @@ export async function handleCdpRpc(method, params) {
 
     case 'net.start': {
       const max = Math.max(10, Math.min(1000, Number(params.max || 200)));
-      await ensureDomain(params.tabId, 'Network', {
-        maxTotalBufferSize: 16 * 1024 * 1024,
-        maxResourceBufferSize: 4 * 1024 * 1024,
-      });
+      await ensureDomain(
+        params.tabId,
+        'Network',
+        {
+          maxTotalBufferSize: 16 * 1024 * 1024,
+          maxResourceBufferSize: 4 * 1024 * 1024,
+        },
+        { forceReenable: true },
+      );
       netState.set(params.tabId, { enabled: true, max, items: [], byId: new Map() });
       return { capturing: true, tabId: params.tabId, max };
     }
@@ -453,6 +487,9 @@ export async function handleCdpRpc(method, params) {
       if (!ms) {
         ms = { enabled: true, nextRuleId: 1, rules: [] };
         mockState.set(params.tabId, ms);
+      }
+      if (ms.rules.length >= 100) {
+        throw new Error('mock.add 规则数已达上限 (100)，请先清理旧规则');
       }
       ms.enabled = true;
 

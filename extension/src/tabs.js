@@ -1,6 +1,6 @@
 // src/tabs.js — 标签页管理、窗口焦点锁与 R3 分级智能唤醒（零 chrome.* 顶层调用）
 
-import { windowFocusStates, tabMuteLocks, clearTabState } from './state.js';
+import { windowFocusStates, tabMuteLocks, snapshotRefs, snapshotCache, clearTabState } from './state.js';
 import { sleep } from './utils.js';
 
 export const TAB_METHODS = new Set([
@@ -71,12 +71,16 @@ export async function withWindowFocusLock(tabId, fn, { restoreFocus = true, time
       if (!curTab.active) {
         switched = true;
         await chrome.tabs.update(tabId, { active: true });
-        await sleep(16);
+        await sleep(24);
       }
+      const abortState = { aborted: false };
       return await Promise.race([
-        fn(switched),
+        fn(switched, abortState),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`窗口焦点锁操作超时 ${timeoutMs}ms`)), timeoutMs);
+          timer = setTimeout(() => {
+            abortState.aborted = true;
+            reject(new Error(`窗口焦点锁操作超时 ${timeoutMs}ms`));
+          }, timeoutMs);
         }),
       ]);
     } finally {
@@ -296,14 +300,23 @@ export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } 
 }
 
 export function registerTabListeners({ onRemoved } = {}) {
-  if (!chrome?.tabs?.onRemoved?.addListener) return;
-  chrome.tabs.onRemoved.addListener((tabId) => {
-    clearTabState(tabId);
-    tabMuteLocks.delete(tabId);
-    if (typeof onRemoved === 'function') {
-      onRemoved(tabId);
-    }
-  });
+  if (chrome?.tabs?.onRemoved?.addListener) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      clearTabState(tabId);
+      tabMuteLocks.delete(tabId);
+      if (typeof onRemoved === 'function') {
+        onRemoved(tabId);
+      }
+    });
+  }
+  if (chrome?.tabs?.onUpdated?.addListener) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+      if (changeInfo && (changeInfo.url || changeInfo.status === 'loading')) {
+        snapshotRefs.delete(tabId);
+        snapshotCache.delete(tabId);
+      }
+    });
+  }
 }
 
 export async function handleTabRpc(method, params) {

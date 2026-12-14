@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v2.0.0)
+# Agent Edge Bridge (v2.0.1)
 
 [English](#english) | [中文](#中文)
 
@@ -12,6 +12,10 @@
 
 ### Highlights
 
+- **Full-Stack Performance & Stability Hardening (v2.0.1)**:
+  - **18.5× Faster WebSocket Unmasking & RFC 6455 Hardening (`ws-lite.mjs`)**: Word-aligned `Uint32Array` XOR unmasking (~11 GB/s, 8 MB frame in `0.71 ms`), pipelined `upgrade` `head` Buffer forwarding, strict RFC 6455 control-frame/RSV checks, `terminate()` + fallback `socket.destroy()`, and zero-leak closure cleanup.
+  - **Non-Blocking Bridge & Sub-Millisecond Hot Path (`bridge.mjs`, `client.mjs`, `auth.mjs`, `mcp-server.mjs`)**: Async `spawn` `ffmpeg` remux (eliminating event-loop stalls), 5 s Pong dead-peer failover, `tabId: "active"` exclusive lease enforcement, atomic `flag: 'wx'` token generation, in-memory token cache with 401 auto-reload (`0.38 ms/req` on `/v2/health`), binary `/shot` fast path, single-flight daemon startup coalescing, O(N) MCP stdio framing, and non-idempotent retry guard.
+  - **MV3 Extension Resilience & DOM Speedups (`extension/src/*.js`)**: Stale-socket guards & `ensureConfigLoaded()` singleton across SW lifecycles, generation-guarded `chrome.debugger` attach/domain transitions with guaranteed `Fetch.requestPaused` fallback, bounded streaming body previews in light sniffer (skipping SSE / >2 MB), O(1) label/sibling indexing & single-pass `dom.read`, throttled `MutationObserver`, safe CDP click compensation, and bounded HLS/Blob media capture with zero filename races.
 - **Zero-Clone `npx` Distribution, Cross-Platform Daemons & `/v2/*` Dual-Track Security (v2.0.0)**:
   - **`npx agent-edge-bridge init` & `npx -y agent-edge-bridge mcp`**: One-command onboarding that exports the unpacked MV3 extension to `~/.agent-edge-bridge/extension`, generates a per-user local token, registers MCP configs for **Antigravity, Claude Code, Cursor, Codex CLI, and Windsurf** (with automatic `.bak` backup & idempotent JSON/TOML merging), and installs background autostart.
   - **Cross-Platform User Daemon Parity (`edge-ctl service install|status|uninstall|render`)**: Unified zero-dep management for Windows Task Scheduler (`wscript` hidden), macOS `launchd` (`~/Library/LaunchAgents/*.plist`), and Linux `systemd --user` (`~/.config/systemd/user/*.service`).
@@ -55,7 +59,7 @@ agent-edge-bridge/
 │   └── STORE_LISTING.md          # Chrome Web Store & Edge Add-ons submission guide
 ├── LICENSE                       # MIT License
 ├── README.md                     # Bilingual documentation
-├── package.json                  # Zero-dependency ESM package & bin entries (v2.0.0)
+├── package.json                  # Zero-dependency ESM package & bin entries (v2.0.1)
 ├── install.ps1                   # Windows one-click installer / uninstaller (UTF-8 BOM)
 ├── mcp-config.example.json       # MCP client configuration template (npx & local)
 ├── bridge/
@@ -77,7 +81,7 @@ agent-edge-bridge/
 │   ├── mcp-selftest.mjs          # Live MCP stdio end-to-end test
 │   └── smoke.mjs                 # Live browser smoke test
 ├── extension/
-│   ├── manifest.json             # MV3 ESM manifest v2.0.0 ("type": "module", min Chrome 116)
+│   ├── manifest.json             # MV3 ESM manifest v2.0.1 ("type": "module", min Chrome 116)
 │   ├── icons/                    # Store-compliant 16 / 48 / 128 PNG icons
 │   ├── background.js             # Synchronous top-level MV3 SW entrypoint
 │   ├── popup.html
@@ -232,12 +236,16 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
 
 ### 核心特性
 
+- **全栈性能与稳定性极限加固（v2.0.1）**：
+  - **WebSocket 18.5× 极速解掩码与协议加固（`ws-lite.mjs`）**：4 字节对齐 `Uint32Array` 就地 XOR 解掩码（~11 GB/s，8 MB 帧仅 `0.71 ms`）、粘包 `upgrade` `head` 透传、严格 RFC 6455 控制帧与 RSV 校验、`terminate()` 兜底销毁套接字与回调防泄漏。
+  - **零阻塞桥接与亚毫秒热路径（`bridge.mjs`、`client.mjs`、`auth.mjs`、`mcp-server.mjs`）**：异步 `spawn` 执行 `ffmpeg` 转封（彻底消除事件循环卡顿）、5 秒 Pong 死连接秒切备、`tabId: "active"` 租约拦截、原子 `flag: 'wx'` 令牌创建、内存令牌缓存 + 401 自动热重载（`/v2/health` 仅 `0.38 ms/req`）、二进制 `/shot` 直传、启动并发合并、O(N) MCP stdin 拆帧及非幂等动作防重发。
+  - **MV3 扩展防竞态与 DOM 提速（`extension/src/*.js`）**：旧 Socket 竞态守卫 + `ensureConfigLoaded()` 单例、`chrome.debugger` 代际守卫与 `Fetch.requestPaused` 必达兜底、轻嗅探有界流式预览（跳过 SSE / >2 MB）、O(1) 标签与兄弟节点索引、单遍 `dom.read`、节流 `MutationObserver`、CDP 点击兜底抬起及 HLS/Blob 内存上限与文件名零竞态。
 - **`npx` 零克隆分发、跨平台守护与 `/v2/*` 双轨安全协议（v2.0.0）**：
   - **`npx agent-edge-bridge init` & `npx -y agent-edge-bridge mcp`**：一键导出解压缩扩展至 `~/.agent-edge-bridge/extension`、生成本机密钥、为 **Antigravity / Claude Code / Cursor / Codex CLI / Windsurf** 安全合并 MCP 配置（自动 `.bak` 备份 + JSON/TOML 幂等写入）并注册开机自启。
   - **三端统一守护管理（`edge-ctl service install|status|uninstall|render`）**：零依赖统一驱动 Windows 计划任务（`wscript` 无黑框）、macOS `launchd`（`~/Library/LaunchAgents/*.plist`）与 Linux `systemd --user`（`~/.config/systemd/user/*.service`）。
   - **本机自动令牌 + `/v2/*` 双轨兼容协议**：首次启动自动生成 `~/.agent-edge-bridge/token`（`0600`），`/v2/health`、`/v2/tabs`、`/v2/rpc`、`/v2/trace`、`/v2/shot`、`/v2/shutdown` 默认强制 Bearer 鉴权与标准化响应信封，双浏览器租约按 `${clientId}:${tabId}` 命名空间严格隔离；同时在 `v2.x` 全生命周期内完整保留 `v1` 兼容层（默认 `dual`，支持 `--strict-auth` 全端点强制与 `--compat-v1-no-auth` 兼容开关）。
   - **CI/发版自动化与商店打包**：内置纯 Node 零依赖扩展 ZIP/SHA256 打包器（`npm run pack:extension`）、`16/48/128` 图标、GitHub Actions 三端矩阵 CI/Release，以及 Chrome Web Store / Edge Add-ons 隐私与审核文档（`docs/PRIVACY.md`、`docs/STORE_LISTING.md`）。
-- **零第三方依赖与原生 MV3 ESM 模块化（v2.0.0）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
+- **零第三方依赖与原生 MV3 ESM 模块化（v2.0.1）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
 - **无黄条接口嗅探、CDP Mock、通用下载/HLS 与轻量可观测性（v1.8.0）**：
   - **零黄条页面级 Fetch/XHR 轻嗅探（`edge_net` `light_net_*`）**：不挂 `chrome.debugger`、不弹黄条捕获真实业务请求与响应预览（自动过滤静态资源）。
   - **CDP `Fetch` 请求拦截与 Mock（`edge_net` `mock_*`）**：支持按 URL 正则拦截并返回自定义 JSON/状态码、屏蔽广告/埋点请求或改写请求头，并统计命中次数。

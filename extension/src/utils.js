@@ -41,7 +41,7 @@ export async function execLightFrame(tabId, frameId, func, args, world = 'ISOLAT
   return res && res[0] ? res[0].result : null;
 }
 
-export async function execLightFrames(tabId, func, args, { world = 'MAIN', frameId = null, allFrames = true } = {}) {
+export async function execLightFrames(tabId, func, args, { world = 'MAIN', frameId = null, allFrames = true, singlePass = false } = {}) {
   if (frameId != null) {
     const fid = Number(frameId);
     const res = await chrome.scripting.executeScript({
@@ -55,6 +55,33 @@ export async function execLightFrames(tabId, func, args, { world = 'MAIN', frame
       return { ...out, frameId: fid, inFrame: true };
     }
     return out;
+  }
+
+  if (singlePass && allFrames !== false) {
+    const allRes = await chrome.scripting
+      .executeScript({
+        target: { tabId, allFrames: true },
+        world,
+        func,
+        args,
+      })
+      .catch(() => []);
+    let mainRes = null;
+    for (const entry of allRes) {
+      if (!entry || !entry.result) continue;
+      if (entry.frameId === 0) {
+        mainRes = entry.result;
+        if (mainRes.found !== false && mainRes.notFound !== true) return mainRes;
+      }
+    }
+    for (const entry of allRes) {
+      if (!entry || entry.frameId === 0 || !entry.result) continue;
+      const r = entry.result;
+      if (r.found !== false && r.notFound !== true) {
+        return { ...r, frameId: entry.frameId, inFrame: true };
+      }
+    }
+    return mainRes;
   }
 
   const mainRes = await execLight(tabId, func, args, world);

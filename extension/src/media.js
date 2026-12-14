@@ -127,12 +127,20 @@ export function registerMediaListeners() {
   if (chrome?.downloads?.onDeterminingFilename?.addListener) {
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       const hay = `${item.filename || ''} ${item.url || ''}`;
-      const m = hay.match(/__agent_edge_audio_([a-z0-9]+)/i);
+      const m = hay.match(/__agent_edge_audio_([a-z0-9]+)(?:\.([a-z0-9]{1,6}))?/i);
       if (m) {
         const entry = pendingAudioRenames.get(m[1]);
         if (!entry) return;
+        let finalTarget = entry.targetFilename;
+        if (m[2] && typeof finalTarget === 'string') {
+          const realExt = m[2].toLowerCase();
+          if (/\.[a-z0-9]{1,6}$/i.test(finalTarget) && !finalTarget.toLowerCase().endsWith(`.${realExt}`)) {
+            finalTarget = finalTarget.replace(/\.[a-z0-9]{1,6}$/i, `.${realExt}`);
+            entry.targetFilename = finalTarget;
+          }
+        }
         try {
-          suggest({ filename: entry.targetFilename, conflictAction: 'uniquify' });
+          suggest({ filename: finalTarget, conflictAction: 'uniquify' });
         } catch {
           /* ignore */
         }
@@ -163,13 +171,23 @@ export function registerMediaListeners() {
           (item.url && pendingDirectAudioByUrl.get(item.url)) ||
           (item.finalUrl && pendingDirectAudioByUrl.get(item.finalUrl));
         if (audioQueue && audioQueue.length) {
-          directEntry = audioQueue[0];
+          directEntry = audioQueue.shift();
+          if (audioQueue.length === 0) {
+            if (item.url && pendingDirectAudioByUrl.get(item.url) === audioQueue) pendingDirectAudioByUrl.delete(item.url);
+            if (item.finalUrl && pendingDirectAudioByUrl.get(item.finalUrl) === audioQueue) pendingDirectAudioByUrl.delete(item.finalUrl);
+          }
+          if (directEntry && item.id != null) pendingDirectAudioById.set(item.id, directEntry);
         } else {
           const dlQueue =
             (item.url && pendingDirectDownloadByUrl.get(item.url)) ||
             (item.finalUrl && pendingDirectDownloadByUrl.get(item.finalUrl));
           if (dlQueue && dlQueue.length) {
-            directEntry = dlQueue[0];
+            directEntry = dlQueue.shift();
+            if (dlQueue.length === 0) {
+              if (item.url && pendingDirectDownloadByUrl.get(item.url) === dlQueue) pendingDirectDownloadByUrl.delete(item.url);
+              if (item.finalUrl && pendingDirectDownloadByUrl.get(item.finalUrl) === dlQueue) pendingDirectDownloadByUrl.delete(item.finalUrl);
+            }
+            if (directEntry && item.id != null) pendingDirectDownloadById.set(item.id, directEntry);
           }
         }
       }
@@ -464,29 +482,50 @@ export function pageAudioCleanupPlaybackFunc() {
 }
 
 export async function pageAudioBlobDownloadFunc(url, tempDownloadName, token) {
-  const resp = await fetch(url, { credentials: 'include' });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const blob = await resp.blob();
-  if (!blob || blob.size === 0) throw new Error('Empty audio blob');
-  const objUrl = URL.createObjectURL(blob);
-  window.__agentAudioBlobs = window.__agentAudioBlobs || {};
-  window.__agentAudioBlobs[token] = objUrl;
-  const a = document.createElement('a');
-  a.href = objUrl;
-  a.download = tempDownloadName;
-  a.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
-  (document.body || document.documentElement).appendChild(a);
-  a.click();
-  a.remove();
-  return {
-    mime: blob.type || resp.headers.get('content-type') || '',
-    size: blob.size,
-  };
+  const MAX_BYTES = 256 * 1024 * 1024;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const t = ctrl ? setTimeout(() => ctrl.abort(), 60_000) : null;
+  try {
+    const resp = await fetch(url, { credentials: 'include', ...(ctrl ? { signal: ctrl.signal } : {}) });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const cl = Number(resp.headers.get('content-length') || 0);
+    if (Number.isFinite(cl) && cl > MAX_BYTES) throw new Error(`Audio exceeds max limit (${MAX_BYTES} bytes)`);
+    const blob = await resp.blob();
+    if (!blob || blob.size === 0) throw new Error('Empty audio blob');
+    if (blob.size > MAX_BYTES) throw new Error(`Audio exceeds max limit (${MAX_BYTES} bytes)`);
+    const objUrl = URL.createObjectURL(blob);
+    window.__agentAudioBlobs = window.__agentAudioBlobs || {};
+    window.__agentAudioBlobs[token] = objUrl;
+    setTimeout(() => {
+      try {
+        if (window.__agentAudioBlobs && window.__agentAudioBlobs[token] === objUrl) {
+          URL.revokeObjectURL(objUrl);
+          delete window.__agentAudioBlobs[token];
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 60_000);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = tempDownloadName;
+    a.style.cssText = 'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none;';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    a.remove();
+    return {
+      mime: blob.type || resp.headers.get('content-type') || '',
+      size: blob.size,
+    };
+  } finally {
+    if (t) clearTimeout(t);
+  }
 }
 
 export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
   const maxSegments = Math.max(1, Math.min(1000, Number((opts && opts.maxSegments) || 300)));
   const concurrency = Math.max(1, Math.min(6, Number((opts && opts.concurrency) || 4)));
+  const maxTotalBytes = Math.max(8 * 1024 * 1024, Math.min(256 * 1024 * 1024, Number((opts && opts.maxTotalBytes) || 200 * 1024 * 1024)));
 
   function resolveRel(rel, base) {
     try {
@@ -619,6 +658,7 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
 
     let cursor = 0;
     let encrypted = false;
+    let totalBytes = initBuf ? initBuf.byteLength : 0;
     async function worker() {
       while (cursor < segments.length) {
         const idx = cursor++;
@@ -632,6 +672,10 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
           const iv = seg.key.ivHex ? hexToBytes(seg.key.ivHex) : seqToIv(seg.seq);
           buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf);
         }
+        totalBytes += buf.byteLength;
+        if (totalBytes > maxTotalBytes) {
+          throw new Error(`HLS 拼装体积超过安全上限 (${Math.round(maxTotalBytes / (1024 * 1024))}MB)，已中止以防页面 OOM`);
+        }
         parts[idx] = new Uint8Array(buf);
       }
     }
@@ -644,10 +688,23 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
     const outExt = initBuf ? 'mp4' : /\.aac(\?|#|$)/i.test(firstUrl) ? 'aac' : 'ts';
     const outMime = outExt === 'mp4' ? 'video/mp4' : outExt === 'aac' ? 'audio/aac' : 'video/mp2t';
     const blob = new Blob(allParts, { type: outMime });
+    // 立即释放分片数组引用以降低渲染进程峰值内存
+    parts.length = 0;
+    initBuf = null;
 
     const objUrl = URL.createObjectURL(blob);
     window.__agentAudioBlobs = window.__agentAudioBlobs || {};
     window.__agentAudioBlobs[token] = objUrl;
+    setTimeout(() => {
+      try {
+        if (window.__agentAudioBlobs && window.__agentAudioBlobs[token] === objUrl) {
+          URL.revokeObjectURL(objUrl);
+          delete window.__agentAudioBlobs[token];
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 60_000);
     const a = document.createElement('a');
     a.href = objUrl;
     a.download = `__agent_edge_audio_${token}.${outExt}`;
@@ -668,13 +725,29 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
 }
 
 export async function pageGenericBlobDownloadFunc(url, token, extHint) {
+  const MAX_BYTES = 256 * 1024 * 1024;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const t = ctrl ? setTimeout(() => ctrl.abort(), 60_000) : null;
   try {
-    const resp = await fetch(url, { credentials: 'include' });
+    const resp = await fetch(url, { credentials: 'include', ...(ctrl ? { signal: ctrl.signal } : {}) });
     if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
+    const cl = Number(resp.headers.get('content-length') || 0);
+    if (Number.isFinite(cl) && cl > MAX_BYTES) return { ok: false, error: `File exceeds max limit (${MAX_BYTES} bytes)` };
     const blob = await resp.blob();
+    if (blob.size > MAX_BYTES) return { ok: false, error: `File exceeds max limit (${MAX_BYTES} bytes)` };
     const objUrl = URL.createObjectURL(blob);
     window.__agentEdgeDownloadBlobs = window.__agentEdgeDownloadBlobs || {};
     window.__agentEdgeDownloadBlobs[token] = objUrl;
+    setTimeout(() => {
+      try {
+        if (window.__agentEdgeDownloadBlobs && window.__agentEdgeDownloadBlobs[token] === objUrl) {
+          URL.revokeObjectURL(objUrl);
+          delete window.__agentEdgeDownloadBlobs[token];
+        }
+      } catch {
+        /* ignore */
+      }
+    }, 60_000);
     const a = document.createElement('a');
     a.href = objUrl;
     a.download = `__agent_edge_dl_${token}.${extHint || 'bin'}`;
@@ -691,6 +764,8 @@ export async function pageGenericBlobDownloadFunc(url, token, extHint) {
     return { ok: true, size: blob.size, mime: blob.type || '' };
   } catch (e) {
     return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    if (t) clearTimeout(t);
   }
 }
 
@@ -792,12 +867,17 @@ export async function downloadViaFrameFetch(tabId, candidate, targetFilename, ti
     if (!info) throw new Error('frame fetch 返回为空');
 
     const rem = Math.max(1000, timeoutMs - (Date.now() - t0));
+    let pollCancelled = false;
+    downloadIdPromise.finally(() => {
+      pollCancelled = true;
+    });
     let dlId = await Promise.race([
       downloadIdPromise,
       (async () => {
         const deadline = Date.now() + Math.min(rem, 8000);
-        while (Date.now() < deadline) {
+        while (!pollCancelled && Date.now() < deadline) {
           const found = await chrome.downloads.search({ query: [tempDownloadName] }).catch(() => []);
+          if (pollCancelled) return null;
           const hit = found.find((d) => String(d.filename || '').includes(tempDownloadName));
           if (hit) return hit.id;
           await sleep(150);
@@ -805,6 +885,7 @@ export async function downloadViaFrameFetch(tabId, candidate, targetFilename, ti
         return null;
       })(),
     ]);
+    pollCancelled = true;
     if (dlId == null) throw new Error('未能捕获帧内音频下载任务');
 
     const leftMs = Math.max(1000, timeoutMs - (Date.now() - t0));
@@ -1092,7 +1173,10 @@ export async function cleanupDownloadedAudio(params) {
     }
   }
 
-  const allItems = await chrome.downloads.search({ limit: 0 });
+  const allItems =
+    downloadId != null && !reqPaths.length && all !== true
+      ? await chrome.downloads.search({ id: Number(downloadId) })
+      : await chrome.downloads.search({ filenameRegex: 'agent_edge_audio', orderBy: ['-startTime'], limit: 0 });
   const matched = [];
   const seenIds = new Set();
 
@@ -1352,7 +1436,7 @@ export async function waitClickDownload(params) {
 
 export async function listGeneralDownloads(params = {}) {
   const limit = Math.max(1, Math.min(200, Number(params.limit || 50)));
-  const allItems = await chrome.downloads.search({ limit: 0 });
+  const allItems = await chrome.downloads.search({ filenameRegex: 'agent_edge_downloads', orderBy: ['-startTime'], limit: 0 });
   const matched = allItems
     .filter((it) => it && it.filename && isValidAgentDownloadPath(it.filename))
     .slice(0, limit)
@@ -1387,7 +1471,10 @@ export async function cleanupGeneralDownloads(params) {
     }
   }
 
-  const allItems = await chrome.downloads.search({ limit: 0 });
+  const allItems =
+    downloadId != null && !reqPaths.length && all !== true
+      ? await chrome.downloads.search({ id: Number(downloadId) })
+      : await chrome.downloads.search({ filenameRegex: 'agent_edge_downloads', orderBy: ['-startTime'], limit: 0 });
   const matched = [];
   const seenIds = new Set();
 
