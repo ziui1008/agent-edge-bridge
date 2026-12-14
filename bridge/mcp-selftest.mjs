@@ -166,29 +166,40 @@ try {
     assert(!snapRes.result?.isError && Array.isArray(snap.items), 'edge_read(snapshot) 返回可交互元素', `${snap.items?.length || 0} 个`);
 
     if (extIsV17) {
+      const extIsV22 = /^([3-9]\.|2\.[2-9]\.)/.test(extVer);
       const diffRes1 = await request(
         'tools/call',
         { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 5, diff: true } },
         22000,
       );
+      const diffResReset = extIsV22
+        ? await request(
+            'tools/call',
+            { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 4, diff: true } },
+            22000,
+          )
+        : null;
       const diffRes2 = await request(
         'tools/call',
-        { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 5, diff: true } },
+        { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: extIsV22 ? 4 : 5, diff: true } },
         22000,
       );
       let d1 = {};
+      let dReset = {};
       let d2 = {};
       try {
         d1 = JSON.parse(diffRes1.result?.content?.[0]?.text || '{}');
+        if (diffResReset) dReset = JSON.parse(diffResReset.result?.content?.[0]?.text || '{}');
         d2 = JSON.parse(diffRes2.result?.content?.[0]?.text || '{}');
       } catch {
         /* handled by assert */
       }
       assert(
         !diffRes1.result?.isError &&
+          (!diffResReset || !diffResReset.result?.isError) &&
           !diffRes2.result?.isError &&
           d1.diff === true &&
-          d1.baseline === true &&
+          (extIsV22 ? d1.baseline === false && dReset.diff === true && dReset.baseline === true : d1.baseline === true) &&
           d2.diff === true &&
           d2.baseline === false &&
           typeof d2.unchangedCount === 'number',

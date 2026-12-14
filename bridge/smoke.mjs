@@ -109,11 +109,17 @@ const main = async () => {
     const snap = await snapshot(tabId, { max: 20, includeFrames: true });
     check('domSnapshot 元素扫描 (includeFrames)', Array.isArray(snap?.items) && snap.items.length > 0, `${snap?.items?.length || 0} 个元素 (frames=${snap?.frameCount || 0}, ref=${snap?.items?.[0]?.ref || 'none'})`);
     if (extV17) {
+      const extV22 = /^([3-9]\.|2\.[2-9]\.)/.test(extVer);
       const sd1 = await snapshot(tabId, { max: 20, diff: true });
-      const sd2 = await snapshot(tabId, { max: 20, diff: true });
+      const sdReset = extV22 ? await snapshot(tabId, { max: 19, diff: true }) : null;
+      const sd2 = await snapshot(tabId, { max: extV22 ? 19 : 20, diff: true });
       check(
         'Snapshot 3.0 增量 diff 模式',
-        sd1?.diff === true && sd1?.baseline === true && sd2?.diff === true && sd2?.baseline === false && typeof sd2?.unchangedCount === 'number',
+        sd1?.diff === true &&
+          (extV22 ? sd1?.baseline === false && sdReset?.diff === true && sdReset?.baseline === true : sd1?.baseline === true) &&
+          sd2?.diff === true &&
+          sd2?.baseline === false &&
+          typeof sd2?.unchangedCount === 'number',
         `unchanged=${sd2?.unchangedCount ?? '?'} saved=${sd2?.stats?.savedItems ?? '?'}`,
       );
     }
