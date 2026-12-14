@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.1）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -569,7 +569,11 @@ export async function resolveTab(spec, cachedTabs = null) {
 
 /* ------------------------------------------------------- 页面求值 / 只读 */
 
-export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000 } = {}) {
+export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000, throwOnError = false } = {}) {
+  const isFatalInfraErr = (e) => {
+    const msg = String((e && e.message) || e || '');
+    return /No tab with|TAB_LOCKED|TAB_DISCARDED|401|403|409|unauthorized|forbidden|独占锁定/i.test(msg);
+  };
   for (let a = 0; a <= retry; a++) {
     try {
       const value = await rpc(
@@ -582,20 +586,30 @@ export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000
         timeoutMs,
       );
       if (value && value.exceptionDetails) {
-        return { err: value.exceptionDetails.exception?.description || value.exceptionDetails.text || 'eval threw' };
+        const errMsg = value.exceptionDetails.exception?.description || value.exceptionDetails.text || 'eval threw';
+        if (throwOnError) throw new Error(errMsg);
+        return { ok: false, err: errMsg };
       }
       return { value: value && value.result ? value.result.value : null };
     } catch (e) {
-      if (a === retry) return { err: String(e.message || e) };
+      if (isFatalInfraErr(e)) throw e;
+      if (a === retry) {
+        if (throwOnError) throw e;
+        return { ok: false, err: String(e.message || e) };
+      }
       await sleep(180);
     }
   }
-  return { err: 'unreachable' };
+  return { ok: false, err: 'unreachable' };
 }
 
 export async function ev(tabId, expression, opt) {
-  const r = await evaluate(tabId, expression, opt);
-  return 'err' in r ? undefined : r.value;
+  try {
+    const r = await evaluate(tabId, expression, opt);
+    return 'err' in r ? undefined : r.value;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function domRead(tabId, { selector = null, maxChars = 4000, includeFrames = true, wake = false } = {}) {
@@ -956,6 +970,8 @@ export async function click(
     locator = null,
     frameId = null,
     frameOffset = null,
+    strict = false,
+    allowDomFallback,
     autoWaitMs,
     wake = false,
   } = {},
@@ -976,6 +992,8 @@ export async function click(
       holdMs,
       mode,
       ...(autoFocus !== undefined ? { autoFocus } : {}),
+      ...(strict ? { strict: true } : {}),
+      ...(allowDomFallback !== undefined ? { allowDomFallback: !!allowDomFallback } : {}),
       ...(selector ? { selector } : {}),
       ...(shadowPath ? { shadowPath } : {}),
       ...(locator ? { locator } : {}),
@@ -1109,15 +1127,15 @@ export async function clickText(tabId, text, opts = {}) {
   return { ...r, matched: geo.matched, ...(geo.inFrame ? { inFrame: true } : {}), ...(geo.inShadow ? { inShadow: true } : {}) };
 }
 
-export async function typeText(tabId, text) {
-  return await rpc('type', { tabId, text });
+export async function typeText(tabId, text, { autoFocus } = {}) {
+  return await rpc('type', { tabId, text, ...(autoFocus !== undefined ? { autoFocus } : {}) });
 }
 
 export async function fill(
   tabId,
   selector,
   text,
-  { clear = true, frameId = null, allFrames = true, locator = null, shadowPath = null, autoWaitMs, wake = false } = {},
+  { clear = true, frameId = null, allFrames = true, locator = null, shadowPath = null, richMode, autoWaitMs, wake = false } = {},
 ) {
   const strText = String(text ?? '');
   try {
@@ -1128,6 +1146,7 @@ export async function fill(
         ...(selector ? { selector } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
+        ...(richMode ? { richMode } : {}),
         text: strText,
         clear: clear !== false,
         ...(frameId != null ? { frameId } : {}),
@@ -1255,9 +1274,9 @@ export async function drag(tabId, fromX, fromY, toX, toY, { steps = 10, duration
   return await rpc('drag', { tabId, fromX, fromY, toX, toY, steps, durationMs }, 30000);
 }
 
-export async function press(tabId, key) {
+export async function press(tabId, key, { autoFocus } = {}) {
   try {
-    return await rpc('press', { tabId, key }, 10000);
+    return await rpc('press', { tabId, key, ...(autoFocus !== undefined ? { autoFocus } : {}) }, 10000);
   } catch (e) {
     if (!/unknown method/i.test(e.message)) throw e;
     const map = { Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' }, Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 }, Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 } };
@@ -1478,6 +1497,7 @@ export async function mockAdd(
   tabId,
   {
     urlPattern,
+    patternType = '',
     method = '',
     action = '',
     status = undefined,
@@ -1497,6 +1517,7 @@ export async function mockAdd(
     {
       tabId,
       urlPattern,
+      ...(patternType ? { patternType } : {}),
       ...(method ? { method } : {}),
       ...(action ? { action } : {}),
       ...(status != null ? { status: Number(status) } : {}),

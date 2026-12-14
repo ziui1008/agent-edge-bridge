@@ -63,6 +63,11 @@ export async function withWindowFocusLock(tabId, fn, { restoreFocus = true, time
     try {
       const curTab = await chrome.tabs.get(tabId);
       curTabId = curTab.id;
+      const win = chrome.windows && chrome.windows.get ? await chrome.windows.get(windowId).catch(() => null) : null;
+      if (win && win.state === 'minimized' && chrome.windows.update) {
+        await chrome.windows.update(windowId, { state: 'normal', focused: false }).catch(() => {});
+        await sleep(60);
+      }
       if (st.savedActiveTabId == null) {
         const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
         if (activeTabs.length) st.savedActiveTabId = activeTabs[0].id;

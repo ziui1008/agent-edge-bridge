@@ -1287,6 +1287,20 @@ export async function cleanupDownloadedAudio(params) {
 export async function startGeneralDownload(params) {
   const url = String(params.url || '').trim();
   if (!url) throw new Error('download.start 需要提供 url');
+  let schemeOk = false;
+  if (/^(?:blob|data):/i.test(url)) {
+    schemeOk = true;
+  } else {
+    try {
+      const parsed = new URL(url);
+      schemeOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      schemeOk = false;
+    }
+  }
+  if (!schemeOk) {
+    throw new Error(`UNSUPPORTED_URL_SCHEME: download.start 仅允许 http/https/blob/data 协议，已拒绝: ${url.slice(0, 80)}`);
+  }
   const tabId = params.tabId != null ? params.tabId : null;
   const timeoutMs = Math.max(1000, Math.min(180000, Number(params.timeoutMs ?? 60000)));
   const filenameHint = params.filename || null;

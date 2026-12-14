@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.1）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -80,7 +80,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.1' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -222,6 +222,8 @@ const TOOLS = [
         continueOnError: { type: 'boolean', description: 'For steps[] batch, continue remaining steps if one fails.' },
         selector: { type: 'string', description: 'CSS selector for click_sel, fill, select, upload, or wait.' },
         shadowPath: { type: 'array', items: { type: 'string' }, description: 'Optional Shadow DOM host selector path.' },
+        strict: { type: 'boolean', description: 'When true on click/click_sel/click_ref, never silently downgrade occluded or background clicks to synthetic DOM events.' },
+        richMode: { type: 'string', enum: ['text', 'html'], description: 'For fill on contenteditable elements: text (default, reports richTextLost) or html (preserves markup).' },
         locator: { ...LOCATOR_SCHEMA, description: 'Semantic locator ({ role, name, label, text, exact, nth }) for fill, select, dom_click, click_sel, hover_sel, or wait.' },
         autoWaitMs: { type: 'integer', description: 'Auto-wait timeout in ms (0-30000, default 1000; 0 disables) for target readiness.' },
         wake: { type: 'boolean', description: 'Reload discarded tab before acting (default false; frozen tabs auto-wake losslessly).' },
@@ -333,7 +335,8 @@ const TOOLS = [
         includeStatic: { type: 'boolean', description: 'Include static assets (img/css/font) in light_net_start (default false).' },
         includeBodies: { type: 'boolean', description: 'Include request/response body previews in light_net_list (default true).' },
         clear: { type: 'boolean', description: 'Clear buffer after listing or on start/stop.' },
-        urlPattern: { type: 'string', description: 'URL regex/substring pattern for mock_add.' },
+        urlPattern: { type: 'string', description: 'URL pattern for mock_add (auto-detects glob like *api/data* and regex like /api/user).' },
+        patternType: { type: 'string', enum: ['auto', 'glob', 'regex'], description: 'Pattern syntax for mock_add (default auto).' },
         mockAction: { type: 'string', enum: ['fulfill', 'fail', 'continue'], description: 'Interception mode for mock_add (default fulfill, or fail when block=true).' },
         status: { type: 'integer', description: 'HTTP status code for mock_add fulfill (default 200).' },
         headers: { type: 'object', description: 'Response headers object for mock_add fulfill.' },
@@ -471,6 +474,7 @@ async function runSingleAction(defaultTab, step) {
         hover: !!step.hover,
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
+        ...(step.strict ? { strict: true } : {}),
         ...(step.selector ? { selector: step.selector } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
@@ -484,6 +488,7 @@ async function runSingleAction(defaultTab, step) {
         hover: !!step.hover,
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
+        ...(step.strict ? { strict: true } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
@@ -494,6 +499,7 @@ async function runSingleAction(defaultTab, step) {
         hover: !!step.hover,
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
+        ...(step.strict ? { strict: true } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
@@ -523,6 +529,7 @@ async function runSingleAction(defaultTab, step) {
       if (!step.selector && !locator) throw new Error('fill 需要 selector 或 locator');
       return await fill(tabId, step.selector || null, step.text ?? '', {
         clear: step.clear !== false,
+        ...(step.richMode ? { richMode: step.richMode } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
@@ -851,6 +858,7 @@ async function handleToolCall(name, args = {}) {
           if (!args.urlPattern) throw new Error('mock_add 需要 urlPattern');
           return await mockAdd(tabId, {
             urlPattern: args.urlPattern,
+            patternType: args.patternType || '',
             method: args.method || '',
             action: args.mockAction || '',
             status: args.status != null ? Number(args.status) : undefined,

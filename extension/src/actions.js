@@ -1,6 +1,6 @@
 // src/actions.js — R5 动作引擎自愈（autoWaitMs / CDP↔DOM 智能回退）、后台连截稳态 captureWithPrimer 与交互 RPC（零 chrome.* 顶层调用）
 
-import { shotState } from './state.js';
+import { shotState, dialogWaiters } from './state.js';
 import { sleep, execLight, execLightFrame, execLightFrames } from './utils.js';
 import { cdp, ensureAttached, ensureDomain } from './cdp.js';
 import { withWindowFocusLock, ensureTabAwake } from './tabs.js';
@@ -430,13 +430,23 @@ export function pageSelectFunc(target, value, label, index, locator) {
   const { el: sel, win, inFrame, inShadow } = found;
   const opts = Array.from(sel.options);
   let targetIdx = -1;
+  let fuzzy = false;
   if (index != null && Number.isInteger(index) && index >= 0 && index < opts.length) {
     targetIdx = index;
   } else if (value != null) {
     targetIdx = opts.findIndex((o) => o.value === String(value));
   } else if (label != null) {
     const lb = String(label).trim();
-    targetIdx = opts.findIndex((o) => o.text.trim() === lb || o.text.trim().includes(lb));
+    const lbLower = lb.toLowerCase();
+    // 精确匹配优先（避免 AAA X 压过 AAA），其次忽略大小写精确，最后才模糊包含兜底
+    targetIdx = opts.findIndex((o) => o.text.trim() === lb);
+    if (targetIdx < 0) {
+      targetIdx = opts.findIndex((o) => o.text.trim().toLowerCase() === lbLower);
+    }
+    if (targetIdx < 0) {
+      targetIdx = opts.findIndex((o) => o.text.trim().includes(lb));
+      if (targetIdx >= 0) fuzzy = true;
+    }
   }
   if (targetIdx < 0) {
     return {
@@ -488,6 +498,8 @@ export function pageSelectFunc(target, value, label, index, locator) {
   return {
     ok: true,
     index: targetIdx,
+    matchedIndex: targetIdx,
+    fuzzy,
     value: nextValue,
     label: opts[targetIdx].text.trim(),
     ...(inFrame ? { inFrame: true } : {}),
@@ -1220,7 +1232,7 @@ export function pageCheckIframeHostOcclusionFunc(px, py) {
   return { checked: true, occluded: hit.tagName !== 'IFRAME', hitTag: hit.tagName ? hit.tagName.toLowerCase() : '' };
 }
 
-export function pageDomFillFunc(target, text, clear, locator) {
+export function pageDomFillFunc(target, text, clear, locator, richMode = 'text') {
   const MAX_DEPTH = 12;
   const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
 
@@ -1558,9 +1570,16 @@ export function pageDomFillFunc(target, text, clear, locator) {
     } catch {
       /* ignore */
     }
+    const hadRichText = !!(el.children && el.children.length > 0) || !!(el.querySelector && el.querySelector('*'));
+    const useHtml = String(richMode || 'text').toLowerCase() === 'html';
     const prevText = String(el.textContent ?? '');
+    const prevHtml = String(el.innerHTML ?? '');
     const targetVal = clear !== false ? strText : prevText + strText;
-    el.textContent = targetVal;
+    if (useHtml) {
+      el.innerHTML = clear !== false ? strText : prevHtml + strText;
+    } else {
+      el.textContent = targetVal;
+    }
     try {
       el.dispatchEvent(
         new win.InputEvent('input', {
@@ -1581,7 +1600,7 @@ export function pageDomFillFunc(target, text, clear, locator) {
     } catch {
       /* ignore */
     }
-    if (String(el.textContent ?? '') !== targetVal) {
+    if (!useHtml && String(el.textContent ?? '') !== targetVal) {
       const { cx, cy } = computeFallbackCoords();
       return {
         found: true,
@@ -1595,12 +1614,15 @@ export function pageDomFillFunc(target, text, clear, locator) {
         ...(window !== window.top ? { frameUrl: location.href } : {}),
       };
     }
+    const richTextLost = !useHtml && hadRichText;
     return {
       found: true,
       filled: true,
       via: 'dom-contenteditable',
       tag,
-      length: targetVal.length,
+      length: useHtml ? String(el.innerHTML ?? '').length : targetVal.length,
+      ...(richTextLost ? { richTextLost: true } : {}),
+      ...(useHtml ? { richMode: 'html' } : {}),
       inFrame: !!inFrame,
       inShadow: !!inShadow,
       ...(window !== window.top ? { frameUrl: location.href } : {}),
@@ -1656,7 +1678,8 @@ export async function handleActionRpc(method, params) {
         });
       }
 
-      const res = await execLightFrames(params.tabId, pageDomFillFunc, [target, text, clear, params.locator || null], {
+      const richMode = params.richMode || 'text';
+      const res = await execLightFrames(params.tabId, pageDomFillFunc, [target, text, clear, params.locator || null, richMode], {
         world: 'MAIN',
         frameId: params.frameId ?? null,
         allFrames: params.allFrames !== false,
@@ -1754,6 +1777,8 @@ export async function handleActionRpc(method, params) {
         via: res.via || 'dom',
         tag: res.tag,
         length: res.length,
+        ...(res.richTextLost ? { richTextLost: true } : {}),
+        ...(res.richMode ? { richMode: res.richMode } : {}),
         inFrame: !!res.inFrame,
         inShadow: !!res.inShadow,
         ...(res.frameId != null ? { frameId: res.frameId } : {}),
@@ -1820,7 +1845,7 @@ export async function handleActionRpc(method, params) {
         allFrames: params.allFrames !== false,
       });
       if (!res || !res.clicked) throw new Error(`找不到元素: ${params.selector || JSON.stringify(params.locator)}`);
-      return res;
+      return { ...res, via: res.via || 'dom', trusted: false };
     }
 
     case 'screenshot': {
@@ -1902,6 +1927,8 @@ export async function handleActionRpc(method, params) {
         holdMs = 0,
         mode = 'auto',
         autoFocus,
+        strict = false,
+        allowDomFallback,
         selector = null,
         shadowPath = null,
         locator = null,
@@ -1909,6 +1936,7 @@ export async function handleActionRpc(method, params) {
         frameOffset = null,
         cdpTimeoutMs = 2500,
       } = params;
+      const disallowFallback = strict === true || allowDomFallback === false;
 
       if (mode === 'dom' || mode === 'auto' || selector || locator || shadowPath) {
         await ensureTabAwake(tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
@@ -1961,6 +1989,9 @@ export async function handleActionRpc(method, params) {
         // 先完成 debugger 附着再检查中断标志，避免超时后滞后附着补发第二次点击
         await ensureAttached(tabId);
         if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
+        // 确保 Page 域已启用以接收 Page.javascriptDialogOpening（命中缓存时零开销）
+        await ensureDomain(tabId, 'Page').catch(() => {});
+        if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
         if (hover) {
           await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
         }
@@ -1977,7 +2008,7 @@ export async function handleActionRpc(method, params) {
         });
         if (holdMs > 0) await sleep(holdMs);
         if (cdpState) {
-          if (cdpState.released) return { clicked: true, via: 'cdp', x: px, y: py, hovered: hover };
+          if (cdpState.released) return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
           cdpState.released = true;
         }
         await cdp(tabId, 'Input.dispatchMouseEvent', {
@@ -1988,7 +2019,7 @@ export async function handleActionRpc(method, params) {
           clickCount,
           buttons: 0,
         });
-        return { clicked: true, via: 'cdp', x: px, y: py, hovered: hover };
+        return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
       };
 
       const getFrameOff = async () => {
@@ -2038,7 +2069,7 @@ export async function handleActionRpc(method, params) {
             allFrames: true,
           }).catch(() => null);
           if (domRes && domRes.clicked) {
-            return { ...domRes, via: 'dom-fallback', fallbackReason: reason };
+            return { ...domRes, via: 'dom-fallback', trusted: false, fallbackReason: reason };
           }
         }
         if (px != null && py != null) {
@@ -2052,49 +2083,113 @@ export async function handleActionRpc(method, params) {
               'MAIN',
             ).catch(() => null);
             if (atRes && atRes.clicked) {
-              return { ...atRes, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: 'dom-fallback', fallbackReason: reason };
+              return { ...atRes, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: 'dom-fallback', trusted: false, fallbackReason: reason };
             }
           } else {
             const atRes = await execLight(tabId, pageDomClickAtFunc, [px, py], 'MAIN').catch(() => null);
             if (atRes && atRes.clicked) {
-              return { ...atRes, via: 'dom-fallback', fallbackReason: reason };
+              return { ...atRes, via: 'dom-fallback', trusted: false, fallbackReason: reason };
             }
           }
         }
         return null;
       };
 
+      const runCdpWithDialogRace = async (cdpState, focusAbort, boundMs = null) => {
+        let timer = null;
+        let timedOut = false;
+        let dialogListener = null;
+        let dialogOpened = null;
+        const dialogPromise = new Promise((resolveDialog) => {
+          dialogListener = (info) => {
+            dialogOpened = info;
+            if (cdpState) {
+              cdpState.aborted = true;
+              cdpState.released = true;
+            }
+            resolveDialog({
+              clicked: true,
+              via: 'cdp',
+              trusted: true,
+              x: px,
+              y: py,
+              hovered: hover,
+              dialog: { type: info.type, message: info.message },
+            });
+          };
+          let set = dialogWaiters.get(tabId);
+          if (!set) {
+            set = new Set();
+            dialogWaiters.set(tabId, set);
+          }
+          set.add(dialogListener);
+        });
+
+        const racers = [runRawCdp(cdpState, focusAbort), dialogPromise];
+        if (boundMs != null) {
+          racers.push(
+            new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                if (cdpState) cdpState.aborted = true;
+                reject(new Error(`CDP click 超时 ${boundMs}ms`));
+              }, boundMs);
+            }),
+          );
+        }
+
+        try {
+          return await Promise.race(racers);
+        } catch (err) {
+          if (dialogOpened) {
+            return {
+              clicked: true,
+              via: 'cdp',
+              trusted: true,
+              x: px,
+              y: py,
+              hovered: hover,
+              dialog: { type: dialogOpened.type, message: dialogOpened.message },
+            };
+          }
+          err._timedOut = timedOut;
+          throw err;
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (dialogListener) {
+            const set = dialogWaiters.get(tabId);
+            if (set) {
+              set.delete(dialogListener);
+              if (set.size === 0) dialogWaiters.delete(tabId);
+            }
+          }
+        }
+      };
+
       const runCdpWithPolicy = async (_switched = false, focusAbort = null) => {
         if (focusAbort?.aborted) throw new Error('CDP click 焦点锁已超时中止');
-        const canFallback = mode === 'auto' && button === 'left' && clickCount === 1 && !hover;
-        if (canFallback && (selector || shadowPath || locator)) {
+        const canFallback = !disallowFallback && mode === 'auto' && button === 'left' && clickCount === 1 && !hover;
+        if ((canFallback || disallowFallback) && (selector || shadowPath || locator)) {
           const occ = await checkOcclusion();
           if (focusAbort?.aborted) throw new Error('CDP click 焦点锁已超时中止');
           if (occ && occ.checked && occ.occluded) {
+            if (disallowFallback) {
+              return { clicked: false, trusted: false, reason: 'occluded', occluder: occ.hitTag || null };
+            }
             const fb = await tryDomFallback('cdp_occluded');
             if (fb) return fb;
           }
         }
 
         if (!canFallback) {
-          return await runRawCdp(null, focusAbort);
+          const strictState = { pressed: false, released: false, aborted: false };
+          return await runCdpWithDialogRace(strictState, focusAbort, null);
         }
 
         const boundMs = Math.max(200, Number(cdpTimeoutMs) || 2500);
-        let timer = null;
-        let timedOut = false;
         const cdpState = { pressed: false, released: false, aborted: false };
         try {
-          return await Promise.race([
-            runRawCdp(cdpState, focusAbort),
-            new Promise((_, reject) => {
-              timer = setTimeout(() => {
-                timedOut = true;
-                cdpState.aborted = true;
-                reject(new Error(`CDP click 超时 ${boundMs}ms`));
-              }, boundMs);
-            }),
-          ]);
+          return await runCdpWithDialogRace(cdpState, focusAbort, boundMs);
         } catch (err) {
           // 若 mousePressed 已发出：以 released 标志互斥补发一次 mouseReleased，且绝不触发 DOM 二次点击
           if (cdpState.pressed) {
@@ -2112,11 +2207,9 @@ export async function handleActionRpc(method, params) {
             throw err;
           }
           if (focusAbort?.aborted) throw err;
-          const fb = await tryDomFallback(timedOut ? 'cdp_timeout' : 'cdp_error');
+          const fb = await tryDomFallback(err?._timedOut ? 'cdp_timeout' : 'cdp_error');
           if (fb) return fb;
           throw err;
-        } finally {
-          if (timer) clearTimeout(timer);
         }
       };
 
@@ -2128,17 +2221,17 @@ export async function handleActionRpc(method, params) {
             allFrames: true,
           });
           if (!res || !res.clicked) throw new Error(`找不到元素: ${selector || JSON.stringify(locator)}`);
-          return { ...res, via: res.via || 'dom' };
+          return { ...res, via: res.via || 'dom', trusted: false };
         }
         if (resolvedFrameId != null && resolvedFrameId !== 0) {
           const off = await getFrameOff();
           const res = await execLightFrame(tabId, resolvedFrameId, pageDomClickAtFunc, [px - off.left, py - off.top], 'MAIN');
           if (!res || !res.clicked) throw new Error(`坐标 (${px}, ${py}) 未命中可点击元素`);
-          return { ...res, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: res.via || 'dom-bg' };
+          return { ...res, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: res.via || 'dom-bg', trusted: false };
         }
         const res = await execLight(tabId, pageDomClickAtFunc, [px, py], 'MAIN');
         if (!res || !res.clicked) throw new Error(`坐标 (${px}, ${py}) 未命中可点击元素`);
-        return { ...res, via: res.via || 'dom-bg' };
+        return { ...res, via: res.via || 'dom-bg', trusted: false };
       }
 
       const t = await chrome.tabs.get(tabId).catch(() => null);
@@ -2147,7 +2240,7 @@ export async function handleActionRpc(method, params) {
         return await runCdpWithPolicy();
       }
 
-      if (mode === 'cdp' || autoFocus === true || button !== 'left' || clickCount > 1 || hover) {
+      if (disallowFallback || mode === 'cdp' || autoFocus === true || button !== 'left' || clickCount > 1 || hover) {
         return await withWindowFocusLock(tabId, runCdpWithPolicy, {
           restoreFocus: params.restoreFocus !== false,
           timeoutMs: 15000,
@@ -2166,7 +2259,7 @@ export async function handleActionRpc(method, params) {
         if (selector || locator) {
           const domRes = await execLightFrame(tabId, resolvedFrameId, pageDomClickFunc, [target, locator || null], 'MAIN').catch(() => null);
           if (domRes && domRes.clicked) {
-            return { ...domRes, frameId: resolvedFrameId, inFrame: true, via: 'dom-bg' };
+            return { ...domRes, frameId: resolvedFrameId, inFrame: true, via: 'dom-bg', trusted: false };
           }
         }
         const off = await getFrameOff();
@@ -2178,11 +2271,11 @@ export async function handleActionRpc(method, params) {
           'MAIN',
         ).catch(() => null);
         if (domRes && domRes.clicked) {
-          return { ...domRes, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: domRes.via || 'dom-bg' };
+          return { ...domRes, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: domRes.via || 'dom-bg', trusted: false };
         }
       } else {
         const domRes = await execLight(tabId, pageDomClickAtFunc, [px, py], 'MAIN').catch(() => null);
-        if (domRes && domRes.clicked) return { ...domRes, via: domRes.via || 'dom-bg' };
+        if (domRes && domRes.clicked) return { ...domRes, via: domRes.via || 'dom-bg', trusted: false };
       }
 
       return await withWindowFocusLock(tabId, runCdpWithPolicy, {
@@ -2193,12 +2286,49 @@ export async function handleActionRpc(method, params) {
 
     case 'drag': {
       const { tabId, fromX, fromY, toX, toY, steps = 10, durationMs = 240 } = params;
-      const sx = Math.round(fromX);
-      const sy = Math.round(fromY);
-      const ex = Math.round(toX);
-      const ey = Math.round(toY);
+      let sx = Math.round(fromX);
+      let sy = Math.round(fromY);
+      let ex = Math.round(toX);
+      let ey = Math.round(toY);
       const n = Math.max(2, Math.min(40, Number(steps) || 10));
       const stepDelay = Math.max(5, Math.round((Number(durationMs) || 240) / n));
+
+      // 前置视口可见性检查 + 自动滚入可见区（按真实 scroll 增量校准），杜绝视口外坐标静默返回 dragged: true 假成功
+      const vp = await execLight(
+        tabId,
+        (x, y) => {
+          const vw = window.innerWidth || 0;
+          const vh = window.innerHeight || 0;
+          if (vw <= 0 || vh <= 0) return { vw, vh, x, y, dx: 0, dy: 0 };
+          let curX = x;
+          let curY = y;
+          let dx = 0;
+          let dy = 0;
+          if (curX < 0 || curY < 0 || curX > vw || curY > vh) {
+            const prevX = window.scrollX;
+            const prevY = window.scrollY;
+            window.scrollTo(Math.max(0, prevX + curX - Math.round(vw / 2)), Math.max(0, prevY + curY - Math.round(vh / 2)));
+            dx = window.scrollX - prevX;
+            dy = window.scrollY - prevY;
+            curX -= dx;
+            curY -= dy;
+          }
+          return { vw, vh, x: Math.round(curX), y: Math.round(curY), dx: Math.round(dx), dy: Math.round(dy) };
+        },
+        [sx, sy],
+        'ISOLATED',
+      ).catch(() => null);
+      if (vp && vp.vw > 0 && vp.vh > 0) {
+        if (vp.dx || vp.dy) {
+          sx = vp.x;
+          sy = vp.y;
+          ex -= vp.dx;
+          ey -= vp.dy;
+        }
+        if (sx < 0 || sy < 0 || sx > vp.vw || sy > vp.vh) {
+          throw new Error(`NOT_VISIBLE: drag 起点 (${sx}, ${sy}) 超出当前视口 (${vp.vw}x${vp.vh}) 且无法滚入可见区域`);
+        }
+      }
 
       const doDrag = async (_switched, abortState) => {
         if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
@@ -2221,7 +2351,7 @@ export async function handleActionRpc(method, params) {
           await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'left', buttons: 1 });
         }
         await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', clickCount: 1, buttons: 0 });
-        return { dragged: true, from: [sx, sy], to: [ex, ey] };
+        return { dragged: true, trusted: true, from: [sx, sy], to: [ex, ey] };
       };
 
       const t = await chrome.tabs.get(tabId).catch(() => null);
@@ -2247,23 +2377,66 @@ export async function handleActionRpc(method, params) {
       return { uploaded: true, selector, filesCount: files.length };
     }
 
-    case 'type':
-      await cdp(params.tabId, 'Input.insertText', { text: params.text });
-      return { typed: params.text.length };
+    case 'type': {
+      const runType = async (switched = false, abortState = null) => {
+        if (abortState?.aborted) throw new Error('type 焦点锁已超时中止');
+        await cdp(params.tabId, 'Input.insertText', { text: params.text });
+        return { typed: params.text.length, ...(switched ? { activated: true } : {}) };
+      };
+      const t = await chrome.tabs.get(params.tabId).catch(() => null);
+      if (t && !t.active) {
+        if (params.autoFocus === false) {
+          throw new Error('TAB_NOT_ACTIVE: 目标标签页未激活，type 无法向后台页发送真实键盘输入，请先 activate tab');
+        }
+        return await withWindowFocusLock(params.tabId, runType, {
+          restoreFocus: params.restoreFocus !== false,
+          timeoutMs: 15000,
+        });
+      }
+      return await runType();
+    }
 
     case 'press': {
       const spec = parseKeyCombo(params.key);
-      await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...spec });
-      await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...spec });
-      return { pressed: params.key };
+      const runPress = async (switched = false, abortState = null) => {
+        if (abortState?.aborted) throw new Error('press 焦点锁已超时中止');
+        await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...spec });
+        await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...spec });
+        return { pressed: params.key, trusted: true, ...(switched ? { activated: true } : {}) };
+      };
+      const t = await chrome.tabs.get(params.tabId).catch(() => null);
+      if (t && !t.active) {
+        if (params.autoFocus === false) {
+          throw new Error('TAB_NOT_ACTIVE: 目标标签页未激活，press 无法向后台页发送真实按键，请先 activate tab');
+        }
+        return await withWindowFocusLock(params.tabId, runPress, {
+          restoreFocus: params.restoreFocus !== false,
+          timeoutMs: 15000,
+        });
+      }
+      return await runPress();
     }
 
     case 'keys': {
       const list = params.specs || params.keys || [];
-      for (const k of list) {
-        await cdp(params.tabId, 'Input.dispatchKeyEvent', k);
+      const runKeys = async (switched = false, abortState = null) => {
+        for (const k of list) {
+          if (abortState?.aborted) throw new Error('keys 焦点锁已超时中止');
+          await cdp(params.tabId, 'Input.dispatchKeyEvent', k);
+        }
+        return { sent: list.length, trusted: true, ...(switched ? { activated: true } : {}) };
+      };
+      const t = await chrome.tabs.get(params.tabId).catch(() => null);
+      if (t && !t.active) {
+        if (params.autoFocus === false) {
+          throw new Error('TAB_NOT_ACTIVE: 目标标签页未激活，keys 无法向后台页发送真实按键，请先 activate tab');
+        }
+        return await withWindowFocusLock(params.tabId, runKeys, {
+          restoreFocus: params.restoreFocus !== false,
+          timeoutMs: 15000,
+        });
       }
-      return { sent: list.length };
+      return await runKeys();
     }
 
     case 'scroll': {

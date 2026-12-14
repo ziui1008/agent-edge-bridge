@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.1）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -18,6 +18,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   statSync,
@@ -45,8 +46,10 @@ const LOG_FILE = argOf('--log', '');
 const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG_BYTES || 1024 * 1024));
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
+const ALLOW_QUERY_TOKEN = hasFlag('--allow-query-token') || process.env.BRIDGE_ALLOW_QUERY_TOKEN === '1';
 const COMPAT_V1_NO_AUTH =
   hasFlag('--compat-v1-no-auth') ||
+  hasFlag('--legacy-open') ||
   process.env.BRIDGE_COMPAT_V1_NO_AUTH === '1' ||
   String(process.env.BRIDGE_AUTH_MODE || '').trim().toLowerCase() === 'none';
 const EXPLICIT_ENV_TOKEN = String(process.env.BRIDGE_TOKEN || '').trim();
@@ -57,6 +60,28 @@ const STRICT_AUTH_REQUESTED =
   !!EXPLICIT_ENV_TOKEN;
 const AUTH_MODE = COMPAT_V1_NO_AUTH ? 'none' : STRICT_AUTH_REQUESTED ? 'strict' : 'dual';
 const TOKEN_FILE_ARG = argOf('--token-file', getDefaultTokenPath());
+const ALLOWED_EXT_IDS = (() => {
+  const out = new Set();
+  const addList = (raw) => {
+    for (const part of String(raw || '').split(',')) {
+      const id = part.trim().toLowerCase();
+      if (/^[a-p]{32}$/.test(id)) out.add(id);
+    }
+  };
+  addList(argOf('--allow-ext', ''));
+  addList(process.env.BRIDGE_ALLOWED_EXTENSIONS || '');
+  const allowFile = argOf('--allow-ext-file', join(dirname(TOKEN_FILE_ARG), 'allowed-extensions.json'));
+  try {
+    if (allowFile && existsSync(allowFile)) {
+      const parsed = JSON.parse(readFileSync(allowFile, 'utf8'));
+      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.allowedIds) ? parsed.allowedIds : [];
+      for (const item of arr) addList(item);
+    }
+  } catch {
+    /* ignore malformed optional whitelist */
+  }
+  return out;
+})();
 let AUTH_TOKEN = '';
 let TOKEN_SOURCE = 'none';
 let TOKEN_FILE_PATH = null;
@@ -71,7 +96,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.0';
+const VERSION = '2.2.1';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -157,28 +182,57 @@ if (!NO_PID) {
 
 /* -------------------------------------------------------------- 安全校验 */
 
+const LOCAL_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/;
+const STRICT_EXT_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/([a-p]{32})$/i;
+const TEST_EXT_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/([a-z0-9_-]{1,64})$/i;
+
 function isLocalHostHeader(hostHeader) {
-  if (!hostHeader) return true;
+  if (!hostHeader) return false;
   const raw = String(hostHeader).trim().toLowerCase();
-  let hostname = raw;
-  if (raw.startsWith('[')) {
-    const end = raw.indexOf(']');
-    hostname = end >= 0 ? raw.slice(0, end + 1) : raw;
-  } else {
-    const colon = raw.lastIndexOf(':');
-    if (colon >= 0) hostname = raw.slice(0, colon);
+  const m = LOCAL_HOST_RE.exec(raw);
+  if (!m) return false;
+  if (m[1]) {
+    const port = Number(m[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
   }
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  try {
+    const u = new URL(`http://${raw}`);
+    return (
+      u.username === '' &&
+      u.password === '' &&
+      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extractExtensionId(origin) {
+  if (typeof origin !== 'string') return '';
+  const m = STRICT_EXT_ORIGIN_RE.exec(origin.trim());
+  return m ? m[1].toLowerCase() : '';
 }
 
 function isAllowedExtensionOrigin(origin) {
-  return typeof origin === 'string' && /^(chrome-extension|extension):\/\//i.test(origin);
+  if (typeof origin !== 'string') return false;
+  const trimmed = origin.trim();
+  const extId = extractExtensionId(trimmed);
+  if (extId) {
+    if (ALLOWED_EXT_IDS.size > 0) return ALLOWED_EXT_IDS.has(extId);
+    return true;
+  }
+  if (ALLOW_TEST_ORIGIN && TEST_EXT_ORIGIN_RE.test(trimmed)) {
+    return true;
+  }
+  return false;
 }
 
 function extractTokenFromReq(req, reqUrl) {
   const auth = String(req.headers.authorization || '').trim();
   if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, '').trim();
-  if (reqUrl) {
+  const hdrTok = String(req.headers['x-bridge-token'] || '').trim();
+  if (hdrTok) return hdrTok;
+  if (ALLOW_QUERY_TOKEN && reqUrl) {
     const q = reqUrl.searchParams.get('token');
     if (q != null && q !== '') return String(q).trim();
   }
@@ -188,12 +242,9 @@ function extractTokenFromReq(req, reqUrl) {
 function checkTokenFromReq(req, reqUrl, apiVersion = 'v1') {
   if (AUTH_MODE === 'none' || !AUTH_TOKEN) return true;
   const provided = extractTokenFromReq(req, reqUrl);
-  if (apiVersion === 'v2' || AUTH_MODE === 'strict') {
-    return timingSafeTokenEqual(provided, AUTH_TOKEN);
-  }
-  // dual 模式下 v1 端点默认放行无令牌旧脚本以保障平滑过渡；若携带了错误令牌仍严格拒绝
-  if (provided) return timingSafeTokenEqual(provided, AUTH_TOKEN);
-  return true;
+  // HTTP 端点无论 v1 还是 v2 默认均强制 Bearer / X-Bridge-Token 鉴权（仅显式 --compat-v1-no-auth 放行匿名）
+  void apiVersion;
+  return timingSafeTokenEqual(provided, AUTH_TOKEN);
 }
 
 /* ------------------------------------------------------- 多端注册与状态 */
@@ -504,20 +555,33 @@ const ws = createWsServer({
     if ((HOST === '127.0.0.1' || HOST === 'localhost') && !isLocalHostHeader(req.headers.host)) {
       return false;
     }
+    let wsAuthed = AUTH_MODE === 'none' || !AUTH_TOKEN;
     if (AUTH_MODE !== 'none' && AUTH_TOKEN) {
       let provided = '';
-      try {
-        const reqUrl = new URL(req.url || '/', `http://${HOST}:${WS_PORT}`);
-        provided = String(reqUrl.searchParams.get('token') || '').trim();
-      } catch {
-        return false;
+      const auth = String(req.headers.authorization || '').trim();
+      if (/^bearer\s+/i.test(auth)) {
+        provided = auth.replace(/^bearer\s+/i, '').trim();
+      } else if (req.headers['x-bridge-token']) {
+        provided = String(req.headers['x-bridge-token']).trim();
+      } else {
+        try {
+          const reqUrl = new URL(req.url || '/', `http://${HOST}:${WS_PORT}`);
+          provided = String(reqUrl.searchParams.get('token') || '').trim();
+        } catch {
+          return false;
+        }
       }
       if (AUTH_MODE === 'strict') {
         if (!timingSafeTokenEqual(provided, AUTH_TOKEN)) return false;
-      } else if (provided && !timingSafeTokenEqual(provided, AUTH_TOKEN)) {
-        return false;
+        wsAuthed = true;
+      } else if (provided) {
+        if (!timingSafeTokenEqual(provided, AUTH_TOKEN)) return false;
+        wsAuthed = true;
       }
     }
+    req._wsAuthed = wsAuthed;
+    req._wsOrigin = typeof origin === 'string' ? origin.trim().toLowerCase() : '';
+    req._wsClientIdHeader = String(req.headers['x-bridge-client-id'] || '').trim();
     if (isAllowedExtensionOrigin(origin)) return true;
     return ALLOW_TEST_ORIGIN && !origin;
   },
@@ -528,6 +592,10 @@ const ws = createWsServer({
       info: { connectedAt: now },
       clientId: null,
       browser: 'unknown',
+      origin: req._wsOrigin || String(req.headers.origin || '').trim().toLowerCase(),
+      extId: extractExtensionId(req._wsOrigin || String(req.headers.origin || '')),
+      wsAuthed: !!req._wsAuthed,
+      expectedClientIdHeader: req._wsClientIdHeader || '',
       connectedAt: now,
       lastSeen: now,
       standbyLogged: false,
@@ -556,31 +624,62 @@ const ws = createWsServer({
       }
 
       if (msg.type === 'hello') {
-        entry.info = { ...entry.info, ...msg, connectedAt: entry.connectedAt };
-        entry.clientId = msg.clientId || null;
-        entry.browser = detectBrowserFromUa(msg.ua);
+        const claimedClientId = msg.clientId ? String(msg.clientId).trim() : null;
+        if (entry.expectedClientIdHeader && claimedClientId && entry.expectedClientIdHeader !== claimedClientId) {
+          log(`SECURITY: rejected hello with mismatched x-bridge-client-id (${entry.expectedClientIdHeader} vs ${claimedClientId})`);
+          clearEntryPingTimer(entry);
+          clients.delete(conn);
+          if (primary && primary.conn === conn) primary = pickPrimary();
+          try {
+            if (typeof conn.terminate === 'function') conn.terminate();
+            else conn.close();
+          } catch {}
+          return;
+        }
 
-        // 同一 clientId 的 Service Worker 重连时，先无缝继承主身份再关掉旧连接，防止误晋升备机
-        if (entry.clientId) {
-          for (const [oldConn, oldEntry] of [...clients.entries()]) {
-            if (oldConn !== conn && oldEntry.clientId === entry.clientId) {
-              const wasPrimary = primary && primary.conn === oldConn;
-              clearEntryPingTimer(oldEntry);
-              clients.delete(oldConn);
-              if (wasPrimary) primary = entry;
-              failPendingForConn(oldConn, '扩展已重连替换旧连接');
+        // 同一 clientId 重连校验：仅允许同扩展 Origin（SW 重启）或已通过 WS token 鉴权的连接替换旧连接，杜绝跨 Origin 冒用顶替
+        if (claimedClientId) {
+          const conflicting = [...clients.entries()].filter(([oldConn, oldEntry]) => oldConn !== conn && oldEntry.clientId === claimedClientId);
+          for (const [, oldEntry] of conflicting) {
+            const sameOrigin = !!entry.origin && entry.origin === oldEntry.origin;
+            const allowReplace = sameOrigin || entry.wsAuthed || (ALLOW_TEST_ORIGIN && !entry.origin && !oldEntry.origin);
+            if (!allowReplace) {
+              log(
+                `SECURITY: rejected clientId hijacking attempt for [${claimedClientId}] from origin=${entry.origin || '(none)'} (held by origin=${oldEntry.origin || '(none)'})`,
+              );
+              clearEntryPingTimer(entry);
+              clients.delete(conn);
+              if (primary && primary.conn === conn) primary = pickPrimary();
               try {
-                if (typeof oldConn.terminate === 'function') oldConn.terminate();
-                else oldConn.close();
-              } catch {
-                /* ignore */
-              }
+                if (typeof conn.terminate === 'function') conn.terminate();
+                else conn.close();
+              } catch {}
+              return;
+            }
+          }
+          for (const [oldConn, oldEntry] of conflicting) {
+            const wasPrimary = primary && primary.conn === oldConn;
+            clearEntryPingTimer(oldEntry);
+            clients.delete(oldConn);
+            if (wasPrimary) primary = entry;
+            failPendingForConn(oldConn, '扩展已重连替换旧连接');
+            try {
+              if (typeof oldConn.terminate === 'function') oldConn.terminate();
+              else oldConn.close();
+            } catch {
+              /* ignore */
             }
           }
         }
 
+        entry.info = { ...entry.info, ...msg, connectedAt: entry.connectedAt };
+        entry.clientId = claimedClientId;
+        entry.browser = detectBrowserFromUa(msg.ua);
+
         const curPrimary = pickPrimary();
+        const canPromoteOverPrimary = entry.wsAuthed || !curPrimary?.wsAuthed;
         if (
+          canPromoteOverPrimary &&
           PREFER_BROWSER &&
           PREFER_BROWSER !== 'none' &&
           entry.browser === PREFER_BROWSER &&
@@ -746,9 +845,10 @@ function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
 }
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = '') {
     super(message);
     this.status = status;
+    if (code) this.code = code;
   }
 }
 
@@ -1309,6 +1409,30 @@ function assertTabAccess(tabId, agentId, method, params, clientId = '') {
 }
 
 async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitConnectMs = 0, clientId = '', browser = '', agentId = '' } = {}) {
+  if (method === 'download.start') {
+    const rawUrl = String(params.url || '').trim();
+    if (!rawUrl) {
+      throw new HttpError(400, 'download.start 需要提供 url', 'BAD_REQUEST');
+    }
+    let schemeOk = false;
+    if (/^(?:blob|data):/i.test(rawUrl)) {
+      schemeOk = true;
+    } else {
+      try {
+        const parsed = new URL(rawUrl);
+        schemeOk = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      } catch {
+        schemeOk = false;
+      }
+    }
+    if (!schemeOk) {
+      throw new HttpError(
+        400,
+        `download.start 不支持该 URL 协议（仅允许 http/https/blob/data）: ${rawUrl.slice(0, 80)}`,
+        'UNSUPPORTED_URL_SCHEME',
+      );
+    }
+  }
   const targetSpec = { clientId, browser };
   if (method === 'tab.leases') {
     const now = Date.now();
@@ -1985,6 +2109,7 @@ function buildHealthPayload() {
     version: VERSION,
     apiVersions: ['v1', 'v2'],
     authMode: AUTH_MODE,
+    ...(AUTH_MODE === 'none' ? { legacyNoAuth: true } : {}),
     tokenEnabled: !!AUTH_TOKEN,
     tokenSource: TOKEN_SOURCE,
     wsPort: WS_PORT,
@@ -2076,11 +2201,18 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       if (isV2 && !checkTokenFromReq(req, url, 'v2')) {
         return v2Err(res, 401, requestId, 'unauthorized: Bearer token required for /v2/*', 'UNAUTHORIZED');
       }
-      if (!isV2 && AUTH_MODE === 'strict' && !checkTokenFromReq(req, url, 'v2')) {
+      if (!isV2 && AUTH_MODE !== 'none' && AUTH_TOKEN && !checkTokenFromReq(req, url, 'v1')) {
         return json(
           res,
           200,
-          { ok: true, name: 'agent-edge-bridge', version: VERSION, authMode: 'strict', authRequired: true },
+          {
+            ok: true,
+            name: 'agent-edge-bridge',
+            version: VERSION,
+            authMode: AUTH_MODE,
+            authRequired: true,
+            extensionConnected: !!pickPrimary(),
+          },
           true,
           v1Headers,
         );
@@ -2322,15 +2454,32 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
     return isV2 ? v2Err(res, 404, requestId, 'not found', 'NOT_FOUND') : json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     if (res.headersSent || res.writableEnded || res.destroyed) return;
-    const code = e instanceof HttpError ? e.status : 500;
-    if (isV2) return v2Err(res, code, requestId, e);
+    const msg = String((e && e.message) || e);
+    let code = e instanceof HttpError ? e.status : 500;
+    let errCode = e?.code || '';
+    if (!(e instanceof HttpError)) {
+      if (/^INVALID_PATTERN\b/i.test(msg)) {
+        code = 400;
+        errCode = 'INVALID_PATTERN';
+      } else if (/^UNSUPPORTED_URL_SCHEME\b/i.test(msg)) {
+        code = 400;
+        errCode = 'UNSUPPORTED_URL_SCHEME';
+      } else if (/^NOT_VISIBLE\b/i.test(msg)) {
+        code = 400;
+        errCode = 'NOT_VISIBLE';
+      }
+    }
+    if (isV2) {
+      const wrapped = errCode && !e?.code ? new HttpError(code, msg, errCode) : e;
+      return v2Err(res, code, requestId, wrapped);
+    }
     return json(
       res,
       code,
       {
         ok: false,
-        error: String((e && e.message) || e),
-        ...(e?.code ? { code: e.code } : {}),
+        error: msg,
+        ...(errCode ? { code: errCode } : {}),
         ...(e?.details ? { details: e.details } : {}),
       },
       false,

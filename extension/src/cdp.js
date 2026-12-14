@@ -10,9 +10,10 @@ import {
   mockState,
   consoleState,
   dialogState,
+  dialogWaiters,
   clearTabState,
 } from './state.js';
-import { safeMatches, utf8ToBase64 } from './utils.js';
+import { safeMatches, compileUrlPattern, utf8ToBase64 } from './utils.js';
 
 export const CDP_METHODS = new Set([
   'tab.attach',
@@ -259,6 +260,16 @@ export function registerDebuggerListeners() {
         ds.pending = info;
         ds.history.push(info);
         if (ds.history.length > 50) ds.history.shift();
+        const waiters = dialogWaiters.get(tabId);
+        if (waiters && waiters.size) {
+          for (const notify of [...waiters]) {
+            try {
+              notify(info);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
         if (ds.autoMode === 'accept' || ds.autoMode === 'dismiss') {
           const accept = ds.autoMode === 'accept';
           chrome.debugger
@@ -289,7 +300,8 @@ export function registerDebuggerListeners() {
           if (ms && ms.enabled && Array.isArray(ms.rules)) {
             for (const rule of ms.rules) {
               if (rule.method && rule.method !== reqMethod) continue;
-              if (!safeMatches(reqUrl, rule.urlPattern)) continue;
+              const hit = rule.compiledRe ? rule.compiledRe.test(reqUrl) : safeMatches(reqUrl, rule.urlPattern);
+              if (!hit) continue;
               matched = rule;
               break;
             }
@@ -498,7 +510,8 @@ export async function handleCdpRpc(method, params) {
 
     case 'mock.add': {
       const urlPattern = String(params.urlPattern || params.pattern || '').trim();
-      if (!urlPattern) throw new Error('mock.add 需要提供 urlPattern');
+      if (!urlPattern) throw new Error('INVALID_PATTERN: mock.add 需要提供 urlPattern');
+      const compiled = compileUrlPattern(urlPattern, params.patternType || 'auto');
       await ensureDomain(params.tabId, 'Fetch', { patterns: [{ urlPattern: '*' }] });
       let ms = mockState.get(params.tabId);
       if (!ms) {
@@ -537,6 +550,8 @@ export async function handleCdpRpc(method, params) {
       const rule = {
         id: `m${ms.nextRuleId++}`,
         urlPattern,
+        patternType: compiled.patternType,
+        compiledRe: compiled.regex,
         method: params.method ? String(params.method).toUpperCase() : '',
         action,
         status: Number(params.status || 200),
@@ -557,6 +572,7 @@ export async function handleCdpRpc(method, params) {
         rule: {
           id: rule.id,
           urlPattern: rule.urlPattern,
+          patternType: rule.patternType,
           method: rule.method || '*',
           action: rule.action,
           status: rule.action === 'fulfill' ? rule.status : undefined,
@@ -577,11 +593,13 @@ export async function handleCdpRpc(method, params) {
         rules: ms.rules.map((r) => ({
           id: r.id,
           urlPattern: r.urlPattern,
+          patternType: r.patternType || 'regex',
           method: r.method || '*',
           action: r.action,
           status: r.action === 'fulfill' ? r.status : undefined,
           errorReason: r.action === 'fail' ? r.errorReason : undefined,
           hits: r.hits || 0,
+          ...(r.hits ? {} : { neverMatched: true }),
         })),
       };
     }

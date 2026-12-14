@@ -2797,11 +2797,13 @@ export function pageEnsureScrollFunc(x, y) {
   let curX = x;
   let curY = y;
   if (curY < 0 || curY >= vh || curX < 0 || curX >= vw) {
-    const targetTop = Math.max(0, window.scrollY + curY - Math.round(vh / 2));
-    const targetLeft = Math.max(0, window.scrollX + curX - Math.round(vw / 2));
-    const dx = targetLeft - window.scrollX;
-    const dy = targetTop - window.scrollY;
+    const prevX = window.scrollX;
+    const prevY = window.scrollY;
+    const targetTop = Math.max(0, prevY + curY - Math.round(vh / 2));
+    const targetLeft = Math.max(0, prevX + curX - Math.round(vw / 2));
     window.scrollTo(targetLeft, targetTop);
+    const dx = window.scrollX - prevX;
+    const dy = window.scrollY - prevY;
     curX -= dx;
     curY -= dy;
   }

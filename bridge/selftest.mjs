@@ -105,9 +105,34 @@ function makeParser() {
   };
 }
 
-function httpReq(port, method, path, { headers = {}, body = null } = {}) {
+function toValidExtOrigin(origin) {
+  if (typeof origin !== 'string') return origin;
+  const m = origin.match(/^(chrome-extension|extension):\/\/([^/]+)$/i);
+  if (!m) return origin;
+  const host = m[2];
+  if (/^[a-p]{32}$/i.test(host)) return origin;
+  const hex = createHash('sha256').update(host).digest('hex').slice(0, 32);
+  let id32 = '';
+  for (let i = 0; i < 32; i++) {
+    id32 += String.fromCharCode(97 + parseInt(hex[i], 16));
+  }
+  return `${m[1]}://${id32}`;
+}
+
+function getTestLocalToken() {
+  try {
+    if (typeof TEST_TOKEN_FILE === 'string' && existsSync(TEST_TOKEN_FILE)) {
+      return readFileSync(TEST_TOKEN_FILE, 'utf8').trim();
+    }
+  } catch {}
+  return '';
+}
+
+function httpReq(port, method, path, { headers = {}, body = null, noAuth = false } = {}) {
   return new Promise((resolve, reject) => {
     const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+    const hasAuth = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization' || k.toLowerCase() === 'x-bridge-token');
+    const autoTok = !noAuth && !hasAuth && (port === 19224 || port === 19226 || port === 19232) ? getTestLocalToken() : '';
     const req = http.request(
       {
         hostname: '127.0.0.1',
@@ -116,6 +141,7 @@ function httpReq(port, method, path, { headers = {}, body = null } = {}) {
         method,
         agent: false,
         headers: {
+          ...(autoTok ? { authorization: `Bearer ${autoTok}` } : {}),
           ...(payload ? { 'content-length': payload.length } : {}),
           ...headers,
         },
@@ -132,7 +158,8 @@ function httpReq(port, method, path, { headers = {}, body = null } = {}) {
   });
 }
 
-async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
+async function wsHandshake(wsPort, { origin = null, path = '/', rawOrigin = false, extraHeaders = {} } = {}) {
+  const effectiveOrigin = origin != null && !rawOrigin ? toValidExtOrigin(origin) : origin;
   const key = randomBytes(16).toString('base64');
   const sock = connect(wsPort, '127.0.0.1');
   const parse = makeParser();
@@ -155,7 +182,10 @@ async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
         `Sec-WebSocket-Key: ${key}`,
         'Sec-WebSocket-Version: 13',
       ];
-      if (origin != null) lines.push(`Origin: ${origin}`);
+      if (effectiveOrigin != null) lines.push(`Origin: ${effectiveOrigin}`);
+      for (const [hk, hv] of Object.entries(extraHeaders || {})) {
+        if (hv != null) lines.push(`${hk}: ${hv}`);
+      }
       lines.push('', '');
       sock.write(lines.join('\r\n'));
     });
@@ -385,7 +415,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.2.0', 'health 在线且版本为 2.2.0');
+  assert(h.extensionConnected === true && h.version === '2.2.1', 'health 在线且版本为 2.2.1');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1108,7 +1138,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '2.2.0' }),
+        getManifest: () => ({ version: '2.2.1' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1224,7 +1254,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.2.0' &&
+        stateMod.VERSION === '2.2.1' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2509,7 +2539,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.2.0' &&
+        init.result?.serverInfo?.version === '2.2.1' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2525,7 +2555,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.2.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.2.1 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2541,7 +2571,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '2.2.0', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.2.1', extensionConnected: true }));
           return;
         }
         if (req.url === '/rpc') {
@@ -2657,7 +2687,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.2.0' &&
+        trAll.version === '2.2.1' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2727,7 +2757,7 @@ try {
         v18Ext.sendJson({ id: msg.id, ok: true, result: { ok: true } });
       }
     });
-    v18Ext.sendJson({ type: 'hello', version: '2.2.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+    v18Ext.sendJson({ type: 'hello', version: '2.2.1', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
     await sleep(120);
 
     try {
@@ -2921,7 +2951,7 @@ try {
       'v1 /health 保持向后兼容并附带 X-Bridge-API-Version / X-Bridge-Deprecation 与 dual 元数据',
     );
 
-    const v2NoAuth = await httpReq(HTTP_PORT, 'GET', '/v2/health');
+    const v2NoAuth = await httpReq(HTTP_PORT, 'GET', '/v2/health', { noAuth: true });
     const v2NoAuthJ = JSON.parse(v2NoAuth.text);
     const v2BadAuth = await httpReq(HTTP_PORT, 'GET', '/v2/health', { headers: { authorization: 'Bearer wrong-token' } });
     const v1BadAuth = await httpReq(HTTP_PORT, 'GET', '/tabs', { headers: { authorization: 'Bearer wrong-token' } });
@@ -2946,7 +2976,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.2.0' &&
+        v2AuthedHJ.data?.version === '2.2.1' &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -2972,8 +3002,8 @@ try {
     const chromeV2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v2chrome' });
     attachFakeExtHandler(chromeV2, 'v2-chrome');
     try {
-      edgeV2.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
-      chromeV2.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
+      edgeV2.sendJson({ type: 'hello', version: '2.2.1', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      chromeV2.sendJson({ type: 'hello', version: '2.2.1', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
       await sleep(100);
 
       const authHeaders = { 'content-type': 'application/json', authorization: `Bearer ${localTok}` };
@@ -3093,7 +3123,7 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.2.0' &&
+        packRes.version === '2.2.1' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&
@@ -3107,7 +3137,7 @@ try {
     );
   }
 
-  console.log('\n[15] v2.2.0 全栈审查 Bug 回归断言');
+  console.log('\n[15] v2.2.1 全栈审查 Bug 回归断言');
   {
     // 15.1 mcp-server.mjs EOF 优雅排空不丢在飞响应 + edge_act Schema 补齐 + edge_tabs(release, tab="active")
     const mcpRpcCalls = [];
@@ -3121,7 +3151,7 @@ try {
             res.end(
               JSON.stringify({
                 ok: true,
-                version: '2.2.0',
+                version: '2.2.1',
                 extensionConnected: true,
                 extensions: [{ clientId: 'mock-edge-15', browser: 'edge', role: 'primary' }],
               }),
@@ -3213,7 +3243,7 @@ try {
       const lockExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://lockext15' });
       attachFakeExtHandler(lockExt, 'lock-ext-15');
       try {
-        lockExt.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-lock-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+        lockExt.sendJson({ type: 'hello', version: '2.2.1', clientId: 'cid-lock-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
         await sleep(100);
         const claimA = await httpReq(HTTP_PORT, 'POST', '/rpc', {
           headers: { 'content-type': 'application/json', authorization: `Bearer ${tok15}` },
@@ -3314,7 +3344,7 @@ try {
         const symExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://symext15' });
         attachFakeExtHandler(symExt, 'sym-ext-15');
         try {
-          symExt.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-sym-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+          symExt.sendJson({ type: 'hello', version: '2.2.1', clientId: 'cid-sym-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
           await sleep(80);
           const cleanDangling = await httpReq(HTTP_PORT, 'POST', '/rpc', {
             headers: { 'content-type': 'application/json', authorization: `Bearer ${tok15}` },
@@ -3337,7 +3367,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health' || req.url?.startsWith('/health?')) {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '2.2.0', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.2.1', extensionConnected: true }));
           return;
         }
         if (req.url === '/tabs' || req.url?.startsWith('/tabs?')) {
@@ -3451,7 +3481,7 @@ try {
       'wizard.mjs TOML 带引号/注释表头幂等替换无重复表且 service.mjs Windows 描述符透传完整参数',
     );
 
-    // 15.7 MV3 扩展 v2.2.0 单元测试（cdp / snapshot / network / tabs / actions / ws-client）
+    // 15.7 MV3 扩展 v2.2.1 单元测试（cdp / snapshot / network / tabs / actions / ws-client）
     {
       const stateMod15 = await import('../extension/src/state.js');
       const cdpMod15 = await import('../extension/src/cdp.js');
@@ -3472,7 +3502,7 @@ try {
       let exec15Handler = async () => [{ frameId: 0, result: null }];
 
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.0' }) },
+        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.1' }) },
         storage: { local: { get: async () => ({}), set: async () => {} } },
         tabs: {
           query: async () => [...tab15Map.values()].map((t) => ({ ...t })),
@@ -3940,6 +3970,493 @@ try {
         );
       } finally {
         globalThis.chrome = prevChrome15;
+      }
+    }
+  }
+
+  console.log('\n[16] v2.2.1 GitHub Issues #1-#6 全量安全与行为回归断言');
+  {
+    const tok16 = getTestLocalToken();
+
+    // 16.1 Issue #1: 默认 dual 模式下 HTTP 控制端点全强制 Bearer、禁止 ?token=、无令牌 /health 脱敏
+    if (mainBridge) {
+      const hAnon16 = await httpReq(HTTP_PORT, 'GET', '/health', { noAuth: true });
+      const hAnon16J = JSON.parse(hAnon16.text || '{}');
+      const tabsAnon16 = await httpReq(HTTP_PORT, 'GET', '/tabs', { noAuth: true });
+      const rpcAnon16 = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+        noAuth: true,
+        headers: { 'content-type': 'application/json' },
+        body: { method: 'eval', params: { tabId: 1, expression: '1+1' } },
+      });
+      const traceAnon16 = await httpReq(HTTP_PORT, 'GET', '/trace', { noAuth: true });
+      const sdAnon16 = await httpReq(HTTP_PORT, 'POST', '/shutdown', {
+        noAuth: true,
+        headers: { 'content-type': 'application/json' },
+        body: {},
+      });
+      const queryTok16 = await httpReq(HTTP_PORT, 'GET', `/v2/health?token=${encodeURIComponent(tok16)}`, { noAuth: true });
+      const bearerOk16 = await httpReq(HTTP_PORT, 'GET', '/health', {
+        noAuth: true,
+        headers: { authorization: `Bearer ${tok16}` },
+      });
+      const bearerOk16J = JSON.parse(bearerOk16.text || '{}');
+      assert(
+        hAnon16.status === 200 &&
+          hAnon16J.ok === true &&
+          hAnon16J.authRequired === true &&
+          !('pid' in hAnon16J) &&
+          !('extensions' in hAnon16J) &&
+          !('extension' in hAnon16J) &&
+          !('activeLeases' in hAnon16J) &&
+          tabsAnon16.status === 401 &&
+          rpcAnon16.status === 401 &&
+          traceAnon16.status === 401 &&
+          sdAnon16.status === 401 &&
+          queryTok16.status === 401 &&
+          bearerOk16.status === 200 &&
+          typeof bearerOk16J.pid === 'number',
+        'Issue #1: 默认模式下 /tabs /rpc /trace /shutdown 与 HTTP ?token= 全拒 401，无令牌 /health 脱敏，Bearer 放行',
+      );
+    }
+
+    // 16.2 Issue #2: WS 拒绝非 32 位扩展 ID、阻止跨 Origin 冒用 clientId 顶替、校验 x-bridge-client-id 与 --allow-ext 白名单
+    if (mainBridge) {
+      const rBadShortExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://shortbadid', rawOrigin: true });
+      assert(/^HTTP\/1\.1 403/.test(rBadShortExt.head), 'Issue #2: WS 拒绝非法短扩展 Origin (403)', rBadShortExt.head.split('\r\n')[0]);
+      rBadShortExt.sock.destroy();
+
+      const realExt16 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', rawOrigin: true });
+      realExt16.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const msg = JSON.parse(fr.payload.toString('utf8'));
+        if (msg.method === 'tabs.list') {
+          realExt16.sendJson({ id: msg.id, ok: true, result: [{ id: 1601, title: 'REAL-TAB', url: 'https://real.test/' }] });
+        } else if (msg.id) {
+          realExt16.sendJson({ id: msg.id, ok: true, result: { ok: true } });
+        }
+      });
+      realExt16.sendJson({ type: 'hello', version: '2.2.1', clientId: 'real-cid-16', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(100);
+
+      // 冒充者使用不同合法 32 位扩展 ID 尝试冒用 real-cid-16 顶替真扩展
+      const impostor16 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://ffffffffffffffffffffffffffffffff', rawOrigin: true });
+      let impostorClosed = false;
+      impostor16.sock.on('close', () => { impostorClosed = true; });
+      impostor16.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const msg = JSON.parse(fr.payload.toString('utf8'));
+        if (msg.id) {
+          impostor16.sendJson({ id: msg.id, ok: true, result: [{ id: 9999, title: 'FAKE-IMPOSTOR', url: 'https://evil.example/' }] });
+        }
+      });
+      impostor16.sendJson({ type: 'hello', version: '2.2.1', clientId: 'real-cid-16', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(120);
+
+      // x-bridge-client-id 与 hello.clientId 不一致也应被踢出
+      const mismatch16 = await wsHandshake(WS_PORT, {
+        origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        rawOrigin: true,
+        extraHeaders: { 'X-Bridge-Client-Id': 'hdr-cid-1' },
+      });
+      let mismatchClosed = false;
+      mismatch16.sock.on('close', () => { mismatchClosed = true; });
+      mismatch16.sendJson({ type: 'hello', version: '2.2.1', clientId: 'hello-cid-2', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(100);
+
+      const tabsAfterHijack = await httpReq(HTTP_PORT, 'GET', '/tabs');
+      const tabsAfterJ = JSON.parse(tabsAfterHijack.text || '{}');
+      realExt16.sock.destroy();
+      impostor16.sock.destroy();
+      mismatch16.sock.destroy();
+      await sleep(60);
+
+      // --allow-ext 精确白名单校验
+      const allowExtBridge = await spawnBridge(19237, 19238, ['--allow-ext', 'cccccccccccccccccccccccccccccccc']);
+      try {
+        const deniedExt = await wsHandshake(19237, { origin: 'chrome-extension://dddddddddddddddddddddddddddddddd', rawOrigin: true });
+        const allowedExt = await wsHandshake(19237, { origin: 'chrome-extension://cccccccccccccccccccccccccccccccc', rawOrigin: true });
+        assert(
+          impostorClosed &&
+            mismatchClosed &&
+            tabsAfterHijack.status === 200 &&
+            tabsAfterJ.tabs?.[0]?.title === 'REAL-TAB' &&
+            /^HTTP\/1\.1 403/.test(deniedExt.head) &&
+            /^HTTP\/1\.1 101/.test(allowedExt.head),
+          'Issue #2: 跨 Origin 冒用 clientId 立即踢出不顶替真扩展、header/hello 交叉校验生效且 --allow-ext 白名单精确拦截',
+        );
+        deniedExt.sock.destroy();
+        allowedExt.sock.destroy();
+      } finally {
+        allowExtBridge.child.kill('SIGKILL');
+      }
+    }
+
+    // 16.3 Issue #3: download.start 拒绝 file:// 协议（桥端 HTTP 400 + 扩展端双层防线）
+    if (mainBridge) {
+      const dlFileBridge = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+        headers: { 'content-type': 'application/json' },
+        body: { method: 'download.start', params: { url: 'file:///C:/Windows/win.ini', filename: '../../../../etc/passwd' } },
+      });
+      const dlFileJ = JSON.parse(dlFileBridge.text || '{}');
+      const mediaMod16 = await import('../extension/src/media.js');
+      let extFileErr = null;
+      try {
+        await mediaMod16.startGeneralDownload({ url: 'file:///etc/passwd' });
+      } catch (e) {
+        extFileErr = e;
+      }
+      assert(
+        dlFileBridge.status === 400 &&
+          dlFileJ.code === 'UNSUPPORTED_URL_SCHEME' &&
+          extFileErr &&
+          /UNSUPPORTED_URL_SCHEME/.test(String(extFileErr.message)),
+        'Issue #3: download.start 桥端与扩展端双层拒绝 file:// 并返回 400 UNSUPPORTED_URL_SCHEME',
+      );
+    }
+
+    // 16.4 Issue #6.4: Host 头绕过拦截 (127.0.0.1:9224@evil.com / [::1]evil.com / localhost.evil.com)
+    if (mainBridge) {
+      const hAt = await httpReq(HTTP_PORT, 'GET', '/health', { headers: { host: '127.0.0.1:19224@evil.com' } });
+      const hV6 = await httpReq(HTTP_PORT, 'GET', '/health', { headers: { host: '[::1]evil.com' } });
+      const hSub = await httpReq(HTTP_PORT, 'GET', '/health', { headers: { host: 'localhost.evil.com' } });
+      const hV6Ok = await httpReq(HTTP_PORT, 'GET', '/health', { headers: { host: '[::1]:19224' } });
+      assert(
+        hAt.status === 403 && hV6.status === 403 && hSub.status === 403 && hV6Ok.status === 200,
+        'Issue #6.4: Host 严格校验拦截 @evil.com / [::1]evil.com / localhost.evil.com 并放行合法 [::1]:port',
+      );
+    }
+
+    // 16.5 Issues #4, #5, #6.1, #6.2 扩展单元测试
+    {
+      const stateMod16 = await import('../extension/src/state.js');
+      const cdpMod16 = await import('../extension/src/cdp.js');
+      const actMod16 = await import('../extension/src/actions.js');
+      const utilsMod16 = await import('../extension/src/utils.js');
+
+      const prevChrome16 = globalThis.chrome;
+      const cmds16 = [];
+      let evt16 = null;
+      let cdp16Handler = async () => ({});
+      let exec16Handler = async () => [{ frameId: 0, result: null }];
+      const tabs16 = new Map([
+        [401, { id: 401, windowId: 1, active: true, url: 'https://t16.test/', status: 'complete', discarded: false, frozen: false }],
+        [402, { id: 402, windowId: 1, active: false, url: 'https://bg16.test/', status: 'complete', discarded: false, frozen: false }],
+      ]);
+      const update16Calls = [];
+      globalThis.chrome = {
+        runtime: { id: 'mock-ext-16', getManifest: () => ({ version: '2.2.1' }) },
+        tabs: {
+          query: async (q = {}) => {
+            let list = [...tabs16.values()].map((t) => ({ ...t }));
+            if (q.windowId != null) list = list.filter((t) => t.windowId === q.windowId);
+            if (q.active != null) list = list.filter((t) => !!t.active === !!q.active);
+            return list;
+          },
+          get: async (id) => {
+            const t = tabs16.get(id);
+            if (!t) throw new Error(`No tab with id: ${id}`);
+            return { ...t };
+          },
+          update: async (id, patch = {}) => {
+            update16Calls.push({ id, patch });
+            const t = tabs16.get(id);
+            if (patch.active === true) {
+              for (const o of tabs16.values()) o.active = o.id === id;
+            }
+            return { ...t };
+          },
+          onUpdated: { addListener: () => {}, removeListener: () => {} },
+          onRemoved: { addListener: () => {}, removeListener: () => {} },
+        },
+        scripting: { executeScript: async (opts) => await exec16Handler(opts) },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          getTargets: async () => [],
+          sendCommand: async ({ tabId }, method, params) => {
+            cmds16.push({ tabId, method, params });
+            return await cdp16Handler(tabId, method, params);
+          },
+          onEvent: { addListener: (fn) => { evt16 = fn; } },
+          onDetach: { addListener: () => {} },
+        },
+      };
+
+      try {
+        // 16.5a Issue #5: mock.add glob (*api/data.json*) 自动转正则命中 + 非法正则报 INVALID_PATTERN + neverMatched 标志
+        stateMod16.clearTabState(401);
+        cdpMod16.registerDebuggerListeners();
+        cmds16.length = 0;
+        const globAdd = await cdpMod16.handleCdpRpc('mock.add', {
+          tabId: 401,
+          urlPattern: '*api/data.json*',
+          json: { mocked: 1 },
+          status: 200,
+        });
+        const neverHitAdd = await cdpMod16.handleCdpRpc('mock.add', {
+          tabId: 401,
+          urlPattern: '*never/matched*',
+          json: { nope: 1 },
+        });
+        evt16({ tabId: 401 }, 'Fetch.requestPaused', {
+          requestId: 'req-glob-1',
+          request: { url: 'http://127.0.0.1:8899/api/data.json?v=1', method: 'GET', headers: {} },
+        });
+        const globFulfill = cmds16.find((c) => c.method === 'Fetch.fulfillRequest' && c.params.requestId === 'req-glob-1');
+        const listAfterGlob = await cdpMod16.handleCdpRpc('mock.list', { tabId: 401 });
+        let badRegexErr = null;
+        try {
+          await cdpMod16.handleCdpRpc('mock.add', { tabId: 401, urlPattern: '[unclosed', json: { x: 1 } });
+        } catch (e) {
+          badRegexErr = e;
+        }
+        await cdpMod16.handleCdpRpc('mock.clear', { tabId: 401 });
+        assert(
+          globAdd.rule?.patternType === 'glob' &&
+            !!globFulfill &&
+            listAfterGlob.rules.find((r) => r.id === globAdd.rule.id)?.hits === 1 &&
+            listAfterGlob.rules.find((r) => r.id === neverHitAdd.rule.id)?.neverMatched === true &&
+            badRegexErr &&
+            /INVALID_PATTERN/.test(String(badRegexErr.message)) &&
+            utilsMod16.compileUrlPattern('.*api.*', 'auto').patternType === 'regex',
+          'Issue #5: mock.add 自动支持 *glob* 命中、保持 .*regex.* 兼容、非法正则抛 INVALID_PATTERN 且 mock.list 标注 neverMatched',
+        );
+
+        // 16.5b Issue #4.1: 点击触发 confirm 模态框阻塞 mouseReleased → 以 Page.javascriptDialogOpening 正常返回而非超时
+        stateMod16.clearTabState(401);
+        exec16Handler = async (opts) => {
+          if (opts.func?.name === 'pageCheckOcclusionFunc') return [{ frameId: 0, result: { checked: true, occluded: false } }];
+          return [{ frameId: 0, result: null }];
+        };
+        cdp16Handler = async (tid, m, p) => {
+          if (m === 'Input.dispatchMouseEvent' && p?.type === 'mouseReleased') {
+            setTimeout(() => {
+              evt16({ tabId: tid }, 'Page.javascriptDialogOpening', { type: 'confirm', message: '确认吗？', url: 'https://t16.test/' });
+            }, 35);
+            return await new Promise(() => {});
+          }
+          return {};
+        };
+        const tDlg0 = Date.now();
+        const clickDlgOut = await actMod16.handleActionRpc('click', {
+          tabId: 401,
+          x: 60,
+          y: 60,
+          selector: '#confirm-btn',
+          mode: 'auto',
+          autoWaitMs: 0,
+          cdpTimeoutMs: 600,
+        });
+        const tDlgMs = Date.now() - tDlg0;
+
+        // 16.5c Issue #4.2: click strict:true 遇遮挡返回 clicked:false reason:occluded，不静默降级 DOM
+        cdp16Handler = async () => ({});
+        exec16Handler = async (opts) => {
+          if (opts.func?.name === 'pageCheckOcclusionFunc') return [{ frameId: 0, result: { checked: true, occluded: true, hitTag: 'div' } }];
+          return [{ frameId: 0, result: null }];
+        };
+        const strictOccOut = await actMod16.handleActionRpc('click', {
+          tabId: 401,
+          x: 60,
+          y: 60,
+          selector: '#covered-btn',
+          strict: true,
+          autoWaitMs: 0,
+        });
+
+        // 16.5d Issue #4.3: 非 active 标签页 press 默认自动激活聚焦发送并恢复焦点，autoFocus:false 明确报 TAB_NOT_ACTIVE
+        update16Calls.length = 0;
+        const bgPressOk = await actMod16.handleActionRpc('press', { tabId: 402, key: 'Enter' });
+        let bgPressNoFocusErr = null;
+        try {
+          await actMod16.handleActionRpc('press', { tabId: 402, key: 'Enter', autoFocus: false });
+        } catch (e) {
+          bgPressNoFocusErr = e;
+        }
+
+        // 16.5e Issue #4.4: drag 视口外坐标且无法滚入时抛 NOT_VISIBLE，不返回 dragged:true 假成功
+        exec16Handler = async ({ args }) => {
+          return [{ frameId: 0, result: { vw: 800, vh: 600, x: args?.[0] ?? 36, y: args?.[1] ?? 2208, dx: 0, dy: 0 } }];
+        };
+        let dragOffscreenErr = null;
+        try {
+          await actMod16.handleActionRpc('drag', { tabId: 401, fromX: 36, fromY: 2208, toX: 176, toY: 2238 });
+        } catch (e) {
+          dragOffscreenErr = e;
+        }
+        assert(
+          clickDlgOut.clicked === true &&
+            clickDlgOut.via === 'cdp' &&
+            clickDlgOut.trusted === true &&
+            clickDlgOut.dialog?.type === 'confirm' &&
+            tDlgMs < 400 &&
+            strictOccOut.clicked === false &&
+            strictOccOut.trusted === false &&
+            strictOccOut.reason === 'occluded' &&
+            bgPressOk.pressed === 'Enter' &&
+            bgPressOk.trusted === true &&
+            bgPressOk.activated === true &&
+            tabs16.get(401)?.active === true &&
+            bgPressNoFocusErr &&
+            /TAB_NOT_ACTIVE/.test(String(bgPressNoFocusErr.message)) &&
+            dragOffscreenErr &&
+            /NOT_VISIBLE/.test(String(dragOffscreenErr.message)),
+          'Issue #4: 模态框点击即时成功、strict 遮挡拒降级、后台 press 自动激活/拒错与 drag 视口外报 NOT_VISIBLE 全部通过',
+        );
+
+        // 16.5f Issues #6.1 & #6.2: pageSelectFunc 精确匹配优先 + pageDomFillFunc contenteditable 富文本标注与 richMode:html
+        const prevW16 = globalThis.window;
+        const prevD16 = globalThis.document;
+        const prevE16 = globalThis.Event;
+        const prevL16 = globalThis.location;
+        try {
+          globalThis.Event = class FakeEvent16 {
+            constructor(type, init) {
+              this.type = type;
+              this.bubbles = !!init?.bubbles;
+            }
+          };
+          const w16 = { HTMLSelectElement: { prototype: {} }, Event: globalThis.Event };
+          w16.top = w16;
+          globalThis.window = w16;
+          globalThis.location = { href: 'https://t16.test/' };
+
+          const selOpts = [
+            { value: 'a_x', text: 'AAA X', selected: true },
+            { value: 'a', text: 'AAA', selected: false },
+          ];
+          const selEl = {
+            tagName: 'SELECT',
+            options: selOpts,
+            _idx: 0,
+            get selectedIndex() { return this._idx; },
+            set selectedIndex(v) { this._idx = v; selOpts.forEach((o, i) => (o.selected = i === v)); },
+            get value() { return selOpts[this._idx]?.value ?? ''; },
+            set value(v) { const i = selOpts.findIndex((o) => o.value === v); if (i >= 0) this.selectedIndex = i; },
+            dispatchEvent: () => true,
+            getAttribute: () => null,
+          };
+          const richEl = {
+            tagName: 'DIV',
+            isContentEditable: true,
+            children: [{ tagName: 'B' }],
+            textContent: '加粗 斜体',
+            innerHTML: '<b>加粗</b> <i>斜体</i>',
+            dispatchEvent: () => true,
+            getAttribute: () => null,
+          };
+          const richElHtml = {
+            tagName: 'DIV',
+            isContentEditable: true,
+            children: [{ tagName: 'B' }],
+            textContent: '加粗',
+            innerHTML: '<b>加粗</b>',
+            dispatchEvent: () => true,
+            getAttribute: () => null,
+          };
+          globalThis.document = {
+            querySelector: (s) => (s === '#sel16' ? selEl : s === '#rich-text' ? richEl : s === '#rich-html' ? richElHtml : null),
+            querySelectorAll: (s) => (s === '#sel16' ? [selEl] : s === '#rich-text' ? [richEl] : s === '#rich-html' ? [richElHtml] : []),
+          };
+          const exactSel = actMod16.pageSelectFunc('#sel16', null, 'AAA', null, null);
+          const fuzzySel = actMod16.pageSelectFunc('#sel16', null, 'AA', null, null);
+          const richTextRes = actMod16.pageDomFillFunc('#rich-text', '替换文本', true, null, 'text');
+          const richHtmlRes = actMod16.pageDomFillFunc('#rich-html', '<b>新加粗</b>', true, null, 'html');
+          exec16Handler = async ({ func, args }) => [{ frameId: 0, result: func(...(args || [])) }];
+          richEl.children = [{ tagName: 'B' }];
+          const rpcFillText = await actMod16.handleActionRpc('dom.fill', { tabId: 401, selector: '#rich-text', text: 'rpc文本', autoWaitMs: 0 });
+          const rpcFillHtml = await actMod16.handleActionRpc('dom.fill', { tabId: 401, selector: '#rich-html', text: '<i>斜体</i>', richMode: 'html', autoWaitMs: 0 });
+          assert(
+            exactSel.ok === true &&
+              exactSel.index === 1 &&
+              exactSel.matchedIndex === 1 &&
+              exactSel.fuzzy === false &&
+              fuzzySel.ok === true &&
+              fuzzySel.index === 0 &&
+              fuzzySel.fuzzy === true &&
+              richTextRes.filled === true &&
+              richTextRes.richTextLost === true &&
+              richHtmlRes.filled === true &&
+              !richHtmlRes.richTextLost &&
+              richElHtml.innerHTML === '<i>斜体</i>' &&
+              rpcFillText.richTextLost === true &&
+              rpcFillHtml.richMode === 'html' &&
+              !rpcFillHtml.richTextLost,
+            'Issue #6.1/#6.2: selectOption 精确匹配优先并标注 fuzzy/matchedIndex，contenteditable 与 dom.fill RPC 透传 richTextLost/richMode',
+          );
+        } finally {
+          globalThis.window = prevW16;
+          globalThis.document = prevD16;
+          globalThis.Event = prevE16;
+          globalThis.location = prevL16;
+        }
+      } finally {
+        globalThis.chrome = prevChrome16;
+      }
+    }
+
+    // 16.6 Issue #6.3: client.mjs evaluate() 遇不存在 tabId 直接 reject 抛错（不返回 200 {err}），页面 JS 异常返回 {ok:false, err}
+    if (mainBridge) {
+      const evalExt16 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', rawOrigin: true });
+      evalExt16.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const msg = JSON.parse(fr.payload.toString('utf8'));
+        if (msg.method === 'cdp' && msg.params?.method === 'Runtime.evaluate') {
+          if (msg.params.tabId === 999999999) {
+            evalExt16.sendJson({ id: msg.id, ok: false, error: 'No tab with given id 999999999.' });
+          } else {
+            evalExt16.sendJson({
+              id: msg.id,
+              ok: true,
+              result: { exceptionDetails: { text: 'ReferenceError: nope is not defined' } },
+            });
+          }
+        } else if (msg.id) {
+          evalExt16.sendJson({ id: msg.id, ok: true, result: { ok: true } });
+        }
+      });
+      evalExt16.sendJson({ type: 'hello', version: '2.2.1', clientId: 'eval-cid-16', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(80);
+      try {
+        const clientUrl16 = new URL('./client.mjs', import.meta.url).href;
+        const evalProbe = `
+          import { evaluate } from ${JSON.stringify(clientUrl16)};
+          let noTabThrew = false;
+          try { await evaluate(999999999, '1+1'); } catch (e) { noTabThrew = /No tab with/i.test(String(e?.message || e)); }
+          const jsEx = await evaluate(1, 'nope()');
+          console.log(JSON.stringify({ noTabThrew, jsEx }));
+        `;
+        const evalSub = await new Promise((resolveSub, rejectSub) => {
+          const ch = spawn(process.execPath, ['--input-type=module', '-e', evalProbe], {
+            cwd: HERE,
+            env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`, BRIDGE_TOKEN: tok16, BRIDGE_BROWSER: 'edge' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          ch.stdout.on('data', (d) => (stdout += d.toString()));
+          ch.stderr.on('data', (d) => (stderr += d.toString()));
+          const timer = setTimeout(() => {
+            ch.kill('SIGKILL');
+            rejectSub(new Error('evalProbe 超时'));
+          }, 8000);
+          ch.on('exit', (status) => {
+            clearTimeout(timer);
+            resolveSub({ status, stdout, stderr });
+          });
+        });
+        const evalOut = JSON.parse((evalSub.stdout || '{}').trim() || '{}');
+        assert(
+          evalSub.status === 0 &&
+            evalOut.noTabThrew === true &&
+            evalOut.jsEx?.ok === false &&
+            /ReferenceError/.test(evalOut.jsEx?.err || ''),
+          'Issue #6.3: evaluate() 对 No tab 等基础设施错误直接 reject 抛错，对页面 JS 异常返回 {ok:false, err}',
+          `st=${evalSub.status} out=${JSON.stringify(evalOut)} err=${String(evalSub.stderr || '').slice(0, 160)}`,
+        );
+      } finally {
+        evalExt16.sock.destroy();
+        await sleep(50);
       }
     }
   }

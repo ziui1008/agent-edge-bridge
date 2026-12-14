@@ -11,6 +11,52 @@ export function safeMatches(text, pattern) {
   }
 }
 
+export function globToRegexSource(glob) {
+  let out = '';
+  const s = String(glob ?? '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '*') out += '.*';
+    else if (ch === '?') out += '.';
+    else if (/[.+^${}()|[\]\\]/.test(ch)) out += '\\' + ch;
+    else out += ch;
+  }
+  return out;
+}
+
+export function compileUrlPattern(pattern, patternType = 'auto') {
+  const raw = String(pattern ?? '').trim();
+  if (!raw) throw new Error('INVALID_PATTERN: urlPattern 不能为空');
+  const mode = String(patternType || 'auto').trim().toLowerCase();
+  if (mode !== 'auto' && mode !== 'glob' && mode !== 'regex') {
+    throw new Error(`INVALID_PATTERN: 不支持的 patternType "${patternType}"（仅允许 auto | glob | regex）`);
+  }
+  if (mode === 'glob') {
+    return { regex: new RegExp(globToRegexSource(raw), 'i'), patternType: 'glob' };
+  }
+  if (mode === 'regex') {
+    try {
+      return { regex: new RegExp(raw, 'i'), patternType: 'regex' };
+    } catch (e) {
+      throw new Error(`INVALID_PATTERN: 无效的正则表达式 "${raw}": ${e?.message || e}`);
+    }
+  }
+  // auto 模式：检测典型 glob 写法（如 *api/data.json*、https://*.example.com/* 中前无 . / ] / ) / \ 的孤立 *）
+  const looksLikeGlob = /(?:^|[^.\])\\])\*+/.test(raw) && !/(?:^\^|\$$|\(\?|\[[^\]]+\]|\\[dwsb])/.test(raw);
+  if (looksLikeGlob) {
+    return { regex: new RegExp(globToRegexSource(raw), 'i'), patternType: 'glob' };
+  }
+  try {
+    return { regex: new RegExp(raw, 'i'), patternType: 'regex' };
+  } catch (e) {
+    // 含通配符 * 或 ? 但不是合法正则（例如 *foo*）自动转为 glob；其他语法错误（如 [unclosed）直接报错，不静默兜底
+    if (/[*?]/.test(raw)) {
+      return { regex: new RegExp(globToRegexSource(raw), 'i'), patternType: 'glob' };
+    }
+    throw new Error(`INVALID_PATTERN: 无效的 urlPattern "${raw}": ${e?.message || e}`);
+  }
+}
+
 export function utf8ToBase64(str) {
   const bytes = new TextEncoder().encode(String(str ?? ''));
   let bin = '';
