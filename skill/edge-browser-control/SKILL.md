@@ -3,7 +3,7 @@ name: edge-browser-control
 description: Controls the user's real, already-open Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge (zero-bar read/snapshot across iframes/Shadow DOM, Vue/React fill, concurrent tab leases, silent audio capture, network/console, shot/PDF). Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v1.7.0）
+# 控制用户真实的 Edge / Chrome（扩展桥 v1.8.0）
 
 用于在**不重启浏览器**的前提下操作用户正在用的 Edge 或 Chrome（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
 统一权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（全局命令 `edge-ctl` 已加入 PATH，计划任务 `Agent-Edge-Bridge` 后台守护）。
@@ -24,16 +24,17 @@ description: Controls the user's real, already-open Edge (edge-bridge) or Chrome
 
 ## 黄金路径（MCP 优先，CLI 兜底）
 
-1. **Lazy MCP 工具（`edge-bridge`，9 个高内聚工具）**：已注册在 `~/.gemini/config/mcp_config.json`：
-   - `edge_tabs`：`list`（含 `discarded`/`frozen`/`autoDiscardable`）/ `health` / `open` / `close` / `close_blanks` / `activate` / `focus` / `back` / `forward` / `reload` / `detach` / `detach_all` / `claim` / `release` / `leases`
+1. **Lazy MCP 工具（`edge-bridge`，10 个高内聚工具）**：已注册在 `~/.gemini/config/mcp_config.json`：
+   - `edge_tabs`：`list`（含 `discarded`/`frozen`/`autoDiscardable`）/ `health` / `trace`（近 200 条 RPC 耗时与 p50/p95 统计）/ `open` / `close` / `close_blanks` / `activate` / `focus` / `back` / `forward` / `reload` / `detach` / `detach_all` / `claim` / `release` / `leases`
    - `edge_read`：零黄条只读（支持 `wake: true`）—— `read`（正文/元素，支持 `includeFrames` 聚合跨域 `iframe`）/ `snapshot`（**Snapshot 3.0**：`diff=true` 增量仅返回 `added`/`changed`/`removed` + `unchangedCount`；`locator: {role, name, label, text, exact, nth}` 语义定位；嵌套 Open Shadow DOM 深度 12 + `shadowPath`/`>>>`；虚拟滚动容器 `scrollContainers` 提示；`aria-*` 状态 `expanded`/`checked`/`disabled`/`selected`；穿透同源/跨域 `iframe` 输出 `e1`）/ `fetch`（带登录态同源请求）/ `storage` / `cookies`
    - `edge_eval`：页面 JS 求值（无引号烦恼）
    - `edge_act`：单步或 `steps[]` 批处理（支持 `continueOnError`、`wake: true`、`autoWaitMs` [默认 `1000ms`，`0` 关闭]、`locator` 语义定位），包含 `nav` / `hover*` / `click*` / `dom_click` / `fill` / `fill_ref` / `select` / `upload` / `drag` / `type` / `press` / `scroll` / `wait` / `dialog_*` / `storage_set` / `detach`。**动作引擎自愈**：CDP 点击遇遮挡或超时自动回退 `dom-fallback`；`dom.fill` 遇复杂编辑器（`ProseMirror`/`CodeMirror`/`monaco`/`ql-editor` 等）或写入被框架拒收自动降级 CDP 键入，统一返回 `via` 与 `fallbackReason`。
    - `edge_shot`：窗口短时焦点锁 + `captureWithPrimer` 连截稳态截图（`pendingDrain` 排空 + 自适应 `primerMs`，消除后台 5 连截第 5 帧尖刺；`mark: true` 自动叠加 Set-of-Mark 编号框；支持 `ref` 精准截元素及 `wake: true`），或 `format: "pdf"` 导出 PDF
-   - `edge_net`：`net_start` / `net_stop` / `net_list` / `net_body`（抓真实 XHR/Fetch 请求与响应体），`console_start` / `console_stop` / `console_list`
+   - `edge_net`：`net_start` / `net_stop` / `net_list` / `net_body`（CDP 抓包），`light_net_start` / `light_net_stop` / `light_net_list`（零黄条 Fetch/XHR 轻嗅探），`mock_add` / `mock_list` / `mock_clear`（CDP `Fetch` 请求拦截/Mock），`console_start` / `console_stop` / `console_list`
    - `edge_rpc`：底层 RPC / CDP 透传
-   - `capture_page_audio`：静默后台抓音（自动锁定标签页静音与媒体静音、遍历同源/跨域 `iframe` 与 Shadow DOM、支持懒加载触发与 `blob:`/`403` 框架上下文兜底下载至 `Downloads/agent_edge_audio/`，返回本地 `filePath` 而非 Base64）
+   - `capture_page_audio`：静默后台抓音与 HLS/`.m3u8` 原生分片拼装（可选 `remux: true` 调本机 `ffmpeg` 转封，保存至 `Downloads/agent_edge_audio/`，零 Base64）
    - `cleanup_downloaded_audio`：安全清理已下载音频（严格限定在 `Downloads/agent_edge_audio/`，支持按 `filePath` / `filePaths` / `downloadId` / `all: true` 删文件并擦除下载记录）
+   - `edge_download`：通用文件下载跟踪与清理（`download` / `wait_click` / `list` / `cleanup`，严格限定在 `Downloads/agent_edge_downloads/`）
 
 2. **全局 CLI（`edge-ctl`）**：检测到 `9224` 离线时自动触发计划任务 `Agent-Edge-Bridge`：
 

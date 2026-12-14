@@ -1,12 +1,16 @@
-// src/media.js — 静默网页音频嗅探、下载与安全清理（零 chrome.* 顶层调用）
+// src/media.js — 静默网页音频/HLS流媒体嗅探、通用文件下载跟踪与隔离目录清理（v1.8.0，零 chrome.* 顶层调用）
 
 import {
   tabMuteLocks,
   pendingAudioRenames,
   pendingDirectAudioByUrl,
   pendingDirectAudioById,
+  pendingDownloadRenames,
+  pendingDirectDownloadByUrl,
+  pendingDirectDownloadById,
+  pendingClickDownloadWatchers,
 } from './state.js';
-import { sleep, safeMatches } from './utils.js';
+import { sleep, safeMatches, execLightFrames } from './utils.js';
 import { ensureTabAwake } from './tabs.js';
 
 export const MEDIA_METHODS = new Set([
@@ -14,6 +18,10 @@ export const MEDIA_METHODS = new Set([
   'capture_page_audio',
   'audio.cleanup',
   'cleanup_downloaded_audio',
+  'download.start',
+  'download.waitClick',
+  'download.list',
+  'download.cleanup',
 ]);
 
 const MIME_TO_AUDIO_EXT = {
@@ -32,24 +40,70 @@ const MIME_TO_AUDIO_EXT = {
   'audio/flac': 'flac',
   'audio/webm': 'weba',
   'video/webm': 'weba',
+  'video/mp2t': 'ts',
+  'application/vnd.apple.mpegurl': 'm3u8',
+  'application/x-mpegurl': 'm3u8',
+  'audio/mpegurl': 'm3u8',
+  'audio/x-mpegurl': 'm3u8',
 };
 
 export function extFromMimeOrUrl(mime, url) {
   const cleanMime = String(mime || '').split(';')[0].trim().toLowerCase();
   if (MIME_TO_AUDIO_EXT[cleanMime]) return MIME_TO_AUDIO_EXT[cleanMime];
-  const m = String(url || '').match(/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)(\?|#|$)/i);
+  const m = String(url || '').match(/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba|m3u8|ts|mp4)(\?|#|$)/i);
   if (m) return m[1].toLowerCase();
   return 'mp3';
 }
 
-export function buildTargetAudioFilename(hint, mime, url) {
-  const ext = extFromMimeOrUrl(mime, url);
+export function sanitizeLeafFilename(raw, fallbackName = '') {
+  const s = String(raw || '');
+  const parts = s.split(/[\\/]+/).filter((seg) => seg && seg !== '.' && seg !== '..');
+  let base = parts.length ? parts[parts.length - 1] : '';
+  base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!base && fallbackName) return fallbackName;
+  return base.slice(0, 180) || `file-${Date.now()}`;
+}
+
+export function buildTargetDownloadFilename(hint, fallbackLeaf = '', url = '') {
+  if (hint && typeof hint === 'string') {
+    const clean = sanitizeLeafFilename(hint, '');
+    if (clean) return `agent_edge_downloads/${clean}`;
+  }
+  if (fallbackLeaf) {
+    const clean = sanitizeLeafFilename(fallbackLeaf, '');
+    if (clean) return `agent_edge_downloads/${clean}`;
+  }
+  try {
+    const u = new URL(String(url || ''));
+    const seg = decodeURIComponent((u.pathname || '').split('/').filter(Boolean).pop() || '');
+    const clean = sanitizeLeafFilename(seg, '');
+    if (clean) return `agent_edge_downloads/${clean}`;
+  } catch {
+    /* ignore */
+  }
+  return `agent_edge_downloads/download-${Date.now()}.bin`;
+}
+
+export function isValidConfinedSubdirPath(p, subdirName) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return false;
+  const segs = p.split(/[\\/]+/);
+  if (segs.includes('..')) return false;
+  const re = new RegExp(`(?:^|[\\\\/])${subdirName}[\\\\/]`, 'i');
+  return re.test(p);
+}
+
+export function isValidAgentDownloadPath(p) {
+  return isValidConfinedSubdirPath(p, 'agent_edge_downloads');
+}
+
+export function buildTargetAudioFilename(hint, mime, url, forcedExt = '') {
+  const ext = forcedExt || extFromMimeOrUrl(mime, url);
   if (hint && typeof hint === 'string') {
     const parts = hint.split(/[\\/]+/).filter((s) => s && s !== '.' && s !== '..');
     let base = parts.length ? parts[parts.length - 1] : '';
     base = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
     if (base) {
-      if (!/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)$/i.test(base)) {
+      if (!/\.(mp3|m4a|wav|aac|ogg|opus|flac|weba|ts|mp4)$/i.test(base)) {
         base = `${base}.${ext}`;
       }
       return `agent_edge_audio/${base}`;
@@ -88,13 +142,35 @@ export function registerMediaListeners() {
         return;
       }
 
-      let directEntry = pendingDirectAudioById.get(item.id);
+      const mDl = hay.match(/__agent_edge_dl_([a-z0-9]+)/i);
+      if (mDl) {
+        const entry = pendingDownloadRenames.get(mDl[1]);
+        if (!entry) return;
+        try {
+          suggest({ filename: entry.targetFilename, conflictAction: 'uniquify' });
+        } catch {
+          /* ignore */
+        }
+        if (typeof entry.resolveDownloadId === 'function') {
+          entry.resolveDownloadId(item.id);
+        }
+        return;
+      }
+
+      let directEntry = pendingDirectAudioById.get(item.id) || pendingDirectDownloadById.get(item.id);
       if (!directEntry && (!item.byExtensionId || item.byExtensionId === chrome.runtime.id)) {
-        const urlQueue =
+        const audioQueue =
           (item.url && pendingDirectAudioByUrl.get(item.url)) ||
           (item.finalUrl && pendingDirectAudioByUrl.get(item.finalUrl));
-        if (urlQueue && urlQueue.length) {
-          directEntry = urlQueue[0];
+        if (audioQueue && audioQueue.length) {
+          directEntry = audioQueue[0];
+        } else {
+          const dlQueue =
+            (item.url && pendingDirectDownloadByUrl.get(item.url)) ||
+            (item.finalUrl && pendingDirectDownloadByUrl.get(item.finalUrl));
+          if (dlQueue && dlQueue.length) {
+            directEntry = dlQueue[0];
+          }
         }
       }
       if (directEntry && directEntry.targetFilename) {
@@ -102,6 +178,26 @@ export function registerMediaListeners() {
           suggest({ filename: directEntry.targetFilename, conflictAction: 'uniquify' });
         } catch {
           /* ignore */
+        }
+        return;
+      }
+
+      if (pendingClickDownloadWatchers.size > 0) {
+        for (const [wid, watcher] of [...pendingClickDownloadWatchers.entries()]) {
+          if (watcher.urlPattern && !safeMatches(item.finalUrl || item.url || '', watcher.urlPattern)) {
+            continue;
+          }
+          pendingClickDownloadWatchers.delete(wid);
+          const targetFilename = buildTargetDownloadFilename(watcher.filename, item.filename || '', item.finalUrl || item.url || '');
+          try {
+            suggest({ filename: targetFilename, conflictAction: 'uniquify' });
+          } catch {
+            /* ignore */
+          }
+          if (typeof watcher.resolve === 'function') {
+            watcher.resolve({ downloadId: item.id, targetFilename, url: item.finalUrl || item.url || '' });
+          }
+          return;
         }
       }
     });
@@ -112,7 +208,7 @@ export function registerMediaListeners() {
 
 export async function pageAudioSniffFunc(opts) {
   const { triggerPlay = true, waitMs = 450, selector = null } = opts || {};
-  const AUDIO_EXT_RE = /\.(mp3|m4a|wav|aac|ogg|opus|flac|weba)(\?|#|$)/i;
+  const AUDIO_EXT_RE = /\.(mp3|m4a|wav|aac|ogg|opus|flac|weba|m3u8)(\?|#|$)/i;
   const candidates = [];
   const seenUrls = new Set();
   const discoveredMedia = new Set();
@@ -184,8 +280,8 @@ export async function pageAudioSniffFunc(opts) {
       const name = String(e.name || '');
       const initType = String(e.initiatorType || '').toLowerCase();
       const ct = String(e.contentType || '');
-      if (AUDIO_EXT_RE.test(name) || initType === 'audio' || initType === 'media' || /^audio\//i.test(ct)) {
-        addCandidate(name, 'performance', ct);
+      if (AUDIO_EXT_RE.test(name) || initType === 'audio' || initType === 'media' || /^audio\//i.test(ct) || /mpegurl/i.test(ct)) {
+        addCandidate(name, /\.m3u8(\?|#|$)/i.test(name) || /mpegurl/i.test(ct) ? 'hls' : 'performance', ct);
       }
     }
   }
@@ -388,6 +484,227 @@ export async function pageAudioBlobDownloadFunc(url, tempDownloadName, token) {
   };
 }
 
+export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
+  const maxSegments = Math.max(1, Math.min(1000, Number((opts && opts.maxSegments) || 300)));
+  const concurrency = Math.max(1, Math.min(6, Number((opts && opts.concurrency) || 4)));
+
+  function resolveRel(rel, base) {
+    try {
+      return new URL(rel, base).href;
+    } catch {
+      return rel;
+    }
+  }
+
+  function parseAttrs(line) {
+    const out = {};
+    const re = /([A-Z0-9-]+)=("([^"]*)"|([^,]*))/gi;
+    let m;
+    while ((m = re.exec(line)) !== null) {
+      out[m[1].toUpperCase()] = m[3] !== undefined ? m[3] : m[4];
+    }
+    return out;
+  }
+
+  function hexToBytes(hexStr) {
+    const clean = String(hexStr || '').replace(/^0x/i, '').padStart(32, '0');
+    const out = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) {
+      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+    }
+    return out;
+  }
+
+  function seqToIv(seq) {
+    const iv = new Uint8Array(16);
+    let n = Number(seq) || 0;
+    for (let i = 15; i >= 8; i--) {
+      iv[i] = n & 0xff;
+      n = Math.floor(n / 256);
+    }
+    return iv;
+  }
+
+  async function fetchText(u) {
+    const r = await fetch(u, { credentials: 'include' });
+    if (!r.ok) throw new Error(`HTTP ${r.status} fetching playlist: ${u}`);
+    return { text: await r.text(), finalUrl: r.url || u };
+  }
+
+  try {
+    let cur = await fetchText(m3u8Url);
+    let lines = cur.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+    const hasStreamInf = lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'));
+    const audioMediaLine = lines.find((l) => l.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(l) && /URI="/i.test(l));
+    if (audioMediaLine) {
+      const attrs = parseAttrs(audioMediaLine);
+      if (attrs.URI) {
+        cur = await fetchText(resolveRel(attrs.URI, cur.finalUrl));
+        lines = cur.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    } else if (hasStreamInf) {
+      let bestUrl = null;
+      let bestBw = -1;
+      for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
+          const attrs = parseAttrs(lines[i]);
+          const bw = Number(attrs.BANDWIDTH || 0);
+          const nextUri = lines[i + 1] && !lines[i + 1].startsWith('#') ? lines[i + 1] : null;
+          if (nextUri && bw >= bestBw) {
+            bestBw = bw;
+            bestUrl = resolveRel(nextUri, cur.finalUrl);
+          }
+        }
+      }
+      if (bestUrl) {
+        cur = await fetchText(bestUrl);
+        lines = cur.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      }
+    }
+
+    let mediaSeq = 0;
+    let currentKey = null;
+    let initMapUrl = null;
+    const segments = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+        mediaSeq = Number(line.split(':')[1] || 0) || 0;
+      } else if (line.startsWith('#EXT-X-KEY:')) {
+        const attrs = parseAttrs(line);
+        const method = String(attrs.METHOD || 'NONE').toUpperCase();
+        if (method === 'NONE') {
+          currentKey = null;
+        } else if (method === 'AES-128' && attrs.URI) {
+          currentKey = { method, uri: resolveRel(attrs.URI, cur.finalUrl), ivHex: attrs.IV || null };
+        } else {
+          return { ok: false, error: `不支持的 HLS 加密方式: ${method}` };
+        }
+      } else if (line.startsWith('#EXT-X-MAP:')) {
+        const attrs = parseAttrs(line);
+        if (attrs.URI) initMapUrl = resolveRel(attrs.URI, cur.finalUrl);
+      } else if (!line.startsWith('#')) {
+        segments.push({
+          url: resolveRel(line, cur.finalUrl),
+          seq: mediaSeq + segments.length,
+          key: currentKey ? { ...currentKey } : null,
+        });
+        if (segments.length >= maxSegments) break;
+      }
+    }
+
+    if (!segments.length) {
+      return { ok: false, error: 'm3u8 播放列表中未解析到任何分片' };
+    }
+
+    const cryptoKeyCache = new Map();
+    async function getCryptoKey(uri) {
+      if (cryptoKeyCache.has(uri)) return cryptoKeyCache.get(uri);
+      const r = await fetch(uri, { credentials: 'include' });
+      if (!r.ok) throw new Error(`HTTP ${r.status} fetching HLS key`);
+      const keyBytes = await r.arrayBuffer();
+      const imported = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
+      cryptoKeyCache.set(uri, imported);
+      return imported;
+    }
+
+    const parts = new Array(segments.length);
+    let initBuf = null;
+    if (initMapUrl) {
+      const rInit = await fetch(initMapUrl, { credentials: 'include' });
+      if (rInit.ok) initBuf = new Uint8Array(await rInit.arrayBuffer());
+    }
+
+    let cursor = 0;
+    let encrypted = false;
+    async function worker() {
+      while (cursor < segments.length) {
+        const idx = cursor++;
+        const seg = segments[idx];
+        const r = await fetch(seg.url, { credentials: 'include' });
+        if (!r.ok) throw new Error(`HTTP ${r.status} fetching segment #${idx}`);
+        let buf = await r.arrayBuffer();
+        if (seg.key && seg.key.method === 'AES-128') {
+          encrypted = true;
+          const ck = await getCryptoKey(seg.key.uri);
+          const iv = seg.key.ivHex ? hexToBytes(seg.key.ivHex) : seqToIv(seg.seq);
+          buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf);
+        }
+        parts[idx] = new Uint8Array(buf);
+      }
+    }
+    const workers = [];
+    for (let w = 0; w < Math.min(concurrency, segments.length); w++) workers.push(worker());
+    await Promise.all(workers);
+
+    const allParts = initBuf ? [initBuf, ...parts] : parts;
+    const firstUrl = segments[0].url;
+    const outExt = initBuf ? 'mp4' : /\.aac(\?|#|$)/i.test(firstUrl) ? 'aac' : 'ts';
+    const outMime = outExt === 'mp4' ? 'video/mp4' : outExt === 'aac' ? 'audio/aac' : 'video/mp2t';
+    const blob = new Blob(allParts, { type: outMime });
+
+    const objUrl = URL.createObjectURL(blob);
+    window.__agentAudioBlobs = window.__agentAudioBlobs || {};
+    window.__agentAudioBlobs[token] = objUrl;
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = `__agent_edge_audio_${token}.${outExt}`;
+    a.style.display = 'none';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try {
+        a.remove();
+      } catch {
+        /* ignore */
+      }
+    }, 100);
+    return { ok: true, size: blob.size, mime: outMime, ext: outExt, segmentCount: segments.length, encrypted };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+export async function pageGenericBlobDownloadFunc(url, token, extHint) {
+  try {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) return { ok: false, error: `HTTP ${resp.status}` };
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    window.__agentEdgeDownloadBlobs = window.__agentEdgeDownloadBlobs || {};
+    window.__agentEdgeDownloadBlobs[token] = objUrl;
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = `__agent_edge_dl_${token}.${extHint || 'bin'}`;
+    a.style.display = 'none';
+    (document.body || document.documentElement).appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try {
+        a.remove();
+      } catch {
+        /* ignore */
+      }
+    }, 100);
+    return { ok: true, size: blob.size, mime: blob.type || '' };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
+export function pageGenericRevokeBlobFunc(token) {
+  try {
+    if (window.__agentEdgeDownloadBlobs && window.__agentEdgeDownloadBlobs[token]) {
+      URL.revokeObjectURL(window.__agentEdgeDownloadBlobs[token]);
+      delete window.__agentEdgeDownloadBlobs[token];
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function pageAudioRevokeBlobFunc(token) {
   try {
     if (window.__agentAudioBlobs && window.__agentAudioBlobs[token]) {
@@ -506,6 +823,62 @@ export async function downloadViaFrameFetch(tabId, candidate, targetFilename, ti
   }
 }
 
+async function downloadViaHlsAssembly(tabId, candidate, filenameHint, timeoutMs, params = {}) {
+  const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const initialTarget = buildTargetAudioFilename(filenameHint, 'video/mp2t', candidate.url, 'ts');
+
+  let resolveDownloadId;
+  const downloadIdPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingAudioRenames.delete(token);
+      reject(new Error(`等待 HLS 分片拼装下载开始超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+    resolveDownloadId = (id) => {
+      clearTimeout(timer);
+      resolve(id);
+    };
+  });
+
+  const renameEntry = { targetFilename: initialTarget, resolveDownloadId };
+  pendingAudioRenames.set(token, renameEntry);
+  try {
+    const res = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [candidate.frameId ?? 0] },
+      world: 'MAIN',
+      func: pageHlsAssembleDownloadFunc,
+      args: [candidate.url, token, { maxSegments: params.maxSegments || 300, concurrency: params.concurrency || 4 }],
+    });
+    const r = res && res[0] ? res[0].result : null;
+    if (!r || !r.ok) {
+      throw new Error((r && r.error) || 'HLS 分片拼装下载失败');
+    }
+    if (r.ext) {
+      renameEntry.targetFilename = buildTargetAudioFilename(filenameHint, r.mime, candidate.url, r.ext);
+    }
+    const downloadId = await downloadIdPromise;
+    const item = await waitForDownloadCompletion(downloadId, timeoutMs);
+    return {
+      item,
+      mime: r.mime || item.mime || 'video/mp2t',
+      size: r.size || item.fileSize || 0,
+      segmentCount: r.segmentCount || 0,
+      encrypted: !!r.encrypted,
+      ext: r.ext || 'ts',
+      targetFilename: renameEntry.targetFilename,
+    };
+  } finally {
+    pendingAudioRenames.delete(token);
+    chrome.scripting
+      .executeScript({
+        target: { tabId, frameIds: [candidate.frameId ?? 0] },
+        world: 'MAIN',
+        func: pageAudioRevokeBlobFunc,
+        args: [token],
+      })
+      .catch(() => {});
+  }
+}
+
 export async function capturePageAudio(params) {
   const tabId = params.tabId;
   const allFrames = params.allFrames !== false;
@@ -539,7 +912,7 @@ export async function capturePageAudio(params) {
       args: [{ triggerPlay, waitMs, selector }],
     });
 
-    const sourceRank = { 'media-element': 0, 'play-hook': 1, performance: 2 };
+    const sourceRank = { 'media-element': 0, 'play-hook': 1, hls: 2, performance: 3 };
     const byUrl = new Map();
     for (const r of frameResults || []) {
       if (!r || !r.result || !Array.isArray(r.result.candidates)) continue;
@@ -571,14 +944,34 @@ export async function capturePageAudio(params) {
 
     let lastErr = null;
     for (const cand of candidates) {
-      const targetFilename = buildTargetAudioFilename(filenameHint, cand.mime, cand.url);
+      const isHls = /\.m3u8(\?|#|$)/i.test(cand.url) || /mpegurl/i.test(cand.mime || '') || cand.source === 'hls';
+      let targetFilename = buildTargetAudioFilename(filenameHint, cand.mime, cand.url);
       const isBlobOrData = /^(blob|data):/i.test(cand.url);
       let item = null;
       let resolvedMime = cand.mime || '';
       let finalSource = cand.source;
       let fallbackSize = 0;
+      let hlsMeta = null;
 
-      if (!isBlobOrData) {
+      if (isHls) {
+        try {
+          const hlsRes = await downloadViaHlsAssembly(tabId, cand, filenameHint, timeoutMs, params);
+          item = hlsRes.item;
+          resolvedMime = hlsRes.mime || resolvedMime;
+          fallbackSize = hlsRes.size || 0;
+          targetFilename = hlsRes.targetFilename || targetFilename;
+          finalSource = 'hls-assembly';
+          hlsMeta = {
+            hls: true,
+            segmentCount: hlsRes.segmentCount,
+            encrypted: hlsRes.encrypted,
+            ...(params.remux ? { remuxRequested: true, remuxFormat: String(params.remuxFormat || 'mp4') } : {}),
+          };
+        } catch (e) {
+          lastErr = e;
+          continue;
+        }
+      } else if (!isBlobOrData) {
         const directEntry = { targetFilename, createdAt: Date.now() };
         let urlQueue = pendingDirectAudioByUrl.get(cand.url);
         if (!urlQueue) {
@@ -647,6 +1040,7 @@ export async function capturePageAudio(params) {
         source: finalSource,
         frameUrl: cand.frameUrl,
         frameId: cand.frameId,
+        ...(hlsMeta || {}),
         ...(needsRelocate ? { needsRelocate: true, targetFilename } : {}),
         candidates: candidates.map(({ url, source, mime, frameId, frameUrl }) => ({
           url,
@@ -755,6 +1149,301 @@ export async function cleanupDownloadedAudio(params) {
   return { removedPaths, erasedDownloadIds };
 }
 
+export async function startGeneralDownload(params) {
+  const url = String(params.url || '').trim();
+  if (!url) throw new Error('download.start 需要提供 url');
+  const tabId = params.tabId != null ? params.tabId : null;
+  const timeoutMs = Math.max(1000, Math.min(180000, Number(params.timeoutMs ?? 60000)));
+  const filenameHint = params.filename || null;
+  const targetFilename = buildTargetDownloadFilename(filenameHint, '', url);
+  const isBlobOrData = /^(blob|data):/i.test(url);
+
+  let item = null;
+  let fallbackSize = 0;
+  let resolvedMime = '';
+
+  if (!isBlobOrData) {
+    const directEntry = { targetFilename, subdir: 'agent_edge_downloads', createdAt: Date.now() };
+    let urlQueue = pendingDirectDownloadByUrl.get(url);
+    if (!urlQueue) {
+      urlQueue = [];
+      pendingDirectDownloadByUrl.set(url, urlQueue);
+    }
+    urlQueue.push(directEntry);
+    let dlId = null;
+    try {
+      dlId = await chrome.downloads.download({
+        url,
+        filename: targetFilename,
+        saveAs: false,
+        conflictAction: 'uniquify',
+      });
+      pendingDirectDownloadById.set(dlId, { targetFilename, subdir: 'agent_edge_downloads', url });
+      item = await waitForDownloadCompletion(dlId, timeoutMs);
+      resolvedMime = item.mime || '';
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (tabId != null && /SERVER_FORBIDDEN|SERVER_UNAUTHORIZED|NETWORK_FAILED|403|401|INTERRUPTED/i.test(msg)) {
+        item = null;
+      } else {
+        throw e;
+      }
+    } finally {
+      if (dlId != null) pendingDirectDownloadById.delete(dlId);
+      const idx = urlQueue.indexOf(directEntry);
+      if (idx >= 0) urlQueue.splice(idx, 1);
+      if (urlQueue.length === 0 && pendingDirectDownloadByUrl.get(url) === urlQueue) {
+        pendingDirectDownloadByUrl.delete(url);
+      }
+    }
+  }
+
+  if (!item) {
+    if (tabId == null) throw new Error('download.start 帧内回退下载需要提供 tabId');
+    await ensureTabAwake(tabId, { wake: !!params.wake, timeoutMs });
+    const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const extMatch = targetFilename.match(/\.([a-z0-9]{1,8})$/i);
+    const extHint = extMatch ? extMatch[1].toLowerCase() : 'bin';
+    let resolveDownloadId;
+    const dlIdPromise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingDownloadRenames.delete(token);
+        reject(new Error(`等待帧内回退下载开始超时 (${timeoutMs}ms)`));
+      }, timeoutMs);
+      resolveDownloadId = (id) => {
+        clearTimeout(timer);
+        resolve(id);
+      };
+    });
+    pendingDownloadRenames.set(token, { targetFilename, subdir: 'agent_edge_downloads', resolveDownloadId });
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId, frameIds: [Number(params.frameId || 0)] },
+        world: 'MAIN',
+        func: pageGenericBlobDownloadFunc,
+        args: [url, token, extHint],
+      });
+      const r = res && res[0] ? res[0].result : null;
+      if (!r || !r.ok) throw new Error((r && r.error) || '帧内回退下载失败');
+      fallbackSize = r.size || 0;
+      resolvedMime = r.mime || '';
+      const dlId = await dlIdPromise;
+      item = await waitForDownloadCompletion(dlId, timeoutMs);
+    } finally {
+      pendingDownloadRenames.delete(token);
+      chrome.scripting
+        .executeScript({
+          target: { tabId, frameIds: [Number(params.frameId || 0)] },
+          world: 'MAIN',
+          func: pageGenericRevokeBlobFunc,
+          args: [token],
+        })
+        .catch(() => {});
+    }
+  }
+
+  const filePath = item.filename || '';
+  if (!filePath || filePath.includes('\0') || filePath.split(/[\\/]+/).includes('..')) {
+    throw new Error(`下载文件路径非法: ${filePath}`);
+  }
+  let needsRelocate = false;
+  if (!isValidAgentDownloadPath(filePath)) {
+    needsRelocate = true;
+    await chrome.downloads.erase({ id: item.id }).catch(() => {});
+  }
+  return {
+    success: true,
+    filePath,
+    url: item.finalUrl || item.url || url,
+    downloadId: item.id,
+    mime: resolvedMime || item.mime || 'application/octet-stream',
+    fileSize: Number(item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : item.bytesReceived || fallbackSize || 0),
+    subdir: 'agent_edge_downloads',
+    ...(needsRelocate ? { needsRelocate: true, targetFilename } : {}),
+  };
+}
+
+function pageClickForDownloadFunc(selector) {
+  const el = document.querySelector(selector);
+  if (!el) return { found: false };
+  try {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  } catch {
+    /* ignore */
+  }
+  el.click();
+  return { found: true, tag: el.tagName.toLowerCase() };
+}
+
+export async function waitClickDownload(params) {
+  const tabId = params.tabId != null ? params.tabId : null;
+  const timeoutMs = Math.max(1000, Math.min(180000, Number(params.timeoutMs ?? 30000)));
+  const selector = params.selector ? String(params.selector).trim() : '';
+  const urlPattern = params.urlPattern ? String(params.urlPattern).trim() : '';
+  const filenameHint = params.filename || null;
+
+  const watcherId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  let watcherEntry;
+  const startedPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingClickDownloadWatchers.delete(watcherId);
+      reject(new Error(`等待触发文件下载超时 (${timeoutMs}ms)`));
+    }, timeoutMs);
+    watcherEntry = {
+      subdir: 'agent_edge_downloads',
+      filename: filenameHint,
+      urlPattern,
+      timer,
+      createdAt: Date.now(),
+      resolve: (info) => {
+        clearTimeout(timer);
+        resolve(info);
+      },
+      reject: (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    };
+    pendingClickDownloadWatchers.set(watcherId, watcherEntry);
+  });
+
+  try {
+    if (selector) {
+      if (tabId == null) throw new Error('download.waitClick 指定 selector 时需要提供 tabId');
+      await ensureTabAwake(tabId, { wake: !!params.wake, timeoutMs });
+      const clicked = await execLightFrames(tabId, pageClickForDownloadFunc, [selector], {
+        world: 'MAIN',
+        frameId: params.frameId != null ? Number(params.frameId) : null,
+        allFrames: params.allFrames !== false,
+      });
+      if (!clicked || clicked.found === false) {
+        throw new Error(`未找到触发下载的元素: ${selector}`);
+      }
+    }
+
+    const started = await startedPromise;
+    const item = await waitForDownloadCompletion(started.downloadId, timeoutMs);
+    const filePath = item.filename || '';
+    if (!filePath || filePath.includes('\0') || filePath.split(/[\\/]+/).includes('..')) {
+      throw new Error(`下载文件路径非法: ${filePath}`);
+    }
+    let needsRelocate = false;
+    if (!isValidAgentDownloadPath(filePath)) {
+      needsRelocate = true;
+      await chrome.downloads.erase({ id: item.id }).catch(() => {});
+    }
+    return {
+      success: true,
+      filePath,
+      url: item.finalUrl || item.url || started.url || '',
+      downloadId: item.id,
+      mime: item.mime || 'application/octet-stream',
+      fileSize: Number(item.fileSize > 0 ? item.fileSize : item.totalBytes > 0 ? item.totalBytes : item.bytesReceived || 0),
+      subdir: 'agent_edge_downloads',
+      ...(needsRelocate ? { needsRelocate: true, targetFilename: started.targetFilename } : {}),
+    };
+  } finally {
+    if (pendingClickDownloadWatchers.has(watcherId)) {
+      clearTimeout(watcherEntry.timer);
+      pendingClickDownloadWatchers.delete(watcherId);
+    }
+  }
+}
+
+export async function listGeneralDownloads(params = {}) {
+  const limit = Math.max(1, Math.min(200, Number(params.limit || 50)));
+  const allItems = await chrome.downloads.search({ limit: 0 });
+  const matched = allItems
+    .filter((it) => it && it.filename && isValidAgentDownloadPath(it.filename))
+    .slice(0, limit)
+    .map((it) => ({
+      downloadId: it.id,
+      filePath: it.filename,
+      url: it.finalUrl || it.url || '',
+      mime: it.mime || '',
+      fileSize: Number(it.fileSize > 0 ? it.fileSize : it.totalBytes || 0),
+      state: it.state || '',
+      exists: !!it.exists,
+      startTime: it.startTime || '',
+    }));
+  return { count: matched.length, subdir: 'agent_edge_downloads', items: matched };
+}
+
+export async function cleanupGeneralDownloads(params) {
+  const { filePath = null, filePaths = null, downloadId = null, all = false } = params || {};
+  const reqPaths = [];
+  if (filePath != null) reqPaths.push(String(filePath));
+  if (Array.isArray(filePaths)) {
+    for (const p of filePaths) {
+      if (p != null) reqPaths.push(String(p));
+    }
+  }
+  if (!reqPaths.length && downloadId == null && all !== true) {
+    throw new Error('download.cleanup 需要 filePath、filePaths、downloadId 或 all: true');
+  }
+  for (const p of reqPaths) {
+    if (!isValidAgentDownloadPath(p)) {
+      throw new Error(`禁止清理 agent_edge_downloads 目录以外的路径: ${p}`);
+    }
+  }
+
+  const allItems = await chrome.downloads.search({ limit: 0 });
+  const matched = [];
+  const seenIds = new Set();
+
+  if (downloadId != null) {
+    const idNum = Number(downloadId);
+    for (const it of allItems) {
+      if (it.id !== idNum) continue;
+      if (!isValidAgentDownloadPath(it.filename || '')) {
+        throw new Error(`禁止清理 agent_edge_downloads 目录以外的下载项 (downloadId=${idNum}): ${it.filename || ''}`);
+      }
+      if (!seenIds.has(it.id)) {
+        seenIds.add(it.id);
+        matched.push(it);
+      }
+    }
+  }
+
+  if (reqPaths.length) {
+    const cmpSet = new Set(reqPaths.map(normPathCmp));
+    for (const it of allItems) {
+      if (!it.filename) continue;
+      if (cmpSet.has(normPathCmp(it.filename))) {
+        if (!isValidAgentDownloadPath(it.filename)) {
+          throw new Error(`禁止清理 agent_edge_downloads 目录以外的文件: ${it.filename}`);
+        }
+        if (!seenIds.has(it.id)) {
+          seenIds.add(it.id);
+          matched.push(it);
+        }
+      }
+    }
+  }
+
+  if (all === true) {
+    for (const it of allItems) {
+      if (it.filename && isValidAgentDownloadPath(it.filename) && !seenIds.has(it.id)) {
+        seenIds.add(it.id);
+        matched.push(it);
+      }
+    }
+  }
+
+  const removedPaths = [];
+  const erasedDownloadIds = [];
+  for (const it of matched) {
+    if (it.exists) {
+      await chrome.downloads.removeFile(it.id).catch(() => {});
+    }
+    await chrome.downloads.erase({ id: it.id }).catch(() => {});
+    if (it.filename) removedPaths.push(it.filename);
+    erasedDownloadIds.push(it.id);
+  }
+
+  return { removedPaths, erasedDownloadIds };
+}
+
 export async function handleMediaRpc(method, params) {
   switch (method) {
     case 'audio.capture':
@@ -764,6 +1453,18 @@ export async function handleMediaRpc(method, params) {
     case 'audio.cleanup':
     case 'cleanup_downloaded_audio':
       return await cleanupDownloadedAudio(params);
+
+    case 'download.start':
+      return await startGeneralDownload(params);
+
+    case 'download.waitClick':
+      return await waitClickDownload(params);
+
+    case 'download.list':
+      return await listGeneralDownloads(params);
+
+    case 'download.cleanup':
+      return await cleanupGeneralDownloads(params);
 
     default:
       throw new Error(`unknown method: ${method}`);

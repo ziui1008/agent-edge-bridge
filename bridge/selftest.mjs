@@ -370,7 +370,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '1.7.0', 'health 在线且版本为 1.7.0');
+  assert(h.extensionConnected === true && h.version === '1.8.0', 'health 在线且版本为 1.8.0');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1081,7 +1081,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '1.7.0' }),
+        getManifest: () => ({ version: '1.8.0' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1191,18 +1191,22 @@ try {
       const snapMod = await import('../extension/src/snapshot.js');
       const actMod = await import('../extension/src/actions.js');
       const mediaMod = await import('../extension/src/media.js');
+      const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '1.7.0' &&
+        stateMod.VERSION === '1.8.0' &&
           typeof utilsMod.execLight === 'function' &&
+          typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
           typeof cdpMod.cdp === 'function' &&
           typeof tabsMod.ensureTabAwake === 'function' &&
           typeof snapMod.computeSnapshotDiff === 'function' &&
           typeof actMod.captureWithPrimer === 'function' &&
           typeof mediaMod.capturePageAudio === 'function' &&
+          typeof mediaMod.startGeneralDownload === 'function' &&
+          typeof netMod.handleLightNetRpc === 'function' &&
           importChromeTouches === 0,
-        '全部 8 个 extension/src/*.js ESM 模块零环依赖导入成功且顶层零 chrome.* 调用',
+        '全部 9 个 extension/src/*.js ESM 模块零环依赖导入成功且顶层零 chrome.* 调用',
       );
 
       globalThis.chrome = rawChrome;
@@ -2403,16 +2407,21 @@ try {
       mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }) + '\n');
       const list = await mcpReq('tools/list', {});
       const tools = list.result?.tools || [];
+      const tTabs = tools.find((t) => t.name === 'edge_tabs');
       const tRead = tools.find((t) => t.name === 'edge_read');
       const tAct = tools.find((t) => t.name === 'edge_act');
       const tShot = tools.find((t) => t.name === 'edge_shot');
+      const tNet = tools.find((t) => t.name === 'edge_net');
+      const tAudio = tools.find((t) => t.name === 'capture_page_audio');
+      const tDl = tools.find((t) => t.name === 'edge_download');
       const allStrict = tools.every((t) => t.inputSchema?.additionalProperties === false);
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '1.7.0' &&
-          tools.length === 9 &&
+        init.result?.serverInfo?.version === '1.8.0' &&
+          tools.length === 10 &&
           allStrict &&
+          tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
           tRead?.inputSchema?.properties?.wake?.type === 'boolean' &&
           tRead?.inputSchema?.properties?.diff?.type === 'boolean' &&
           tRead?.inputSchema?.properties?.locator?.additionalProperties === false &&
@@ -2420,8 +2429,12 @@ try {
           tAct?.inputSchema?.properties?.autoWaitMs?.type === 'integer' &&
           tAct?.inputSchema?.properties?.locator?.additionalProperties === false &&
           tShot?.inputSchema?.properties?.wake?.type === 'boolean' &&
+          tNet?.inputSchema?.properties?.action?.enum?.includes('light_net_start') &&
+          tNet?.inputSchema?.properties?.action?.enum?.includes('mock_add') &&
+          tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
+          tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v1.7.0 / 9 工具 / additionalProperties:false 与 wake/diff/locator/autoWaitMs',
+        'mcp-server.mjs 离线暴露 v1.8.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2437,7 +2450,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '1.7.0', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '1.8.0', extensionConnected: true }));
           return;
         }
         if (req.url === '/rpc') {
@@ -2541,6 +2554,247 @@ try {
       );
     } finally {
       mockCliBridge.close();
+    }
+  }
+
+  // =========================================================================
+  // [13] v1.8.0 可观测性 (/trace & doctor)、通用下载隔离、无黄条抓包与 CDP Fetch Mock 回归
+  // =========================================================================
+  console.log('\n[13] v1.8.0 /trace、通用下载目录隔离、无黄条轻嗅探、CDP Mock 与 doctor 回归');
+  {
+    const trAll = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?limit=50')).text);
+    const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
+    assert(
+      trAll.ok === true &&
+        trAll.version === '1.8.0' &&
+        trAll.summary?.count > 0 &&
+        typeof trAll.summary?.p50Ms === 'number' &&
+        typeof trAll.summary?.p95Ms === 'number' &&
+        Array.isArray(trAll.items) &&
+        trErr.ok === true &&
+        trErr.items.every((it) => it.ok === false),
+      'GET /trace 返回环形追踪、p50/p95 统计与 onlyErrors 过滤',
+      `count=${trAll.summary?.count}, errors=${trAll.summary?.errors}, p95=${trAll.summary?.p95Ms}ms`,
+    );
+
+    const dlDir = join(homedir(), 'Downloads', 'agent_edge_downloads');
+    const dlDirExistedBefore = existsSync(dlDir);
+    const dlCustomRoot = join(tmpdir(), `agent-edge-dl-custom-${Date.now()}`);
+    const dlCustomRelocSrc = join(dlCustomRoot, 'report-raw.pdf');
+    const dlTempFile = join(dlDir, `selftest-dl-${Date.now()}.txt`);
+    const dlSymlinkTarget = join(tmpdir(), `agent-edge-dl-sym-target-${Date.now()}.txt`);
+    const dlSymlinkInDir = join(dlDir, `selftest-dl-sym-${Date.now()}.txt`);
+    mkdirSync(dlDir, { recursive: true });
+    mkdirSync(dlCustomRoot, { recursive: true });
+    writeFileSync(dlCustomRelocSrc, 'PDF-MOCK', 'utf8');
+    writeFileSync(dlTempFile, 'DL-TEMP', 'utf8');
+    writeFileSync(dlSymlinkTarget, 'KEEP-SAFE', 'utf8');
+
+    const v18Ext = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v18-ext' });
+    v18Ext.setOnFrame((f) => {
+      if (f.opcode !== 0x1) return;
+      let msg;
+      try {
+        msg = JSON.parse(f.payload.toString());
+      } catch {
+        return;
+      }
+      if (msg.type === 'ping') {
+        v18Ext.sendJson({ type: 'pong', t: Date.now() });
+        return;
+      }
+      if (!msg.method) return;
+      if (msg.method === 'download.start') {
+        v18Ext.sendJson({
+          id: msg.id,
+          ok: true,
+          result: {
+            success: true,
+            filePath: msg.params?.mockFilePath || dlTempFile,
+            url: msg.params?.url || 'https://example.test/report.pdf',
+            downloadId: Number(msg.params?.mockDownloadId || 7101),
+            mime: 'application/pdf',
+            fileSize: 8,
+            subdir: 'agent_edge_downloads',
+            ...(msg.params?.mockNeedsRelocate ? { needsRelocate: true, targetFilename: msg.params?.mockTargetFilename || 'agent_edge_downloads/report.pdf' } : {}),
+          },
+        });
+      } else if (msg.method === 'download.cleanup') {
+        v18Ext.sendJson({
+          id: msg.id,
+          ok: true,
+          result: {
+            removedPaths: [],
+            erasedDownloadIds: msg.params?.downloadId != null ? [Number(msg.params.downloadId)] : [],
+          },
+        });
+      } else if (msg.method === 'net.lightStart' || msg.method === 'net.lightStop' || msg.method === 'net.lightList') {
+        v18Ext.sendJson({ id: msg.id, ok: true, result: { zeroYellowBar: true, method: msg.method, items: [] } });
+      } else if (msg.method === 'mock.add' || msg.method === 'mock.list' || msg.method === 'mock.clear') {
+        v18Ext.sendJson({ id: msg.id, ok: true, result: { method: msg.method, count: msg.method === 'mock.add' ? 1 : 0 } });
+      } else {
+        v18Ext.sendJson({ id: msg.id, ok: true, result: { ok: true } });
+      }
+    });
+    v18Ext.sendJson({ type: 'hello', version: '1.8.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+    await sleep(120);
+
+    try {
+      const dlReloc = await rpcCall('download.start', {
+        url: 'https://example.test/report.pdf',
+        mockFilePath: dlCustomRelocSrc,
+        mockDownloadId: 7102,
+        mockNeedsRelocate: true,
+        mockTargetFilename: 'agent_edge_downloads/report-reloc.pdf',
+      });
+      const movedPath = dlReloc.result?.filePath || '';
+      const dlCleanById = await rpcCall('download.cleanup', { downloadId: 7102 });
+      assert(
+        dlReloc.ok &&
+          dlReloc.result?.relocated === true &&
+          movedPath.toLowerCase().includes('agent_edge_downloads') &&
+          !existsSync(dlCustomRelocSrc) &&
+          dlCleanById.ok &&
+          dlCleanById.result?.count === 1 &&
+          !existsSync(movedPath),
+        'download.start needsRelocate=true 原子移入 agent_edge_downloads/ 且按 downloadId 清理成功',
+      );
+
+      const dlMissing = await rpcCall('download.cleanup', {});
+      const dlTrav = await rpcCall('download.cleanup', { filePath: '../escape.pdf' });
+      const dlHost = await rpcCall('download.cleanup', {
+        filePath: process.platform === 'win32' ? 'C:\\Windows\\System32\\drivers\\etc\\hosts' : '/etc/hosts',
+      });
+      const dlSubdir = await rpcCall('download.cleanup', { filePath: join(dlDir, 'nested', 'x.pdf') });
+      const dlNull = await rpcCall('download.cleanup', { filePath: 'bad\0.pdf' });
+      assert(
+        dlMissing.status === 400 &&
+          dlTrav.status === 403 &&
+          dlHost.status === 403 &&
+          dlSubdir.status === 403 &&
+          dlNull.status === 403,
+        'download.cleanup 严格拦截缺参(400)及 ../越界/子目录/空字节(403)',
+      );
+
+      let dlSymCreated = false;
+      try {
+        symlinkSync(dlSymlinkTarget, dlSymlinkInDir);
+        dlSymCreated = true;
+      } catch {
+        /* symlink privilege optional */
+      }
+      if (dlSymCreated) {
+        const dlSym = await rpcCall('download.cleanup', { filePath: dlSymlinkInDir });
+        assert(dlSym.status === 403 && existsSync(dlSymlinkTarget), 'download.cleanup 拒绝清理符号链接且不触碰目标文件 (403)');
+      }
+
+      const dlCleanValid = await rpcCall('download.cleanup', { filePath: dlTempFile });
+      assert(dlCleanValid.ok && dlCleanValid.result?.count === 1 && !existsSync(dlTempFile), 'download.cleanup 正常清理 agent_edge_downloads 内文件');
+
+      const mediaMod = await import('../extension/src/media.js');
+      const utilsMod = await import('../extension/src/utils.js');
+      const cdpMod = await import('../extension/src/cdp.js');
+      const stateMod = await import('../extension/src/state.js');
+      assert(
+        mediaMod.extFromMimeOrUrl('application/vnd.apple.mpegurl', 'https://a.test/x') === 'm3u8' &&
+          mediaMod.buildTargetDownloadFilename('../evil/report.pdf', '', '').startsWith('agent_edge_downloads/report.pdf') &&
+          mediaMod.isValidAgentDownloadPath('E:\\Download\\agent_edge_downloads\\a.pdf') === true &&
+          mediaMod.isValidAgentDownloadPath('E:\\Download\\other\\a.pdf') === false &&
+          Buffer.from(utilsMod.utf8ToBase64('你好v1.8'), 'base64').toString('utf8') === '你好v1.8',
+        'media.js HLS/通用下载路径规范化与 utils.js UTF-8 Base64 编码正确',
+      );
+
+      const prevChrome = globalThis.chrome;
+      const sentCmds = [];
+      let evtListener = null;
+      globalThis.chrome = {
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          getTargets: async () => [],
+          sendCommand: async (target, method, params) => {
+            sentCmds.push({ tabId: target.tabId, method, params });
+            return {};
+          },
+          onEvent: { addListener: (fn) => { evtListener = fn; } },
+          onDetach: { addListener: () => {} },
+        },
+      };
+      try {
+        cdpMod.registerDebuggerListeners();
+        const rAdd1 = await cdpMod.handleCdpRpc('mock.add', { tabId: 88, urlPattern: '/api/user', json: { ok: true, v: 18 }, status: 201 });
+        const rAdd2 = await cdpMod.handleCdpRpc('mock.add', { tabId: 88, urlPattern: '/ads/', block: true });
+        evtListener({ tabId: 88 }, 'Fetch.requestPaused', { requestId: 'req-1', request: { url: 'https://t.local/api/user', method: 'GET', headers: {} } });
+        evtListener({ tabId: 88 }, 'Fetch.requestPaused', { requestId: 'req-2', request: { url: 'https://t.local/ads/banner.js', method: 'GET', headers: {} } });
+        evtListener({ tabId: 88 }, 'Fetch.requestPaused', { requestId: 'req-3', request: { url: 'https://t.local/other', method: 'GET', headers: {} } });
+        const rList = await cdpMod.handleCdpRpc('mock.list', { tabId: 88 });
+        const rClear = await cdpMod.handleCdpRpc('mock.clear', { tabId: 88 });
+        const fulfillCmd = sentCmds.find((c) => c.method === 'Fetch.fulfillRequest' && c.params.requestId === 'req-1');
+        const failCmd = sentCmds.find((c) => c.method === 'Fetch.failRequest' && c.params.requestId === 'req-2');
+        const contCmd = sentCmds.find((c) => c.method === 'Fetch.continueRequest' && c.params.requestId === 'req-3');
+        const disableCmd = sentCmds.find((c) => c.method === 'Fetch.disable' && c.tabId === 88);
+        assert(
+          rAdd1.added &&
+            rAdd2.added &&
+            fulfillCmd?.params?.responseCode === 201 &&
+            Buffer.from(fulfillCmd.params.body, 'base64').toString('utf8') === '{"ok":true,"v":18}' &&
+            failCmd?.params?.errorReason === 'BlockedByClient' &&
+            !!contCmd &&
+            rList.count === 2 &&
+            rList.rules[0].hits === 1 &&
+            rClear.cleared &&
+            rClear.remaining === 0 &&
+            !!disableCmd,
+          'cdp.js Fetch Mock (fulfill JSON / fail block / continue fallback / hits 统计 / clear 禁用 Fetch) 全链路通过',
+        );
+      } finally {
+        stateMod.clearTabState(88);
+        globalThis.chrome = prevChrome;
+      }
+
+      const runCtlV18 = (args) =>
+        new Promise((resolveRun) => {
+          const ch = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...args], {
+            cwd: HERE,
+            env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`, BRIDGE_WS_PORT: String(WS_PORT) },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          ch.stdout.on('data', (d) => (out += d.toString()));
+          ch.stderr.on('data', (d) => (err += d.toString()));
+          ch.on('exit', (code) => resolveRun({ code, out, err }));
+        });
+      const rDoc = await runCtlV18(['doctor', '--json']);
+      const docObj = JSON.parse(rDoc.out || '{}');
+      const rTr = await runCtlV18(['trace', '--limit', '10']);
+      const trObj = JSON.parse(rTr.out || '{}');
+      assert(
+        rDoc.code === 0 &&
+          docObj.ok === true &&
+          Array.isArray(docObj.checks) &&
+          docObj.checks.some((c) => c.name === 'bridge_service' && c.status === 'pass') &&
+          rTr.code === 0 &&
+          trObj.ok === true &&
+          typeof trObj.summary?.p95Ms === 'number',
+        'ctl.mjs doctor --json 与 trace 命令执行正常',
+      );
+    } finally {
+      v18Ext.sock.destroy();
+      await sleep(60);
+      for (const f of [dlTempFile, dlCustomRelocSrc, dlSymlinkInDir, dlSymlinkTarget]) {
+        try {
+          rmSync(f, { force: true });
+        } catch {}
+      }
+      try {
+        rmSync(dlCustomRoot, { recursive: true, force: true });
+      } catch {}
+      if (!dlDirExistedBefore) {
+        try {
+          rmSync(dlDir, { recursive: false });
+        } catch {}
+      }
     }
   }
 

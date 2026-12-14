@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.7.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.8.0）
 //
 // 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
-// 支持 zero-bar 只读 / Snapshot 3.0 (diff+locator+iframe+ShadowDOM+ref+SoM) / 休眠唤醒 (--wake) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
+// 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / trace & doctor 诊断
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   sleep,
   die,
   rpc,
   health,
+  trace,
   ensureReady,
   startBridgeDetached,
   shutdownBridge,
@@ -46,6 +51,12 @@ import {
   netStop,
   netList,
   netBody,
+  lightNetStart,
+  lightNetStop,
+  lightNetList,
+  mockAdd,
+  mockList,
+  mockClear,
   consoleStart,
   consoleStop,
   consoleList,
@@ -72,7 +83,13 @@ import {
   waitDom,
   capturePageAudio,
   cleanupDownloadedAudio,
+  downloadStart,
+  downloadWaitClick,
+  downloadList,
+  downloadCleanup,
 } from './client.mjs';
+
+const CTL_HERE = dirname(fileURLToPath(import.meta.url));
 
 const rawArgs = process.argv.slice(2);
 let leadingAgent = '';
@@ -106,7 +123,7 @@ const VALUE_FLAGS = new Set([
   'body', 'headers', 'value', 'label', 'target-label', 'index', 'area', 'key', 'prompt',
   'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
   'agent', 'browser', 'client', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
-  'locator', 'role', 'name', 'auto-wait',
+  'locator', 'role', 'name', 'auto-wait', 'status', 'json-body', 'error-reason', 'rule-id', 'kind', 'max-body', 'remux-format', 'max-segments',
 ]);
 
 function parseArgs(args) {
@@ -457,6 +474,140 @@ const cmds = {
       console.log(JSON.stringify({ ok: false, running: false, error: 'bridge offline' }, null, 2));
       process.exitCode = 1;
     }
+  },
+
+  async trace() {
+    const res = await trace({
+      limit: flags.limit != null ? Number(flags.limit) : 50,
+      onlyErrors: !!flags.errors,
+      method: flags.method ? String(flags.method) : '',
+      browser: flags.browser ? String(flags.browser) : '',
+      clientId: flags.client ? String(flags.client) : '',
+      clear: !!flags.clear,
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async doctor() {
+    const checks = [];
+    const push = (name, status, detail, fix = '') => checks.push({ name, status, detail, ...(fix ? { fix } : {}) });
+
+    const major = Number(process.versions.node.split('.')[0] || 0);
+    push('node_runtime', major >= 18 ? 'pass' : 'fail', `Node ${process.version}`, major < 18 ? '请升级至 Node.js >= 18' : '');
+
+    let manifestVer = null;
+    const manifestPath = resolve(CTL_HERE, '..', 'extension', 'manifest.json');
+    if (existsSync(manifestPath)) {
+      try {
+        manifestVer = JSON.parse(readFileSync(manifestPath, 'utf8')).version || null;
+        push('extension_manifest', 'pass', `manifest.json v${manifestVer || '?'} (${manifestPath})`);
+      } catch (e) {
+        push('extension_manifest', 'fail', `无法解析 manifest.json: ${e.message}`);
+      }
+    } else {
+      push('extension_manifest', 'warn', `未找到同级扩展目录: ${manifestPath}`);
+    }
+
+    let h = null;
+    try {
+      h = await health();
+      push(
+        'bridge_service',
+        h && h.ok ? 'pass' : 'fail',
+        `v${h.version} pid=${h.pid} ws=${h.wsPort} http=${h.httpPort} rss=${h.memoryRssMB}MB uptime=${h.uptimeSec}s`,
+      );
+    } catch {
+      push('bridge_service', 'fail', '本地桥未运行或不可达', '运行 edge-ctl start 或 start-bridge.ps1');
+    }
+
+    if (h && h.ok) {
+      const exts = Array.isArray(h.extensions) ? h.extensions : [];
+      if (!exts.length) {
+        push('extensions_connected', 'fail', '无在线扩展连接', '在 Edge/Chrome 扩展页确认 Agent Edge Bridge 已启用并刷新');
+      } else {
+        const desc = exts.map((e) => `${e.browser || 'unknown'}[${e.clientId || '?'}] v${e.version || '?'}${e.isPrimary ? '(primary)' : '(standby)'}`).join(', ');
+        const mismatched = manifestVer ? exts.filter((e) => e.version && e.version !== manifestVer) : [];
+        if (mismatched.length) {
+          push(
+            'extensions_connected',
+            'warn',
+            `已连接 ${exts.length} 个扩展但版本未对齐磁盘 v${manifestVer}: ${desc}`,
+            '在 edge://extensions/ 与 chrome://extensions/ 点击刷新 🔄 激活最新版本',
+          );
+        } else {
+          push('extensions_connected', 'pass', `已连接 ${exts.length} 个扩展: ${desc}`);
+        }
+      }
+    }
+
+    if (process.platform === 'win32') {
+      const st = spawnSync('schtasks.exe', ['/Query', '/TN', 'Agent-Edge-Bridge'], { windowsHide: true, encoding: 'utf8', timeout: 4000 });
+      if (st.status === 0) {
+        push('windows_autostart', 'pass', '计划任务 Agent-Edge-Bridge 已注册');
+      } else {
+        push('windows_autostart', 'warn', '未检测到计划任务 Agent-Edge-Bridge', '可运行 runtime/bridge/install-autostart.ps1 安装开机自启');
+      }
+    }
+
+    for (const sub of ['agent_edge_audio', 'agent_edge_downloads']) {
+      const dir = resolve(homedir(), 'Downloads', sub);
+      if (existsSync(dir)) {
+        try {
+          const st = lstatSync(dir);
+          if (st.isSymbolicLink()) {
+            push(`dir_${sub}`, 'fail', `${dir} 为符号链接（安全校验将拒绝写入与清理）`, `请移除符号链接并改用常规目录 ${dir}`);
+          } else {
+            push(`dir_${sub}`, 'pass', `${dir} 正常`);
+          }
+        } catch (e) {
+          push(`dir_${sub}`, 'warn', `无法检查 ${dir}: ${e.message}`);
+        }
+      } else {
+        push(`dir_${sub}`, 'pass', `${dir} 尚未创建（首次捕获/下载时按需创建）`);
+      }
+    }
+
+    const ff = spawnSync('ffmpeg', ['-version'], { windowsHide: true, encoding: 'utf8', timeout: 3000 });
+    if (!ff.error && ff.status === 0) {
+      const firstLine = String(ff.stdout || '').split(/\r?\n/)[0] || 'available';
+      push('optional_ffmpeg', 'pass', `可选 ffmpeg 可用 (${firstLine.slice(0, 60)})`);
+    } else {
+      push('optional_ffmpeg', 'info', '未安装可选 ffmpeg（HLS 捕获将零依赖输出原生 .ts/.aac，不影响核心功能）');
+    }
+
+    const mcpPath = resolve(homedir(), '.gemini', 'config', 'mcp_config.json');
+    if (existsSync(mcpPath)) {
+      try {
+        const cfg = JSON.parse(readFileSync(mcpPath, 'utf8'));
+        const servers = cfg.mcpServers || {};
+        const hasEdge = !!servers['edge-bridge'];
+        const hasChrome = !!servers['chrome-bridge'];
+        const edgeBrowser = servers['edge-bridge']?.env?.BRIDGE_BROWSER || '';
+        const chromeBrowser = servers['chrome-bridge']?.env?.BRIDGE_BROWSER || servers['chrome-bridge']?.env?.BRIDGE_CLIENT_ID || '';
+        if (hasEdge && hasChrome && !edgeBrowser) {
+          push('mcp_config', 'warn', `已注册 edge-bridge 与 chrome-bridge，但 edge-bridge 未显式配置 BRIDGE_BROWSER`, '建议为 edge-bridge 添加 env.BRIDGE_BROWSER="edge"');
+        } else {
+          push('mcp_config', 'pass', `mcp_config.json 已配置 (edge-bridge=${hasEdge ? edgeBrowser || 'default' : 'none'}, chrome-bridge=${hasChrome ? chromeBrowser || 'default' : 'none'})`);
+        }
+      } catch (e) {
+        push('mcp_config', 'warn', `mcp_config.json 解析失败: ${e.message}`);
+      }
+    }
+
+    const failCount = checks.filter((c) => c.status === 'fail').length;
+    const warnCount = checks.filter((c) => c.status === 'warn').length;
+    const report = { ok: failCount === 0, failCount, warnCount, checks };
+    if (flags.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
+      console.log(`Agent Edge Bridge Doctor (v1.8.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      for (const c of checks) {
+        console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
+        if (c.fix) console.log(`      -> 建议: ${c.fix}`);
+      }
+    }
+    if (failCount > 0) process.exitCode = 1;
   },
 
   async start() {
@@ -1032,8 +1183,146 @@ const cmds = {
       const requestId = restPos[0];
       if (!requestId) die('用法: edge-ctl net body <tab> <requestId> [--max N]');
       console.log(JSON.stringify(await netBody(tabId, requestId, { maxChars: Number(flags.max || 16000) }), null, 2));
+    } else if (sub === 'light-start') {
+      console.log(
+        JSON.stringify(
+          await lightNetStart(tabId, {
+            max: Number(flags.max || 200),
+            maxBodyChars: Number(flags['max-body'] || 4000),
+            includeStatic: !!flags['include-static'],
+            filter: flags.filter || '',
+            clear: !flags['no-clear'],
+            wake: !!flags.wake,
+          }),
+          null,
+          2,
+        ),
+      );
+    } else if (sub === 'light-stop') {
+      console.log(JSON.stringify(await lightNetStop(tabId, { clear: !!flags.clear, wake: !!flags.wake }), null, 2));
+    } else if (sub === 'light-list') {
+      console.log(
+        JSON.stringify(
+          await lightNetList(tabId, {
+            filter: flags.filter || '',
+            method: flags.method || '',
+            kind: flags.kind || '',
+            limit: Number(flags.limit || 100),
+            clear: !!flags.clear,
+            includeBodies: !flags['no-bodies'],
+            wake: !!flags.wake,
+          }),
+          null,
+          2,
+        ),
+      );
     } else {
-      die('用法: edge-ctl net <start|stop|list|body> <tab> [参数]');
+      die('用法: edge-ctl net <start|stop|list|body|light-start|light-stop|light-list> <tab> [参数]');
+    }
+  },
+
+  async mock() {
+    await ensureReady({ autoStart: true });
+    const sub = pos[0];
+    const tabArgs = pos.slice(1);
+    const { tabId, restPos } = await resolveTabFromArgs(tabArgs, flags);
+    if (sub === 'add') {
+      const urlPattern = flags.pattern || restPos[0] || '';
+      if (!urlPattern) die('用法: edge-ctl mock add <tab> <urlPattern> [--status 200] [--body "..."] [--json-body "..."] [--block] [--method GET]');
+      const headers = flags.headers ? JSON.parse(flags.headers) : null;
+      const jsonVal = flags['json-body'] !== undefined ? JSON.parse(String(flags['json-body'])) : undefined;
+      console.log(
+        JSON.stringify(
+          await mockAdd(tabId, {
+            urlPattern,
+            method: flags.method || '',
+            status: flags.status != null ? Number(flags.status) : 200,
+            headers,
+            ...(flags.body !== undefined ? { body: String(flags.body) } : {}),
+            ...(jsonVal !== undefined ? { json: jsonVal } : {}),
+            block: !!flags.block,
+            errorReason: flags['error-reason'] || '',
+          }),
+          null,
+          2,
+        ),
+      );
+    } else if (sub === 'list') {
+      console.log(JSON.stringify(await mockList(tabId), null, 2));
+    } else if (sub === 'clear') {
+      console.log(JSON.stringify(await mockClear(tabId, { ruleId: flags['rule-id'] || restPos[0] || null }), null, 2));
+    } else {
+      die('用法: edge-ctl mock <add|list|clear> <tab> [参数]');
+    }
+  },
+
+  async download() {
+    const sub = pos[0];
+    const restArgs = pos.slice(1);
+    if (sub === 'start') {
+      await ensureReady({ autoStart: true });
+      const url = flags.url || restArgs[0];
+      if (!url) die('用法: edge-ctl download start <url> [--filename <name>] [--timeout <ms>]');
+      const res = await downloadStart({
+        url,
+        ...(flags.filename ? { filename: String(flags.filename) } : {}),
+        ...(flags.timeout ? { timeoutMs: optNumFlag(flags, 'timeout', { integer: true, min: 1000 }) } : {}),
+        wake: !!flags.wake,
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'wait-click') {
+      await ensureReady({ autoStart: true });
+      const { tabId, restPos } = await resolveTabFromArgs(restArgs, flags);
+      const selector = flags.sel || restPos[0] || null;
+      const res = await downloadWaitClick({
+        tabId,
+        ...(selector ? { selector } : {}),
+        ...(flags.pattern ? { urlPattern: String(flags.pattern) } : {}),
+        ...(flags.filename ? { filename: String(flags.filename) } : {}),
+        ...(flags.timeout ? { timeoutMs: optNumFlag(flags, 'timeout', { integer: true, min: 1000 }) } : {}),
+        wake: !!flags.wake,
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'list') {
+      await ensureReady({ autoStart: true });
+      console.log(JSON.stringify(await downloadList({ limit: Number(flags.limit || 50) }), null, 2));
+    } else if (sub === 'cleanup') {
+      const filePaths = [...restArgs];
+      if (flags.file !== undefined) {
+        const f = optStrFlag(flags, 'file');
+        if (f) filePaths.push(f);
+      }
+      let downloadId = null;
+      if (flags['download-id'] !== undefined) {
+        const rawId = optStrFlag(flags, 'download-id');
+        if (!/^\d+$/.test(rawId.trim())) die(`参数 --download-id 必须为正整数: ${rawId}`);
+        const parsed = Number(rawId.trim());
+        if (!Number.isSafeInteger(parsed) || parsed <= 0) die(`参数 --download-id 必须为正整数: ${rawId}`);
+        downloadId = parsed;
+      }
+      const all = !!flags.all;
+      if (!filePaths.length && downloadId == null && !all) {
+        die('用法: edge-ctl download cleanup [<filePath...>] [--file <path>] [--download-id <id>] [--all]');
+      }
+      if (downloadId != null) {
+        await ensureReady({ autoStart: true });
+      } else {
+        try {
+          await health();
+        } catch {
+          const h = await startBridgeDetached({ waitSec: 6 });
+          if (!h) die('启动桥失败');
+        }
+      }
+      const res = await downloadCleanup({
+        ...(filePaths.length === 1 ? { filePath: filePaths[0] } : {}),
+        ...(filePaths.length > 1 ? { filePaths } : {}),
+        ...(downloadId != null ? { downloadId } : {}),
+        all,
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      die('用法: edge-ctl download <start|wait-click|list|cleanup> [参数]');
     }
   },
 
@@ -1144,6 +1433,8 @@ const cmds = {
       selector,
       urlPattern,
       filename,
+      ...(flags.remux ? { remux: true, remuxFormat: flags['remux-format'] ? optStrFlag(flags, 'remux-format') : 'mp4' } : {}),
+      ...(flags['max-segments'] !== undefined ? { maxSegments: optNumFlag(flags, 'max-segments', { integer: true, min: 1 }) } : {}),
       wake: !!flags.wake,
     });
     console.log(JSON.stringify(res, null, 2));
@@ -1203,13 +1494,13 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.7.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v1.8.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
-生命周期、租约与历史:
-  health [--ensure] | start | stop | restart
-  tabs [--json] | open <url> [--bg] | close <id...> | --blanks
+生命周期、诊断、租约与历史:
+  health [--ensure] | doctor [--json] | trace [--limit N] [--errors] [--method <m>] [--clear]
+  start | stop | restart | tabs [--json] | open <url> [--bg] | close <id...> | --blanks
   claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] | release [tabId] --agent <id> [--close] | leases
   activate <tab> | focus <tab> | detach <tab> | --all
   back <tab> | forward <tab> | reload <tab> [--hard]
@@ -1231,14 +1522,16 @@ if (!fn) {
   drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy> [--mode auto|dom|wheel] [--sel "<css>"] [--wake]
   dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]
 
-音频提取与清理:
-  capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--filename <name>] [--wake] [--json]
+音频/HLS 提取与通用文件下载（隔离目录）:
+  capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--filename <name>] [--remux] [--remux-format mp4|mp3|m4a] [--wake] [--json]
   cleanup-audio [<filePath...>] [--file <path>] [--download-id <id>] [--all] [--json]
+  download <start <url> | wait-click <tab> [sel] | list | cleanup [<path...>] [--download-id <id>] [--all]>
 
-截图 / PDF / 抓包 / 批量:
+截图 / PDF / 抓包 / Mock / 批量:
   shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale] [--wake]
   pdf <tab> [out.pdf] [--landscape] [--ranges "1-2"]
-  net <start|stop|list|body> <tab> [--filter <re>] [--type XHR]
+  net <start|stop|list|body|light-start|light-stop|light-list> <tab> [--filter <re>] [--type XHR]
+  mock <add|list|clear> <tab> [<pattern>] [--status 200] [--body "..."] [--json-body "..."] [--block]
   console <start|stop|list> <tab> [--level error]
   batch <steps.json | --stdin>
   rpc / cdp`);

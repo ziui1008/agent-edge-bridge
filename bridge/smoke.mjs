@@ -1,4 +1,4 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.7.0）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.8.0）
 //
 //   node smoke.mjs [tabId | --tab <tabId>] [--require-audio]
 
@@ -25,6 +25,14 @@ import {
   netStart,
   netList,
   netStop,
+  lightNetStart,
+  lightNetList,
+  lightNetStop,
+  mockAdd,
+  mockList,
+  mockClear,
+  trace,
+  downloadCleanup,
   consoleStart,
   consoleList,
   consoleStop,
@@ -120,6 +128,20 @@ const main = async () => {
     // 确认以上只读操作全程没有附着 debugger（零黄条）
     const stBeforeAttach = await rpc('status.get', {});
     check('只读全链路零黄条验证', Array.isArray(stBeforeAttach.attachedTabs) && stBeforeAttach.attachedTabs.length === 0);
+
+    // v1.8.0 零黄条 light_net 轻嗅探验证（若扩展已刷新为 v1.8.0）
+    if (/^1\.8\./.test(extVer)) {
+      const lnStart = await lightNetStart(tabId, { max: 50 });
+      await pageFetch(tabId, '/', { maxChars: 120 });
+      const lnList = await lightNetList(tabId, { limit: 10 });
+      await lightNetStop(tabId, { clear: true });
+      const stAfterLight = await rpc('status.get', {});
+      check(
+        'light_net 零黄条 Fetch 轻嗅探',
+        lnStart?.zeroYellowBar === true && lnList?.count >= 1 && Array.isArray(stAfterLight.attachedTabs) && stAfterLight.attachedTabs.length === 0,
+        `captured=${lnList?.count || 0}`,
+      );
+    }
   }
 
   // 2) 并发 RPC 碰撞测试
@@ -259,8 +281,31 @@ const main = async () => {
         badCleanRejected = /403|拒绝|禁止|\.\./.test(String(e?.message || e || ''));
       }
       check('cleanupDownloadedAudio 越界路径拦截', badCleanRejected);
+
+      if (/^1\.8\./.test(extVer)) {
+        const mAdd = await mockAdd(tabId, { urlPattern: '/__agent_smoke_mock__', json: { mocked: true, v: 18 }, status: 200 });
+        const mHit = await ev(tabId, "fetch('/__agent_smoke_mock__').then(r => r.json()).catch(e => ({ err: String(e) }))");
+        const mList = await mockList(tabId);
+        await mockClear(tabId);
+        check(
+          'CDP Fetch Mock 请求拦截与 JSON 注入',
+          mAdd?.added === true && mHit?.mocked === true && mHit?.v === 18 && mList?.rules?.[0]?.hits >= 1,
+          `hits=${mList?.rules?.[0]?.hits || 0}`,
+        );
+
+        const tr = await trace({ limit: 10 });
+        check('GET /trace 桥端追踪指标', tr?.ok === true && tr.summary?.count > 0, `p50=${tr.summary?.p50Ms}ms p95=${tr.summary?.p95Ms}ms`);
+
+        let badDlRejected = false;
+        try {
+          await downloadCleanup({ filePath: '../bad.pdf' });
+        } catch (e) {
+          badDlRejected = /403|拒绝|禁止|\.\./.test(String(e?.message || e || ''));
+        }
+        check('downloadCleanup 越界路径拦截', badDlRejected);
+      }
     } else {
-      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.7.0 全部新特性（Snapshot 3.0、休眠智能唤醒、动作自愈、连截稳态、静默音频提取与清理）。`);
+      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.8.0 全部新特性。`);
     }
   } else {
     log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.7.0 全部新特性。');

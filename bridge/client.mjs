@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.7.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.8.0）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -189,6 +189,21 @@ export async function rpc(
 export async function health() {
   const { buf } = await request('GET', '/health', { timeoutMs: 4000 });
   return JSON.parse(buf.toString('utf8'));
+}
+
+export async function trace({ limit = 50, onlyErrors = false, method = '', browser = '', clientId = '', clear = false } = {}) {
+  const qs = new URLSearchParams();
+  if (limit != null) qs.set('limit', String(limit));
+  if (onlyErrors) qs.set('onlyErrors', '1');
+  if (method) qs.set('method', String(method));
+  if (browser) qs.set('browser', normalizeBrowserName(browser));
+  if (clientId) qs.set('clientId', String(clientId).trim());
+  if (clear) qs.set('clear', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { status, buf } = await request('GET', `/trace${suffix}`, { timeoutMs: 5000 });
+  const j = JSON.parse(buf.toString('utf8'));
+  if (!j.ok) throw new Error(j.error || `HTTP ${status}`);
+  return j;
 }
 
 export async function startBridgeDetached({ waitSec = 6 } = {}) {
@@ -1043,7 +1058,20 @@ export async function domClick(
 
 export async function capturePageAudio(
   tabId,
-  { allFrames = true, triggerPlay = true, waitMs = 450, timeoutMs = 30000, selector = null, urlPattern = null, filename = null, wake = false } = {},
+  {
+    allFrames = true,
+    triggerPlay = true,
+    waitMs = 450,
+    timeoutMs = 30000,
+    selector = null,
+    urlPattern = null,
+    filename = null,
+    remux = false,
+    remuxFormat = 'mp4',
+    maxSegments = null,
+    concurrency = null,
+    wake = false,
+  } = {},
 ) {
   const effTimeoutMs = Number(timeoutMs) || 30000;
   return await rpc(
@@ -1057,15 +1085,78 @@ export async function capturePageAudio(
       ...(selector ? { selector } : {}),
       ...(urlPattern ? { urlPattern } : {}),
       ...(filename ? { filename } : {}),
+      ...(remux ? { remux: true, remuxFormat: String(remuxFormat || 'mp4') } : {}),
+      ...(maxSegments != null ? { maxSegments: Number(maxSegments) } : {}),
+      ...(concurrency != null ? { concurrency: Number(concurrency) } : {}),
       ...(wake ? { wake: true } : {}),
     },
-    Math.max(35000, effTimeoutMs + 10000),
+    Math.max(35000, effTimeoutMs + (remux ? 65000 : 10000)),
   );
 }
 
 export async function cleanupDownloadedAudio({ filePath = null, filePaths = null, downloadId = null, all = false } = {}) {
   return await rpc(
     'audio.cleanup',
+    {
+      ...(filePath ? { filePath } : {}),
+      ...(Array.isArray(filePaths) && filePaths.length ? { filePaths } : {}),
+      ...(downloadId != null ? { downloadId } : {}),
+      ...(all ? { all: true } : {}),
+    },
+    20000,
+  );
+}
+
+export async function downloadStart({ url, tabId = null, filename = null, timeoutMs = 60000, frameId = null, wake = false } = {}) {
+  const effTimeoutMs = Number(timeoutMs) || 60000;
+  return await rpc(
+    'download.start',
+    {
+      url,
+      ...(tabId != null ? { tabId } : {}),
+      ...(filename ? { filename } : {}),
+      timeoutMs: effTimeoutMs,
+      ...(frameId != null ? { frameId } : {}),
+      ...(wake ? { wake: true } : {}),
+    },
+    Math.max(20000, effTimeoutMs + 10000),
+  );
+}
+
+export async function downloadWaitClick({
+  tabId = null,
+  selector = null,
+  urlPattern = null,
+  filename = null,
+  timeoutMs = 30000,
+  frameId = null,
+  allFrames = true,
+  wake = false,
+} = {}) {
+  const effTimeoutMs = Number(timeoutMs) || 30000;
+  return await rpc(
+    'download.waitClick',
+    {
+      ...(tabId != null ? { tabId } : {}),
+      ...(selector ? { selector } : {}),
+      ...(urlPattern ? { urlPattern } : {}),
+      ...(filename ? { filename } : {}),
+      timeoutMs: effTimeoutMs,
+      ...(frameId != null ? { frameId } : {}),
+      allFrames: allFrames !== false,
+      ...(wake ? { wake: true } : {}),
+    },
+    Math.max(20000, effTimeoutMs + 10000),
+  );
+}
+
+export async function downloadList({ limit = 50 } = {}) {
+  return await rpc('download.list', { limit: Number(limit) || 50 }, 15000);
+}
+
+export async function downloadCleanup({ filePath = null, filePaths = null, downloadId = null, all = false } = {}) {
+  return await rpc(
+    'download.cleanup',
     {
       ...(filePath ? { filePath } : {}),
       ...(Array.isArray(filePaths) && filePaths.length ? { filePaths } : {}),
@@ -1105,6 +1196,89 @@ export async function netList(tabId, { filter = '', type = '', limit = 100, clea
 }
 export async function netBody(tabId, requestId, { maxChars = 16000 } = {}) {
   return await rpc('net.body', { tabId, requestId, maxChars }, 20000);
+}
+
+export async function lightNetStart(
+  tabId,
+  { max = 200, maxBodyChars = 4000, includeStatic = false, filter = '', clear = true, wake = false } = {},
+) {
+  return await rpc(
+    'net.lightStart',
+    { tabId, max, maxBodyChars, includeStatic: !!includeStatic, filter, clear: clear !== false, ...(wake ? { wake: true } : {}) },
+    wake ? 30000 : 12000,
+  );
+}
+
+export async function lightNetStop(tabId, { clear = false, wake = false } = {}) {
+  return await rpc('net.lightStop', { tabId, clear: !!clear, ...(wake ? { wake: true } : {}) }, wake ? 30000 : 10000);
+}
+
+export async function lightNetList(
+  tabId,
+  { filter = '', method = '', kind = '', limit = 100, clear = false, includeBodies = true, wake = false } = {},
+) {
+  return await rpc(
+    'net.lightList',
+    {
+      tabId,
+      filter,
+      method,
+      kind,
+      limit,
+      clear: !!clear,
+      includeBodies: includeBodies !== false,
+      ...(wake ? { wake: true } : {}),
+    },
+    wake ? 30000 : 12000,
+  );
+}
+
+export async function mockAdd(
+  tabId,
+  {
+    urlPattern,
+    method = '',
+    action = '',
+    status = 200,
+    headers = null,
+    body = undefined,
+    json = undefined,
+    isBase64 = false,
+    block = false,
+    errorReason = '',
+    requestHeaders = null,
+    overrideUrl = '',
+    overrideMethod = '',
+  } = {},
+) {
+  return await rpc(
+    'mock.add',
+    {
+      tabId,
+      urlPattern,
+      ...(method ? { method } : {}),
+      ...(action ? { action } : {}),
+      ...(status != null ? { status: Number(status) } : {}),
+      ...(headers ? { headers } : {}),
+      ...(body !== undefined ? { body } : {}),
+      ...(json !== undefined ? { json } : {}),
+      ...(isBase64 ? { isBase64: true } : {}),
+      ...(block ? { block: true } : {}),
+      ...(errorReason ? { errorReason } : {}),
+      ...(requestHeaders ? { requestHeaders } : {}),
+      ...(overrideUrl ? { overrideUrl } : {}),
+      ...(overrideMethod ? { overrideMethod } : {}),
+    },
+    15000,
+  );
+}
+
+export async function mockList(tabId) {
+  return await rpc('mock.list', { tabId }, 10000);
+}
+
+export async function mockClear(tabId, { ruleId = null } = {}) {
+  return await rpc('mock.clear', { tabId, ...(ruleId ? { ruleId } : {}) }, 10000);
 }
 
 export async function consoleStart(tabId, { max = 200 } = {}) {

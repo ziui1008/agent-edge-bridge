@@ -1,8 +1,8 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v1.7.0）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v1.8.0）
 //
 // 两条通道：
-//   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / audio.capture / audio.cleanup / page.fetch / storage / nav.history，不弹黄条）
-//   2) 完整 CDP 通道：chrome.debugger（交互 / 自动切焦点截图 / PDF / 上传 / 拖拽 / 网络抓包 / Console 捕获 / 弹窗拦截）
+//   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history，不弹黄条）
+//   2) 完整 CDP 通道：chrome.debugger（交互 / 自动切焦点截图 / PDF / 上传 / 拖拽 / 网络抓包 & Fetch Mock / Console 捕获 / 弹窗拦截）
 
 import { VERSION as STATE_VERSION, wsState } from './src/state.js';
 import {
@@ -18,8 +18,9 @@ import { TAB_METHODS, resolveTabId, registerTabListeners, handleTabRpc } from '.
 import { SNAPSHOT_METHODS, handleSnapshotRpc } from './src/snapshot.js';
 import { ACTION_METHODS, handleActionRpc } from './src/actions.js';
 import { MEDIA_METHODS, registerMediaListeners, handleMediaRpc } from './src/media.js';
+import { LIGHT_NET_METHODS, handleLightNetRpc } from './src/network.js';
 
-export const VERSION = STATE_VERSION || '1.7.0';
+export const VERSION = STATE_VERSION || '1.8.0';
 
 async function handle(msg) {
   const { method } = msg;
@@ -42,6 +43,9 @@ async function handle(msg) {
   }
   if (MEDIA_METHODS.has(method)) {
     return await handleMediaRpc(method, params);
+  }
+  if (LIGHT_NET_METHODS.has(method)) {
+    return await handleLightNetRpc(method, params);
   }
   if (CDP_METHODS.has(method)) {
     return await handleCdpRpc(method, params);

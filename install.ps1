@@ -1,4 +1,4 @@
-﻿# install.ps1 — Agent Edge Bridge (v1.7.0) 一键安装/卸载脚本（Windows）
+﻿# install.ps1 — Agent Edge Bridge (v1.8.0) 一键安装/卸载脚本（Windows）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -214,7 +214,7 @@ if (-not $SkipAutostart) {
 }
 
 Write-Host ''
-Write-Host '================ 安装完成 (v1.7.0) ================'
+Write-Host '================ 安装完成 (v1.8.0) ================'
 Write-Host '请继续完成以下两步即可使用：'
 Write-Host '  1. 在 Microsoft Edge 中打开 edge://extensions/（或 Chrome 打开 chrome://extensions/）'
 Write-Host '     开启右上角「开发人员模式」 -> 点击「加载解压缩的扩展」（升级用户请点击刷新 🔄）-> 选择目录：'

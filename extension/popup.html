@@ -5,18 +5,29 @@
   <style>
     :root { color-scheme: light dark; }
     body {
-      margin: 0; padding: 14px 16px; width: 310px;
-      font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      margin: 0; padding: 14px 16px; width: 340px;
+      font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
     }
-    h1 { font-size: 13px; margin: 0 0 10px; letter-spacing: .02em; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+    h1 { font-size: 13.5px; margin: 0; letter-spacing: .02em; }
+    .badge {
+      display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: color-mix(in srgb, currentColor 12%, transparent);
+    }
+    .badge.primary { color: #128a3d; }
+    .badge.standby { color: #b56b00; }
+    .badge.offline { color: #c22b2b; }
     .row { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; }
-    .k { opacity: .6; white-space: nowrap; }
+    .k { opacity: .62; white-space: nowrap; }
     .v { font-variant-numeric: tabular-nums; text-align: right; word-break: break-all; }
     .ok { color: #128a3d; font-weight: 600; }
     .bad { color: #c22b2b; font-weight: 600; }
     .err { margin-top: 8px; padding: 7px 9px; border-radius: 6px; background: #c22b2b14; color: #c22b2b; font-size: 12px; }
-    .hint { margin-top: 10px; font-size: 12px; opacity: .65; line-height: 1.5; }
-    code { font-family: Consolas, ui-monospace, monospace; font-size: 11.5px; }
+    .err-list { margin: 6px 0 0; padding: 0; list-style: none; max-height: 110px; overflow-y: auto; }
+    .err-list li { padding: 4px 6px; margin-bottom: 4px; border-radius: 5px; background: #c22b2b10; font-size: 11.5px; word-break: break-word; }
+    .err-meta { opacity: .7; font-family: Consolas, monospace; font-size: 10.5px; }
+    .hint { margin-top: 10px; font-size: 11.5px; opacity: .65; line-height: 1.45; }
+    code { font-family: Consolas, ui-monospace, monospace; font-size: 11px; }
     .btns { margin-top: 10px; display: flex; gap: 8px; }
     button {
       flex: 1; padding: 6px 8px; border-radius: 6px; cursor: pointer;
@@ -25,8 +36,8 @@
       font: inherit; color: inherit; font-size: 12.5px;
     }
     button:hover { background: color-mix(in srgb, currentColor 15%, transparent); }
-    details { margin-top: 10px; font-size: 12px; }
-    summary { cursor: pointer; opacity: .75; user-select: none; }
+    details { margin-top: 8px; font-size: 12px; }
+    summary { cursor: pointer; opacity: .78; user-select: none; }
     .ws-edit { margin-top: 6px; display: flex; gap: 6px; }
     input[type="text"] {
       flex: 1; padding: 4px 6px; border-radius: 5px; font: 12px Consolas, monospace;
@@ -37,12 +48,21 @@
   </style>
 </head>
 <body>
-  <h1>Agent Edge Bridge</h1>
-  <div class="row"><span class="k">状态</span><span class="v" id="state">…</span></div>
+  <div class="hdr">
+    <h1>Agent Edge Bridge</h1>
+    <span class="badge offline" id="roleBadge">离线</span>
+  </div>
+  <div class="row"><span class="k">连接状态</span><span class="v" id="state">…</span></div>
+  <div class="row"><span class="k">本端标识</span><span class="v" id="ver">…</span></div>
+  <div class="row"><span class="k">桥接服务</span><span class="v" id="bridgeInfo">…</span></div>
+  <div class="row"><span class="k">活跃租约 / 在线端</span><span class="v" id="leases">…</span></div>
+  <div class="row"><span class="k">已 attach 调试条</span><span class="v" id="att">…</span></div>
   <div class="row"><span class="k">桥地址</span><span class="v" id="ws">…</span></div>
-  <div class="row"><span class="k">扩展版本</span><span class="v" id="ver">…</span></div>
-  <div class="row"><span class="k">已 attach</span><span class="v" id="att">…</span></div>
   <div id="err" class="err" hidden></div>
+  <details id="recentErrBox" hidden>
+    <summary>最近错误 (<span id="recentErrCount">0</span>)</summary>
+    <ul id="recentErrList" class="err-list"></ul>
+  </details>
   <div class="btns">
     <button id="reconnect">重新连接</button>
     <button id="detachAll">断开调试条</button>
@@ -54,7 +74,7 @@
       <button id="saveWs">保存</button>
     </div>
   </details>
-  <div class="hint">CLI <code>edge-ctl tabs</code> 会自动拉起本地桥；也可运行 <code>start-bridge.ps1</code> / <code>start-bridge.sh</code>。</div>
+  <div class="hint">CLI <code>edge-ctl doctor</code> 一键诊断；<code>edge-ctl trace</code> 查看近 200 条 RPC 延迟与错误。</div>
   <script src="popup.js"></script>
 </body>
 </html>

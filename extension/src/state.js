@@ -1,6 +1,6 @@
 // src/state.js — 扩展全局共享常量、状态 Map 与 LRU 清理工具（零 chrome.* 顶层调用）
 
-export const VERSION = '1.7.0';
+export const VERSION = '1.8.0';
 export const DEFAULT_WS = 'ws://127.0.0.1:9223';
 export const RECONNECT_MIN_MS = 1000;
 export const RECONNECT_MAX_MS = 30000;
@@ -32,6 +32,7 @@ export const windowFocusStates = new Map(); // windowId -> { tail, waiters, save
 export const shotState = new Map(); // tabId -> { lastSuccessAt, pendingDrain, consecutiveSlow }
 
 export const netState = new Map(); // tabId -> { enabled, max, items, byId }
+export const mockState = new Map(); // tabId -> { enabled, nextRuleId, rules: [...] }
 export const consoleState = new Map(); // tabId -> { enabled, max, items }
 export const dialogState = new Map(); // tabId -> { autoMode, promptText, pending, history }
 export const snapshotRefs = new Map(); // tabId -> Map<ref, item> (LRU capped at MAX_REF_TABS)
@@ -40,6 +41,20 @@ export const tabMuteLocks = new Map(); // tabId -> { count: number, wasMuted: bo
 export const pendingAudioRenames = new Map(); // token -> { targetFilename, resolveDownloadId }
 export const pendingDirectAudioByUrl = new Map(); // url -> [{ targetFilename, createdAt }]
 export const pendingDirectAudioById = new Map(); // downloadId -> { targetFilename, url }
+export const pendingDownloadRenames = new Map(); // token -> { targetFilename, subdir, resolveDownloadId }
+export const pendingDirectDownloadByUrl = new Map(); // url -> [{ targetFilename, subdir, createdAt }]
+export const pendingDirectDownloadById = new Map(); // downloadId -> { targetFilename, subdir, url }
+export const pendingClickDownloadWatchers = new Map(); // watcherId -> { subdir, filename, urlPattern, resolve, reject, timer, createdAt }
+export const recentErrors = []; // ring buffer (max 10) of { ts, method, error }
+
+export function recordRecentError(method, error) {
+  recentErrors.push({
+    ts: Date.now(),
+    method: String(method || 'unknown'),
+    error: String(error || 'unknown error').slice(0, 240),
+  });
+  while (recentErrors.length > 10) recentErrors.shift();
+}
 
 export function setSnapshotRefs(tabId, refMap) {
   snapshotRefs.delete(tabId);
@@ -69,6 +84,7 @@ export function clearTabState(tabId, { keepRefs = false } = {}) {
     if (k.startsWith(prefix)) enablingDomains.delete(k);
   }
   netState.delete(tabId);
+  mockState.delete(tabId);
   consoleState.delete(tabId);
   dialogState.delete(tabId);
   shotState.delete(tabId);

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.7.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.8.0）
 //
-// 暴露 9 个高内聚懒加载工具：
-//   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio
+// 暴露 10 个高内聚懒加载工具：
+//   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
 // 所有调试信息只能写 stderr；stdout 严格只输出换行分隔的 JSON-RPC 2.0 消息。
 
 import { writeFileSync } from 'node:fs';
@@ -10,6 +10,7 @@ import {
   sleep,
   rpc,
   health,
+  trace,
   ensureReady,
   closeHttpPool,
   listTabs,
@@ -44,6 +45,12 @@ import {
   netStop,
   netList,
   netBody,
+  lightNetStart,
+  lightNetStop,
+  lightNetList,
+  mockAdd,
+  mockList,
+  mockClear,
   consoleStart,
   consoleStop,
   consoleList,
@@ -67,9 +74,13 @@ import {
   waitDom,
   capturePageAudio,
   cleanupDownloadedAudio,
+  downloadStart,
+  downloadWaitClick,
+  downloadList,
+  downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '1.7.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '1.8.0' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -110,8 +121,8 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'health', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'release', 'leases'],
-          description: 'Defaults to "list". Use "claim"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
+          enum: ['list', 'health', 'trace', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'release', 'leases'],
+          description: 'Defaults to "list". Use "trace" for bridge RPC latency/error ring buffer; "claim"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
         },
         tab: { type: ['string', 'number'], description: 'Target tabId, "active", or "url:<regex>".' },
         tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close".' },
@@ -124,6 +135,9 @@ const TOOLS = [
         close: { type: 'boolean', description: 'For action="release", also close the released tab(s).' },
         ignoreCache: { type: 'boolean', description: 'Bypass cache for action="reload".' },
         autoStart: { type: 'boolean', description: 'For action="health", whether to auto-start bridge if offline (default false).' },
+        limit: { type: 'integer', description: 'Max trace items for action="trace" (default 50).' },
+        onlyErrors: { type: 'boolean', description: 'Return only failed RPCs for action="trace".' },
+        method: { type: 'string', description: 'Filter by RPC method substring for action="trace".' },
       },
       additionalProperties: false,
     },
@@ -281,24 +295,55 @@ const TOOLS = [
   {
     name: 'edge_net',
     description:
-      'Capture and inspect XHR/Fetch network requests, response bodies, and browser console/exception logs (200-item ring buffer per tab).',
+      'Capture and intercept network traffic and console logs: CDP Network capture (net_*), zero-yellow-bar page Fetch/XHR sniffer (light_net_*), CDP Fetch request interception/mocking (mock_*), and console/exception logs (console_*).',
     inputSchema: {
       type: 'object',
       properties: {
         tab: { type: ['string', 'number'], description: 'Target tabId, "active" (default), or "url:<regex>".' },
         action: {
           type: 'string',
-          enum: ['net_start', 'net_stop', 'net_list', 'net_body', 'console_start', 'console_stop', 'console_list'],
-          description: 'Capture operation to perform.',
+          enum: [
+            'net_start',
+            'net_stop',
+            'net_list',
+            'net_body',
+            'light_net_start',
+            'light_net_stop',
+            'light_net_list',
+            'mock_add',
+            'mock_list',
+            'mock_clear',
+            'console_start',
+            'console_stop',
+            'console_list',
+          ],
+          description: 'Capture or mock operation to perform.',
         },
-        filter: { type: 'string', description: 'URL regex filter for net_list.' },
+        filter: { type: 'string', description: 'URL regex filter for net_list / light_net_*.' },
         type: { type: 'string', description: 'Resource type filter e.g. XHR, Fetch for net_list.' },
+        method: { type: 'string', description: 'HTTP method filter/matcher (e.g. GET, POST) for light_net_list or mock_add.' },
+        kind: { type: 'string', enum: ['fetch', 'xhr'], description: 'Filter by fetch or xhr for light_net_list.' },
         requestId: { type: 'string', description: 'Request ID from net_list for net_body.' },
         level: { type: 'string', description: 'Level filter e.g. error, warn, log for console_list.' },
         limit: { type: 'integer', description: 'Max items to return (default 100).' },
-        max: { type: 'integer', description: 'Ring buffer size for net_start/console_start (default 200).' },
+        max: { type: 'integer', description: 'Ring buffer size for net_start/light_net_start/console_start (default 200).' },
         maxChars: { type: 'integer', description: 'Max body length for net_body (default 16000).' },
-        clear: { type: 'boolean', description: 'Clear buffer after listing.' },
+        maxBodyChars: { type: 'integer', description: 'Max req/res body preview length for light_net_start (default 4000).' },
+        includeStatic: { type: 'boolean', description: 'Include static assets (img/css/font) in light_net_start (default false).' },
+        includeBodies: { type: 'boolean', description: 'Include request/response body previews in light_net_list (default true).' },
+        clear: { type: 'boolean', description: 'Clear buffer after listing or on start/stop.' },
+        urlPattern: { type: 'string', description: 'URL regex/substring pattern for mock_add.' },
+        mockAction: { type: 'string', enum: ['fulfill', 'fail', 'continue'], description: 'Interception mode for mock_add (default fulfill, or fail when block=true).' },
+        status: { type: 'integer', description: 'HTTP status code for mock_add fulfill (default 200).' },
+        headers: { type: 'object', description: 'Response headers object for mock_add fulfill.' },
+        body: { type: 'string', description: 'Response body string (or base64 when isBase64=true) for mock_add fulfill.' },
+        json: { description: 'JSON value (auto-serialized with application/json Content-Type) for mock_add fulfill.' },
+        isBase64: { type: 'boolean', description: 'Whether body is already base64-encoded for mock_add.' },
+        block: { type: 'boolean', description: 'Shortcut to fail/block matched requests for mock_add.' },
+        errorReason: { type: 'string', description: 'CDP Fetch errorReason for mock_add fail (default BlockedByClient).' },
+        requestHeaders: { type: 'object', description: 'Request headers to inject/override for mock_add continue.' },
+        ruleId: { type: 'string', description: 'Optional specific rule ID to remove for mock_clear.' },
+        wake: { type: 'boolean', description: 'Wake discarded tab before light_net_*.' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -333,8 +378,12 @@ const TOOLS = [
         waitMs: { type: 'integer', description: 'Wait duration after triggering play before pausing (default 450, range 100-3000).' },
         timeoutMs: { type: 'integer', description: 'Download completion timeout in ms (default 30000, range 1000-120000).' },
         selector: { type: 'string', description: 'Optional CSS selector scoping media or play button.' },
-        urlPattern: { type: 'string', description: 'Optional regex/substring filter for candidate audio URLs.' },
+        urlPattern: { type: 'string', description: 'Optional regex/substring filter for candidate audio/HLS URLs.' },
         filename: { type: 'string', description: 'Optional sanitized filename hint inside Downloads/agent_edge_audio/.' },
+        remux: { type: 'boolean', description: 'For HLS (.m3u8) streams, optionally remux assembled stream via local ffmpeg if installed (gracefully keeps raw stream if absent).' },
+        remuxFormat: { type: 'string', enum: ['mp4', 'mp3', 'm4a'], description: 'Target format when remux=true (default mp4).' },
+        maxSegments: { type: 'integer', description: 'Max HLS segments to fetch (default 300).' },
+        wake: { type: 'boolean', description: 'Wake discarded tab before capturing audio.' },
       },
       additionalProperties: false,
     },
@@ -351,6 +400,35 @@ const TOOLS = [
         downloadId: { type: 'integer', description: 'Edge downloadId returned by capture_page_audio.' },
         all: { type: 'boolean', description: 'Delete all downloaded audio files inside Downloads/agent_edge_audio/.' },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edge_download',
+    description:
+      'Download files with browser session cookies (direct URL or click-triggered) into confined Downloads/agent_edge_downloads/, list tracked downloads, and safely clean them up.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['download', 'wait_click', 'list', 'cleanup'],
+          description: 'Download operation: direct "download" by url, "wait_click" (optionally clicks selector and waits for triggered download), "list", or confined "cleanup".',
+        },
+        tab: { type: ['string', 'number'], description: 'Optional tabId / "active" / "url:<regex>" (used for wait_click or frame-fetch fallback).' },
+        url: { type: 'string', description: 'File URL for action="download".' },
+        selector: { type: 'string', description: 'Optional CSS selector to click before waiting for download in action="wait_click".' },
+        urlPattern: { type: 'string', description: 'Optional URL regex filter for action="wait_click".' },
+        filename: { type: 'string', description: 'Optional sanitized filename hint inside Downloads/agent_edge_downloads/.' },
+        timeoutMs: { type: 'integer', description: 'Download timeout in ms (default 60000 for download, 30000 for wait_click).' },
+        limit: { type: 'integer', description: 'Max items for action="list" (default 50).' },
+        filePath: { type: 'string', description: 'Single file path inside Downloads/agent_edge_downloads/ for action="cleanup".' },
+        filePaths: { type: 'array', items: { type: 'string' }, description: 'Multiple file paths inside Downloads/agent_edge_downloads/ for action="cleanup".' },
+        downloadId: { type: 'integer', description: 'Browser downloadId for action="cleanup".' },
+        all: { type: 'boolean', description: 'Delete all files inside Downloads/agent_edge_downloads/ for action="cleanup".' },
+        wake: { type: 'boolean', description: 'Wake discarded tab when clicking or falling back to frame fetch.' },
+      },
+      required: ['action'],
       additionalProperties: false,
     },
   },
@@ -548,6 +626,13 @@ async function handleToolCall(name, args = {}) {
           return { ok: false, running: false, error: 'bridge offline' };
         }
       }
+      if (action === 'trace') {
+        return await trace({
+          limit: args.limit != null ? Number(args.limit) : 50,
+          onlyErrors: !!args.onlyErrors,
+          method: args.method || '',
+        });
+      }
       await ensureReadyFast();
       if (action === 'list') return await listTabs();
       if (action === 'open') {
@@ -737,6 +822,46 @@ async function handleToolCall(name, args = {}) {
         case 'net_body':
           if (!args.requestId) throw new Error('net_body 需要 requestId');
           return await netBody(tabId, args.requestId, { maxChars: Number(args.maxChars || 16000) });
+        case 'light_net_start':
+          return await lightNetStart(tabId, {
+            max: Number(args.max || 200),
+            maxBodyChars: Number(args.maxBodyChars || 4000),
+            includeStatic: !!args.includeStatic,
+            filter: args.filter || '',
+            clear: args.clear !== false,
+            wake: !!args.wake,
+          });
+        case 'light_net_stop':
+          return await lightNetStop(tabId, { clear: !!args.clear, wake: !!args.wake });
+        case 'light_net_list':
+          return await lightNetList(tabId, {
+            filter: args.filter || '',
+            method: args.method || '',
+            kind: args.kind || '',
+            limit: Number(args.limit || 100),
+            clear: !!args.clear,
+            includeBodies: args.includeBodies !== false,
+            wake: !!args.wake,
+          });
+        case 'mock_add':
+          if (!args.urlPattern) throw new Error('mock_add 需要 urlPattern');
+          return await mockAdd(tabId, {
+            urlPattern: args.urlPattern,
+            method: args.method || '',
+            action: args.mockAction || '',
+            status: args.status != null ? Number(args.status) : 200,
+            headers: args.headers || null,
+            body: args.body,
+            json: args.json,
+            isBase64: !!args.isBase64,
+            block: !!args.block,
+            errorReason: args.errorReason || '',
+            requestHeaders: args.requestHeaders || null,
+          });
+        case 'mock_list':
+          return await mockList(tabId);
+        case 'mock_clear':
+          return await mockClear(tabId, { ruleId: args.ruleId || null });
         case 'console_start':
           return await consoleStart(tabId, { max: Number(args.max || 200) });
         case 'console_stop':
@@ -774,6 +899,9 @@ async function handleToolCall(name, args = {}) {
         ...(args.selector ? { selector: args.selector } : {}),
         ...(args.urlPattern ? { urlPattern: args.urlPattern } : {}),
         ...(args.filename ? { filename: args.filename } : {}),
+        ...(args.remux ? { remux: true, remuxFormat: args.remuxFormat || 'mp4' } : {}),
+        ...(args.maxSegments != null ? { maxSegments: Number(args.maxSegments) } : {}),
+        ...(args.wake ? { wake: true } : {}),
       });
     }
 
@@ -785,6 +913,45 @@ async function handleToolCall(name, args = {}) {
         ...(args.downloadId != null ? { downloadId: Number(args.downloadId) } : {}),
         ...(args.all ? { all: true } : {}),
       });
+    }
+
+    case 'edge_download': {
+      await ensureReadyFast();
+      switch (args.action) {
+        case 'download': {
+          if (!args.url) throw new Error('edge_download(download) 需要 url');
+          const tabId = args.tab !== undefined ? await resolveTabFast(args.tab) : null;
+          return await downloadStart({
+            url: args.url,
+            tabId,
+            ...(args.filename ? { filename: args.filename } : {}),
+            ...(args.timeoutMs != null ? { timeoutMs: Number(args.timeoutMs) } : {}),
+            ...(args.wake ? { wake: true } : {}),
+          });
+        }
+        case 'wait_click': {
+          const tabId = args.tab !== undefined || args.selector ? await resolveTabFast(args.tab) : null;
+          return await downloadWaitClick({
+            tabId,
+            ...(args.selector ? { selector: args.selector } : {}),
+            ...(args.urlPattern ? { urlPattern: args.urlPattern } : {}),
+            ...(args.filename ? { filename: args.filename } : {}),
+            ...(args.timeoutMs != null ? { timeoutMs: Number(args.timeoutMs) } : {}),
+            ...(args.wake ? { wake: true } : {}),
+          });
+        }
+        case 'list':
+          return await downloadList({ limit: args.limit != null ? Number(args.limit) : 50 });
+        case 'cleanup':
+          return await downloadCleanup({
+            ...(args.filePath ? { filePath: args.filePath } : {}),
+            ...(Array.isArray(args.filePaths) ? { filePaths: args.filePaths } : {}),
+            ...(args.downloadId != null ? { downloadId: Number(args.downloadId) } : {}),
+            ...(args.all ? { all: true } : {}),
+          });
+        default:
+          throw new Error(`未知 edge_download action: ${args.action}`);
+      }
     }
 
     default:

@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v1.7.0)
+# Agent Edge Bridge (v1.8.0)
 
 [English](#english) | [中文](#中文)
 
@@ -12,7 +12,12 @@
 
 ### Highlights
 
-- **Zero External Dependencies & Zero Build**: Pure Node.js standard library (`node >= 18`, no `npm install`) and native MV3 ESM extension (`manifest.json` `"type": "module"`, `minimum_chrome_version: "116"`, split across `extension/background.js` + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media}.js`).
+- **Zero External Dependencies & Zero Build**: Pure Node.js standard library (`node >= 18`, no `npm install`) and native MV3 ESM extension (`manifest.json` `"type": "module"`, `minimum_chrome_version: "116"`, split across `extension/background.js` + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`).
+- **Zero-Bar Network Sniffer, CDP Fetch Mock, General Downloads & Observability (v1.8.0)**:
+  - **Zero-Yellow-Bar Light Network Sniffer (`edge_net`: `light_net_*`)**: Main-world Fetch/XHR hook capturing method, URL, status, duration, and body previews (auto-filtering static assets) with zero `chrome.debugger` attach.
+  - **CDP `Fetch` Interception & Mock (`edge_net`: `mock_add`/`mock_list`/`mock_clear`)**: Fulfill matched URLs with custom status/headers/JSON, block/fail requests (`BlockedByClient`, `TimedOut`), or inject/override request headers with hit counters.
+  - **General File Download Tracking (`edge_download`) & HLS/m3u8 Capture**: Track direct authenticated URLs (`download`) or click-triggered browser downloads (`wait_click`) into confined `Downloads/agent_edge_downloads/` with strict anti-traversal/symlink cleanup; `capture_page_audio` now supports HLS (`.m3u8`) playlists (including AES-128 Web Crypto decryption, native segment assembly, and optional zero-requirement local `ffmpeg` remux).
+  - **Lightweight Native Observability**: Upgraded Extension Popup dashboard (Primary/Standby badge, active leases, attached tabs, recent errors), bridge in-memory ring-buffer `GET /trace` with p50/p95 latency stats, and `edge-ctl doctor` one-click diagnostics.
 - **Tiered Tab Wakeup (v1.7.0)**:
   - `tabs.list` exposes normalized `discarded`, `frozen`, and `autoDiscardable` flags.
   - **`frozen` tabs** (Efficiency Mode / memory intact) auto-wake **losslessly** via short-lived `withWindowFocusLock` without `reload` and restore original focus.
@@ -191,7 +196,12 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
 
 ### 核心特性
 
-- **零第三方依赖与原生 MV3 ESM 模块化（v1.7.0）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media}.js`，`minimum_chrome_version: "116"`）。
+- **零第三方依赖与原生 MV3 ESM 模块化（v1.8.0）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
+- **无黄条接口嗅探、CDP Mock、通用下载/HLS 与轻量可观测性（v1.8.0）**：
+  - **零黄条页面级 Fetch/XHR 轻嗅探（`edge_net` `light_net_*`）**：不挂 `chrome.debugger`、不弹黄条捕获真实业务请求与响应预览（自动过滤静态资源）。
+  - **CDP `Fetch` 请求拦截与 Mock（`edge_net` `mock_*`）**：支持按 URL 正则拦截并返回自定义 JSON/状态码、屏蔽广告/埋点请求或改写请求头，并统计命中次数。
+  - **通用文件下载跟踪（`edge_download`）与 HLS/m3u8 流媒体捕获**：支持直链下载与点击触发下载跟踪，统一归口至受限目录 `Downloads/agent_edge_downloads/` 并沿用严格防遍历/防符号链接清理；`capture_page_audio` 新增 `.m3u8` 播放列表与 AES-128 原生分片拼装，检测到本机 `ffmpeg` 时可选无损转封（无 `ffmpeg` 时零依赖优雅降级）。
+  - **轻量原生可观测性**：升级扩展 Popup 实时看板（Primary/Standby 标识、活跃租约、最近错误）、桥端环形 `GET /trace`（含 p50/p95 耗时统计）及 `edge-ctl doctor` 一键诊断。
 - **休眠 / 冻结标签页分级智能唤醒（v1.7.0）**：
   - `tabs.list` 暴露标准化字段 `discarded`、`frozen`、`autoDiscardable`。
   - **`frozen` 标签页**（效率模式冻结、内存仍在）自动通过 `withWindowFocusLock` 无损瞬切唤醒并恢复原焦点（不 `reload`、不丢表单）。

@@ -11,6 +11,16 @@ export function safeMatches(text, pattern) {
   }
 }
 
+export function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ''));
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
 export async function execLight(tabId, func, args, world = 'ISOLATED') {
   const res = await chrome.scripting.executeScript({
     target: { tabId },

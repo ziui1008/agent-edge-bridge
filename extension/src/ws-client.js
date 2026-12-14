@@ -9,6 +9,8 @@ import {
   WAKE_PROBE_MS,
   wsState,
   attached,
+  recentErrors,
+  recordRecentError,
 } from './state.js';
 import { log } from './utils.js';
 
@@ -185,15 +187,17 @@ export function connect() {
     Promise.resolve()
       .then(() => rpcHandler(msg))
       .then((result) => send({ id: msg.id, ok: true, result }))
-      .catch((err) =>
+      .catch((err) => {
+        const errMsg = String((err && err.message) || err);
+        recordRecentError(msg.method, errMsg);
         send({
           id: msg.id,
           ok: false,
-          error: String((err && err.message) || err),
+          error: errMsg,
           ...(err && err.code ? { errorCode: err.code } : {}),
           ...(err && err.data ? { errorData: err.data } : {}),
-        }),
-      );
+        });
+      });
   };
 }
 
@@ -212,6 +216,7 @@ export function getStatusSnapshot() {
     lastError: wsState.lastError,
     lastConnectedAt: wsState.lastConnectedAt,
     attachedTabs: [...attached],
+    recentErrors: recentErrors.slice(-5).reverse(),
   };
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.7.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.8.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
@@ -9,6 +9,7 @@
 //   - 45s 服务端主动心跳看门狗（加速清理休眠/半开连接）
 //   - 1 MB 日志自动轮转（bridge.log -> bridge.log.1）
 
+import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
   appendFileSync,
@@ -43,7 +44,7 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
   if (!raw || raw === 'edge' || raw === 'msedge' || raw === 'microsoft-edge') return 'edge';
@@ -52,6 +53,8 @@ const PREFER_BROWSER = (() => {
 })();
 const IS_WIN32 = process.platform === 'win32';
 const AUDIO_DIR = resolve(homedir(), 'Downloads', 'agent_edge_audio');
+const DOWNLOAD_DIR = resolve(homedir(), 'Downloads', 'agent_edge_downloads');
+const MAX_TRACE_ENTRIES = 200;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const STALE_MS = 45_000; // 扩展每 15-20s 发 ping；45s 无任何消息视为半开/休眠断开
 const DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000;
@@ -146,14 +149,48 @@ let rpcErrorCount = 0;
 const tabLeases = new Map(); // tabId -> { tabId, agentId, clientId, label, acquiredAt, ttlMs, expiresAt }
 const tabQueues = new Map(); // tabId -> Promise
 const capturedAudioFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, audioUrl, mime, fileSize, capturedAt }
-const SHARED_READ_METHODS = new Set(['dom.read', 'page.fetch', 'storage.get', 'cookies.get', 'net.list', 'console.list', 'dialog.status']);
+const capturedDownloadFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, url, mime, fileSize, capturedAt }
+const rpcTrace = []; // ring buffer (max MAX_TRACE_ENTRIES)
+let nextTraceId = 1;
+const SHARED_READ_METHODS = new Set(['dom.read', 'page.fetch', 'storage.get', 'cookies.get', 'net.list', 'net.lightList', 'mock.list', 'console.list', 'dialog.status']);
 const SERIALIZED_METHODS = new Set([
   'click', 'hover', 'drag', 'type', 'press', 'keys', 'scroll', 'nav', 'nav.history', 'file.upload',
   'dom.snapshot', 'dom.unmark', 'dom.resolveRef', 'dom.locate', 'dom.locateText', 'dom.fillPrep', 'dom.fill',
   'dom.select', 'dom.click', 'screenshot', 'page.pdf', 'storage.set', 'dialog.config', 'dialog.handle',
   'tab.activate', 'tab.attach', 'tab.detach', 'tab.close', 'tab.keepAwake',
-  'audio.capture', 'capture_page_audio',
+  'net.lightStart', 'net.lightStop', 'mock.add', 'mock.clear',
+  'audio.capture', 'capture_page_audio', 'download.start', 'download.waitClick',
 ]);
+
+function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null }) {
+  rpcTrace.push({
+    id: nextTraceId++,
+    ts: Date.now(),
+    method: String(method || ''),
+    ...(tabId != null ? { tabId } : {}),
+    ...(clientId ? { clientId } : {}),
+    ...(browser ? { browser } : {}),
+    ...(agentId ? { agentId } : {}),
+    durationMs: Math.max(0, Math.round(durationMs)),
+    ok: !!ok,
+    ...(error ? { error: String(error).slice(0, 240) } : {}),
+  });
+  while (rpcTrace.length > MAX_TRACE_ENTRIES) rpcTrace.shift();
+}
+
+function computeTraceSummary(items) {
+  const count = items.length;
+  if (!count) return { count: 0, errors: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
+  let errors = 0;
+  const durs = [];
+  for (const it of items) {
+    if (!it.ok) errors++;
+    durs.push(Number(it.durationMs) || 0);
+  }
+  durs.sort((a, b) => a - b);
+  const pick = (p) => durs[Math.min(durs.length - 1, Math.max(0, Math.ceil(durs.length * p) - 1))];
+  return { count, errors, p50Ms: pick(0.5), p95Ms: pick(0.95), maxMs: durs[durs.length - 1] };
+}
 
 function isEntryAlive(entry) {
   if (!entry || entry.conn.closed) return false;
@@ -590,6 +627,195 @@ function recordCapturedAudioFile(res) {
     capturedAt: Date.now(),
   });
   return true;
+}
+
+function tryRemuxCapturedAudio(res) {
+  if (!res || res.remuxRequested !== true || typeof res.filePath !== 'string') return;
+  delete res.remuxRequested;
+  const fmtRaw = String(res.remuxFormat || 'mp4').trim().toLowerCase();
+  const fmt = fmtRaw === 'mp3' || fmtRaw === 'm4a' || fmtRaw === 'mp4' ? fmtRaw : 'mp4';
+  const srcPath = validateAudioPath(res.filePath);
+  if (!existsSync(srcPath)) {
+    res.remuxed = false;
+    res.remuxNote = '源文件不存在，跳过转封';
+    return;
+  }
+  const probe = spawnSync('ffmpeg', ['-version'], { windowsHide: true, stdio: 'ignore', timeout: 3000 });
+  if (probe.error || probe.status !== 0) {
+    res.remuxed = false;
+    res.remuxNote = '本机未检测到 ffmpeg，已保留原生拼装流文件（零依赖降级）';
+    return;
+  }
+  const dir = dirname(srcPath);
+  const dotIdx = basename(srcPath).lastIndexOf('.');
+  const stem = dotIdx > 0 ? basename(srcPath).slice(0, dotIdx) : basename(srcPath);
+  let outPath = resolve(dir, `${stem}.${fmt}`);
+  let n = 1;
+  while (existsSync(outPath) && normalizePathForCompare(outPath) !== normalizePathForCompare(srcPath)) {
+    outPath = resolve(dir, `${stem}-remux-${n}.${fmt}`);
+    n++;
+  }
+  if (normalizePathForCompare(outPath) === normalizePathForCompare(srcPath)) {
+    outPath = resolve(dir, `${stem}-remux.${fmt}`);
+  }
+  const args =
+    fmt === 'mp3'
+      ? ['-y', '-i', srcPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', outPath]
+      : ['-y', '-i', srcPath, '-c', 'copy', ...(fmt === 'mp4' ? ['-movflags', '+faststart'] : []), outPath];
+  const run = spawnSync('ffmpeg', args, { windowsHide: true, stdio: 'ignore', timeout: 60_000 });
+  if (run.error || run.status !== 0 || !existsSync(outPath)) {
+    res.remuxed = false;
+    res.remuxNote = 'ffmpeg 转封失败，已保留原生拼装流文件';
+    return;
+  }
+  try {
+    unlinkSync(srcPath);
+  } catch {
+    /* ignore */
+  }
+  const st = statSync(outPath);
+  res.filePath = outPath;
+  res.fileSize = st.size;
+  res.mime = fmt === 'mp3' ? 'audio/mpeg' : fmt === 'm4a' ? 'audio/mp4' : 'video/mp4';
+  res.remuxed = true;
+  res.remuxFormat = fmt;
+}
+
+function relocateCapturedDownloadIfNeeded(res) {
+  if (!res || typeof res.filePath !== 'string' || res.needsRelocate !== true) return;
+  const rawPath = res.filePath;
+  if (!rawPath || rawPath.includes('\0') || hasDotDotSegment(rawPath) || !isAbsolute(rawPath)) {
+    throw new HttpError(403, `拒绝重定位非法下载路径: ${rawPath}`);
+  }
+  const src = resolve(rawPath);
+  const st = lstatSync(src);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new HttpError(403, `拒绝重定位符号链接或非常规文件: ${src}`);
+  }
+  const destDir = basename(dirname(src)).toLowerCase() === 'agent_edge_downloads'
+    ? dirname(src)
+    : resolve(dirname(src), 'agent_edge_downloads');
+  mkdirSync(destDir, { recursive: true });
+  const dirStat = lstatSync(destDir);
+  if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(destDir)) !== normalizePathForCompare(destDir)) {
+    throw new HttpError(403, `拒绝写入非法的 agent_edge_downloads 目录: ${destDir}`);
+  }
+  let rawName = basename(String(res.targetFilename || basename(src)));
+  rawName = rawName.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[.\s]+|[.\s]+$/g, '');
+  if (!rawName || rawName === '.' || rawName === '..') rawName = `download-${Date.now()}.bin`;
+  const dotIdx = rawName.lastIndexOf('.');
+  const stem = dotIdx > 0 ? rawName.slice(0, dotIdx) : rawName;
+  const ext = dotIdx > 0 ? rawName.slice(dotIdx) : '';
+  let destPath = resolve(destDir, rawName);
+  let counter = 1;
+  while (existsSync(destPath)) {
+    destPath = resolve(destDir, `${stem}-${counter}${ext}`);
+    counter++;
+  }
+  renameSync(src, destPath);
+  res.filePath = destPath;
+  res.relocated = true;
+  delete res.needsRelocate;
+  delete res.targetFilename;
+}
+
+function recordCapturedDownloadFile(res) {
+  const rawPath = res?.filePath;
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) return false;
+  if (hasDotDotSegment(rawPath)) return false;
+  if (!isAbsolute(rawPath)) return false;
+  const resolved = resolve(rawPath);
+  if (basename(dirname(resolved)).toLowerCase() !== 'agent_edge_downloads') return false;
+  const key = normalizePathForCompare(resolved);
+  capturedDownloadFiles.set(key, {
+    filePath: resolved,
+    downloadId: res.downloadId ?? null,
+    url: res.url || null,
+    mime: res.mime || null,
+    fileSize: res.fileSize ?? null,
+    capturedAt: Date.now(),
+  });
+  return true;
+}
+
+function validateDownloadPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+    throw new HttpError(403, '拒绝访问：非法下载路径');
+  }
+  if (hasDotDotSegment(rawPath)) {
+    throw new HttpError(403, `拒绝访问：下载路径禁止包含 ".." (${rawPath})`);
+  }
+  if (IS_WIN32 && /^[a-zA-Z]:(?![\\/])/.test(rawPath)) {
+    throw new HttpError(403, `拒绝访问：禁止盘符相对路径 (${rawPath})`);
+  }
+
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(DOWNLOAD_DIR, rawPath);
+  const normCandidate = normalizePathForCompare(candidate);
+  const normDlDir = normalizePathForCompare(DOWNLOAD_DIR);
+  const dlDirPrefix = normDlDir.endsWith(sep) ? normDlDir : normDlDir + sep;
+  const parentDir = dirname(candidate);
+  const normParent = normalizePathForCompare(parentDir);
+
+  const inDlDir = normCandidate !== normDlDir && normCandidate.startsWith(dlDirPrefix);
+  const inCapturedRegistry =
+    capturedDownloadFiles.has(normCandidate) && basename(parentDir).toLowerCase() === 'agent_edge_downloads';
+
+  if (inDlDir) {
+    if (normParent !== normDlDir) {
+      throw new HttpError(403, `拒绝访问：仅允许清理 agent_edge_downloads 根目录下的文件 (${rawPath})`);
+    }
+    if (existsSync(DOWNLOAD_DIR)) {
+      let dirStat;
+      try {
+        dirStat = lstatSync(DOWNLOAD_DIR);
+      } catch {
+        throw new HttpError(403, `拒绝访问：无法校验下载目录 (${rawPath})`);
+      }
+      if (dirStat.isSymbolicLink()) {
+        throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录不能为符号链接');
+      }
+      let realDlDir;
+      try {
+        realDlDir = normalizePathForCompare(realpathSync(DOWNLOAD_DIR));
+      } catch {
+        throw new HttpError(403, `拒绝访问：无法解析下载目录真实路径 (${rawPath})`);
+      }
+      if (realDlDir !== normDlDir) {
+        throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录存在符号链接重定向');
+      }
+    }
+  } else if (inCapturedRegistry) {
+    if (existsSync(parentDir)) {
+      let dirStat;
+      try {
+        dirStat = lstatSync(parentDir);
+      } catch {
+        throw new HttpError(403, `拒绝访问：无法校验下载目录 (${rawPath})`);
+      }
+      if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(parentDir)) !== normParent) {
+        throw new HttpError(403, '拒绝访问：自定义 agent_edge_downloads 目录存在符号链接重定向');
+      }
+    }
+  } else {
+    throw new HttpError(403, `拒绝访问：目标路径不在 agent_edge_downloads 目录内 (${rawPath})`);
+  }
+
+  if (existsSync(candidate)) {
+    let st;
+    try {
+      st = lstatSync(candidate);
+    } catch {
+      throw new HttpError(403, `拒绝访问：无法校验目标文件 (${rawPath})`);
+    }
+    if (st.isSymbolicLink()) {
+      throw new HttpError(403, `拒绝访问：禁止清理符号链接 (${rawPath})`);
+    }
+    if (!st.isFile()) {
+      throw new HttpError(403, `拒绝访问：仅允许清理常规文件 (${rawPath})`);
+    }
+  }
+
+  return candidate;
 }
 
 function validateAudioPath(rawPath) {
@@ -1074,6 +1300,151 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     };
   }
 
+  if (method === 'download.cleanup') {
+    const hasFilePath = params.filePath !== undefined && params.filePath !== null;
+    if (params.filePaths !== undefined && params.filePaths !== null && !Array.isArray(params.filePaths)) {
+      throw new HttpError(400, 'download.cleanup 参数 filePaths 必须为数组');
+    }
+    const rawFilePaths = Array.isArray(params.filePaths) ? params.filePaths : [];
+    const hasFilePaths = rawFilePaths.length > 0;
+    const hasDownloadId = params.downloadId !== undefined && params.downloadId !== null;
+    const isAll = params.all === true;
+
+    if (!hasFilePath && !hasFilePaths && !hasDownloadId && !isAll) {
+      throw new HttpError(400, 'download.cleanup 需要至少指定 filePath、filePaths、downloadId 或 all: true');
+    }
+
+    let parsedDownloadId = null;
+    if (hasDownloadId) {
+      parsedDownloadId = Number(params.downloadId);
+      if (!Number.isInteger(parsedDownloadId) || parsedDownloadId <= 0) {
+        throw new HttpError(400, `无效 downloadId: ${params.downloadId}`);
+      }
+    }
+
+    const explicitTargets = new Map();
+    if (hasFilePath) {
+      const valid = validateDownloadPath(params.filePath);
+      explicitTargets.set(normalizePathForCompare(valid), valid);
+    }
+    for (const raw of rawFilePaths) {
+      const valid = validateDownloadPath(raw);
+      explicitTargets.set(normalizePathForCompare(valid), valid);
+    }
+
+    const extTarget = resolveTargetClient(targetSpec);
+    if (hasDownloadId && !extTarget) {
+      throw new HttpError(503, '扩展未连接，无法按 downloadId 清理');
+    }
+
+    const deletedSet = new Map();
+    const erasedIds = new Set();
+    const notFound = [];
+    const diskTargets = new Map(explicitTargets);
+    if (parsedDownloadId != null) {
+      for (const [norm, rec] of [...capturedDownloadFiles.entries()]) {
+        if (rec?.downloadId === parsedDownloadId && rec?.filePath) {
+          try {
+            const validated = validateDownloadPath(rec.filePath);
+            diskTargets.set(norm, validated);
+          } catch {
+            /* ignore stale */
+          }
+        }
+      }
+    }
+
+    if (extTarget) {
+      const extParams = {
+        ...(explicitTargets.size > 0 ? { filePaths: [...explicitTargets.values()] } : {}),
+        ...(parsedDownloadId != null ? { downloadId: parsedDownloadId } : {}),
+        ...(isAll ? { all: true } : {}),
+      };
+      try {
+        const extRes = await rpc('download.cleanup', extParams, timeoutMs, waitConnectMs, clientId, browser);
+        if (Array.isArray(extRes?.removedPaths)) {
+          for (const p of extRes.removedPaths) {
+            if (typeof p === 'string' && p.trim() && !hasDotDotSegment(p)) {
+              const resolved = resolve(p);
+              deletedSet.set(normalizePathForCompare(resolved), resolved);
+            }
+          }
+        }
+        if (Array.isArray(extRes?.erasedDownloadIds)) {
+          for (const id of extRes.erasedDownloadIds) {
+            const num = Number(id);
+            if (Number.isFinite(num)) erasedIds.add(num);
+          }
+        }
+      } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (/unauthorized|forbidden|outside|agent_edge_downloads|拒绝|越权|非法|traversal|\.\./i.test(msg)) {
+          throw new HttpError(403, msg);
+        }
+        if (/unknown method/i.test(msg) && !hasDownloadId) {
+          log('extension download.cleanup unavailable, falling back to local unlink:', msg);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (isAll) {
+      if (existsSync(DOWNLOAD_DIR)) {
+        const dirStat = lstatSync(DOWNLOAD_DIR);
+        if (dirStat.isSymbolicLink()) {
+          throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录不能为符号链接');
+        }
+        for (const dirent of readdirSync(DOWNLOAD_DIR, { withFileTypes: true })) {
+          if (!dirent.isSymbolicLink() && dirent.isFile()) {
+            const candidate = resolve(DOWNLOAD_DIR, dirent.name);
+            const validated = validateDownloadPath(candidate);
+            diskTargets.set(normalizePathForCompare(validated), validated);
+          }
+        }
+      }
+      for (const [norm, rec] of [...capturedDownloadFiles.entries()]) {
+        if (rec?.filePath && existsSync(rec.filePath)) {
+          try {
+            const validated = validateDownloadPath(rec.filePath);
+            diskTargets.set(norm, validated);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+
+    for (const [norm, filePath] of diskTargets.entries()) {
+      if (deletedSet.has(norm)) continue;
+      if (!existsSync(filePath)) {
+        notFound.push(filePath);
+        continue;
+      }
+      validateDownloadPath(filePath);
+      unlinkSync(filePath);
+      deletedSet.set(norm, filePath);
+    }
+
+    for (const norm of deletedSet.keys()) capturedDownloadFiles.delete(norm);
+    if (erasedIds.size > 0) {
+      for (const [k, rec] of [...capturedDownloadFiles.entries()]) {
+        if (rec?.downloadId != null && erasedIds.has(Number(rec.downloadId))) {
+          capturedDownloadFiles.delete(k);
+        }
+      }
+    }
+
+    const deletedFiles = [...deletedSet.values()];
+    return {
+      success: true,
+      deletedFiles,
+      erasedDownloadIds: [...erasedIds],
+      notFound,
+      count: deletedFiles.length,
+    };
+  }
+
   const effAgent = String(agentId || '').trim();
   if (method === 'tab.close') {
     const ids = Array.isArray(params.tabIds)
@@ -1104,8 +1475,15 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
 
   if ((method === 'audio.capture' || method === 'capture_page_audio') && res && typeof res.filePath === 'string') {
     relocateCapturedAudioIfNeeded(res);
+    tryRemuxCapturedAudio(res);
     if (!recordCapturedAudioFile(res)) {
       throw new Error(`下载文件路径异常（不在 agent_edge_audio 目录内）: ${res.filePath}`);
+    }
+  }
+  if ((method === 'download.start' || method === 'download.waitClick') && res && typeof res.filePath === 'string') {
+    relocateCapturedDownloadIfNeeded(res);
+    if (!recordCapturedDownloadFile(res)) {
+      throw new Error(`下载文件路径异常（不在 agent_edge_downloads 目录内）: ${res.filePath}`);
     }
   }
   return res;
@@ -1200,6 +1578,41 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       }, true);
     }
 
+    if (req.method === 'GET' && url.pathname === '/trace') {
+      if (!checkTokenFromReq(req, url)) {
+        return json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const limit = Math.max(1, Math.min(MAX_TRACE_ENTRIES, Number(url.searchParams.get('limit') || 50)));
+      const onlyErrors = url.searchParams.get('onlyErrors') === '1' || url.searchParams.get('onlyErrors') === 'true';
+      const methodFilter = String(url.searchParams.get('method') || '').trim().toLowerCase();
+      const browserFilter = normalizeBrowser(url.searchParams.get('browser') || '');
+      const clientFilter = String(url.searchParams.get('clientId') || '').trim();
+      const shouldClear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true';
+
+      let items = rpcTrace.slice();
+      if (onlyErrors) items = items.filter((it) => !it.ok);
+      if (methodFilter) items = items.filter((it) => it.method.toLowerCase().includes(methodFilter));
+      if (browserFilter) items = items.filter((it) => normalizeBrowser(it.browser) === browserFilter);
+      if (clientFilter) items = items.filter((it) => it.clientId === clientFilter);
+
+      const summary = computeTraceSummary(items);
+      const sliced = items.slice(-limit);
+      if (shouldClear) rpcTrace.length = 0;
+
+      return json(
+        res,
+        200,
+        {
+          ok: true,
+          version: VERSION,
+          totalBuffered: rpcTrace.length,
+          summary,
+          items: sliced,
+        },
+        true,
+      );
+    }
+
     if (req.method === 'GET' && url.pathname === '/tabs') {
       if (!checkTokenFromReq(req, url)) {
         return json(res, 401, { ok: false, error: 'unauthorized' });
@@ -1276,14 +1689,40 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       const browser = String(body.browser || req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(body.agentId || req.headers['x-agent-id'] || '').trim();
       if (!method) return json(res, 400, { ok: false, error: 'method required' });
-      const result = await handleBridgeRpc(method, params || {}, {
-        timeoutMs: timeoutMs || 60_000,
-        waitConnectMs: Number(waitConnectMs || 0),
-        clientId,
-        browser,
-        agentId,
-      });
-      return json(res, 200, { ok: true, result });
+      const traceStart = Date.now();
+      const resolvedTarget = resolveTargetClient({ clientId, browser });
+      const traceTabId = params && params.tabId !== undefined ? params.tabId : null;
+      try {
+        const result = await handleBridgeRpc(method, params || {}, {
+          timeoutMs: timeoutMs || 60_000,
+          waitConnectMs: Number(waitConnectMs || 0),
+          clientId,
+          browser,
+          agentId,
+        });
+        recordRpcTrace({
+          method,
+          tabId: traceTabId,
+          clientId: resolvedTarget?.clientId || clientId || '',
+          browser: resolvedTarget?.browser || normalizeBrowser(browser) || '',
+          agentId,
+          durationMs: Date.now() - traceStart,
+          ok: true,
+        });
+        return json(res, 200, { ok: true, result });
+      } catch (rpcErr) {
+        recordRpcTrace({
+          method,
+          tabId: traceTabId,
+          clientId: resolvedTarget?.clientId || clientId || '',
+          browser: resolvedTarget?.browser || normalizeBrowser(browser) || '',
+          agentId,
+          durationMs: Date.now() - traceStart,
+          ok: false,
+          error: (rpcErr && rpcErr.message) || String(rpcErr),
+        });
+        throw rpcErr;
+      }
     }
 
     if (req.method === 'POST' && url.pathname === '/shutdown') {

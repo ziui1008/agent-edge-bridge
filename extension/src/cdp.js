@@ -6,11 +6,12 @@ import {
   enabledDomains,
   enablingDomains,
   netState,
+  mockState,
   consoleState,
   dialogState,
   clearTabState,
 } from './state.js';
-import { safeMatches } from './utils.js';
+import { safeMatches, utf8ToBase64 } from './utils.js';
 
 export const CDP_METHODS = new Set([
   'tab.attach',
@@ -25,6 +26,9 @@ export const CDP_METHODS = new Set([
   'net.stop',
   'net.list',
   'net.body',
+  'mock.add',
+  'mock.list',
+  'mock.clear',
   'console.start',
   'console.stop',
   'console.list',
@@ -239,6 +243,61 @@ export function registerDebuggerListeners() {
         const ds = dialogState.get(tabId);
         if (ds) ds.pending = null;
       }
+
+      // 4) CDP Fetch 请求拦截与 Mock
+      if (method === 'Fetch.requestPaused') {
+        const requestId = params.requestId;
+        const reqUrl = params.request?.url || '';
+        const reqMethod = String(params.request?.method || 'GET').toUpperCase();
+        const ms = mockState.get(tabId);
+        let matched = null;
+        if (ms && ms.enabled && Array.isArray(ms.rules)) {
+          for (const rule of ms.rules) {
+            if (rule.method && rule.method !== reqMethod) continue;
+            if (!safeMatches(reqUrl, rule.urlPattern)) continue;
+            matched = rule;
+            break;
+          }
+        }
+        if (!matched) {
+          chrome.debugger.sendCommand({ tabId }, 'Fetch.continueRequest', { requestId }).catch(() => {});
+        } else {
+          matched.hits = (matched.hits || 0) + 1;
+          if (matched.action === 'fail') {
+            chrome.debugger
+              .sendCommand({ tabId }, 'Fetch.failRequest', {
+                requestId,
+                errorReason: matched.errorReason || 'BlockedByClient',
+              })
+              .catch(() => {});
+          } else if (matched.action === 'continue') {
+            const merged = { ...(params.request?.headers || {}), ...(matched.requestHeaders || {}) };
+            const headers = Object.entries(merged).map(([name, value]) => ({ name, value: String(value) }));
+            chrome.debugger
+              .sendCommand({ tabId }, 'Fetch.continueRequest', {
+                requestId,
+                headers,
+                ...(matched.overrideUrl ? { url: matched.overrideUrl } : {}),
+                ...(matched.overrideMethod ? { method: matched.overrideMethod } : {}),
+              })
+              .catch(() => {});
+          } else {
+            const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({
+              name,
+              value: String(value),
+            }));
+            const bodyB64 = matched.isBase64 ? String(matched.body || '') : utf8ToBase64(matched.body ?? '');
+            chrome.debugger
+              .sendCommand({ tabId }, 'Fetch.fulfillRequest', {
+                requestId,
+                responseCode: Number(matched.status || 200),
+                responseHeaders,
+                body: bodyB64,
+              })
+              .catch(() => {});
+          }
+        }
+      }
     });
   }
 
@@ -384,6 +443,117 @@ export async function handleCdpRpc(method, params) {
         truncated: body.length > maxChars,
         body: body.slice(0, maxChars),
       };
+    }
+
+    case 'mock.add': {
+      const urlPattern = String(params.urlPattern || params.pattern || '').trim();
+      if (!urlPattern) throw new Error('mock.add 需要提供 urlPattern');
+      await ensureDomain(params.tabId, 'Fetch', { patterns: [{ urlPattern: '*' }] });
+      let ms = mockState.get(params.tabId);
+      if (!ms) {
+        ms = { enabled: true, nextRuleId: 1, rules: [] };
+        mockState.set(params.tabId, ms);
+      }
+      ms.enabled = true;
+
+      let action = String(params.mockAction || params.action || '').trim().toLowerCase();
+      if (!action || !['fulfill', 'fail', 'continue'].includes(action)) {
+        if (params.block === true || params.errorReason) action = 'fail';
+        else if (params.requestHeaders && params.body === undefined && params.json === undefined && params.status === undefined) {
+          action = 'continue';
+        } else {
+          action = 'fulfill';
+        }
+      }
+
+      const headers = { ...(params.headers && typeof params.headers === 'object' ? params.headers : {}) };
+      let body = params.body;
+      let isBase64 = params.isBase64 === true;
+      if (params.json !== undefined) {
+        body = typeof params.json === 'string' ? params.json : JSON.stringify(params.json);
+        isBase64 = false;
+        const hasCt = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+        if (!hasCt) headers['Content-Type'] = 'application/json; charset=utf-8';
+      } else if (body === undefined && action === 'fulfill') {
+        body = '';
+      }
+
+      const rule = {
+        id: `m${ms.nextRuleId++}`,
+        urlPattern,
+        method: params.method ? String(params.method).toUpperCase() : '',
+        action,
+        status: Number(params.status || 200),
+        headers,
+        body,
+        isBase64,
+        errorReason: params.errorReason ? String(params.errorReason) : 'BlockedByClient',
+        requestHeaders: params.requestHeaders && typeof params.requestHeaders === 'object' ? { ...params.requestHeaders } : null,
+        ...(params.overrideUrl ? { overrideUrl: String(params.overrideUrl) } : {}),
+        ...(params.overrideMethod ? { overrideMethod: String(params.overrideMethod).toUpperCase() } : {}),
+        hits: 0,
+        createdAt: Date.now(),
+      };
+      ms.rules.push(rule);
+      return {
+        added: true,
+        tabId: params.tabId,
+        rule: {
+          id: rule.id,
+          urlPattern: rule.urlPattern,
+          method: rule.method || '*',
+          action: rule.action,
+          status: rule.action === 'fulfill' ? rule.status : undefined,
+          errorReason: rule.action === 'fail' ? rule.errorReason : undefined,
+          hits: rule.hits,
+        },
+        count: ms.rules.length,
+      };
+    }
+
+    case 'mock.list': {
+      const ms = mockState.get(params.tabId);
+      if (!ms || !ms.rules.length) return { tabId: params.tabId, enabled: false, count: 0, rules: [] };
+      return {
+        tabId: params.tabId,
+        enabled: !!ms.enabled,
+        count: ms.rules.length,
+        rules: ms.rules.map((r) => ({
+          id: r.id,
+          urlPattern: r.urlPattern,
+          method: r.method || '*',
+          action: r.action,
+          status: r.action === 'fulfill' ? r.status : undefined,
+          errorReason: r.action === 'fail' ? r.errorReason : undefined,
+          hits: r.hits || 0,
+        })),
+      };
+    }
+
+    case 'mock.clear': {
+      const ms = mockState.get(params.tabId);
+      const ruleId = params.ruleId ? String(params.ruleId).trim() : '';
+      let removed = 0;
+      if (ms) {
+        if (ruleId) {
+          const before = ms.rules.length;
+          ms.rules = ms.rules.filter((r) => r.id !== ruleId);
+          removed = before - ms.rules.length;
+        } else {
+          removed = ms.rules.length;
+          ms.rules = [];
+        }
+        if (!ms.rules.length) {
+          ms.enabled = false;
+          mockState.delete(params.tabId);
+          const set = enabledDomains.get(params.tabId);
+          if (set && set.has('Fetch')) {
+            set.delete('Fetch');
+            await cdp(params.tabId, 'Fetch.disable', {}).catch(() => {});
+          }
+        }
+      }
+      return { tabId: params.tabId, cleared: true, removed, remaining: ms ? ms.rules.length : 0 };
     }
 
     case 'console.start': {
