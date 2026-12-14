@@ -1,0 +1,384 @@
+// src/tabs.js — 标签页管理、窗口焦点锁与 R3 分级智能唤醒（零 chrome.* 顶层调用）
+
+import { windowFocusStates, tabMuteLocks, clearTabState } from './state.js';
+import { sleep } from './utils.js';
+
+export const TAB_METHODS = new Set([
+  'tabs.list',
+  'tab.create',
+  'tab.keepAwake',
+  'tab.close',
+  'tab.activate',
+  'nav.history',
+]);
+
+export async function listTabs() {
+  const tabs = await chrome.tabs.query({});
+  return tabs.map((t) => {
+    const fav = t.favIconUrl && !(t.favIconUrl.startsWith('data:') && t.favIconUrl.length > 200) ? t.favIconUrl : undefined;
+    return {
+      id: t.id,
+      windowId: t.windowId,
+      active: !!t.active,
+      title: t.title,
+      url: t.url,
+      status: t.status,
+      discarded: !!t.discarded,
+      frozen: !!t.frozen,
+      autoDiscardable: t.autoDiscardable !== undefined ? !!t.autoDiscardable : true,
+      ...(t.pinned ? { pinned: true } : {}),
+      ...(t.incognito ? { incognito: true } : {}),
+      ...(fav ? { favIconUrl: fav } : {}),
+    };
+  });
+}
+
+export async function resolveTabId(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+  if (raw === 'active' || raw === '--active') {
+    let list = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (!list.length) list = await chrome.tabs.query({ active: true });
+    if (!list.length) list = await chrome.tabs.query({});
+    if (!list.length) throw new Error('Edge 当前没有任何标签页');
+    return list[0].id;
+  }
+  return raw;
+}
+
+export async function withWindowFocusLock(tabId, fn, { restoreFocus = true, timeoutMs = 15000 } = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  const windowId = tab.windowId;
+  let st = windowFocusStates.get(windowId);
+  if (!st) {
+    st = { tail: Promise.resolve(), waiters: 0, savedActiveTabId: null, shouldRestore: false };
+    windowFocusStates.set(windowId, st);
+  }
+  st.waiters++;
+  if (restoreFocus) st.shouldRestore = true;
+
+  const run = async () => {
+    let curTabId = tabId;
+    let timer = null;
+    try {
+      const curTab = await chrome.tabs.get(tabId);
+      curTabId = curTab.id;
+      if (st.savedActiveTabId == null) {
+        const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
+        if (activeTabs.length) st.savedActiveTabId = activeTabs[0].id;
+      }
+      let switched = false;
+      if (!curTab.active) {
+        switched = true;
+        await chrome.tabs.update(tabId, { active: true });
+        await sleep(16);
+      }
+      return await Promise.race([
+        fn(switched),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`窗口焦点锁操作超时 ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      st.waiters--;
+      if (st.waiters === 0) {
+        const restoreId = st.savedActiveTabId;
+        const doRestore = st.shouldRestore;
+        st.savedActiveTabId = null;
+        st.shouldRestore = false;
+        if (doRestore && restoreId != null && restoreId !== curTabId) {
+          await chrome.tabs.update(restoreId, { active: true }).catch(() => {});
+        }
+        if (st.waiters === 0) windowFocusStates.delete(windowId);
+      }
+    }
+  };
+
+  const p = st.tail.then(run, run);
+  st.tail = p.catch(() => {});
+  return await p;
+}
+
+export async function waitForTabComplete(tabId, timeoutMs = 15000, { waitForReloadStart = false, beforeWait = null } = {}) {
+  const checkNow = async () => {
+    const t = await chrome.tabs.get(tabId);
+    return t;
+  };
+
+  if (!waitForReloadStart && typeof beforeWait !== 'function') {
+    const immediate = await checkNow();
+    if (immediate && immediate.status === 'complete' && !immediate.discarded) {
+      return immediate;
+    }
+  }
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let pollTimer = null;
+    let endTimer = null;
+    let hasOnUpdated = false;
+    let hasOnRemoved = false;
+    let sawLoading = !waitForReloadStart;
+    let startAt = 0;
+
+    const cleanup = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      if (endTimer) clearTimeout(endTimer);
+      if (hasOnUpdated && chrome.tabs.onUpdated && chrome.tabs.onUpdated.removeListener) {
+        chrome.tabs.onUpdated.removeListener(onUpdated);
+      }
+      if (hasOnRemoved && chrome.tabs.onRemoved && chrome.tabs.onRemoved.removeListener) {
+        chrome.tabs.onRemoved.removeListener(onRemoved);
+      }
+    };
+
+    const done = (err, tab) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(tab);
+    };
+
+    const canResolveComplete = (t) => {
+      if (!t || t.status !== 'complete' || t.discarded) return false;
+      if (sawLoading) return true;
+      return startAt > 0 && Date.now() - startAt >= 250 && !t.frozen;
+    };
+
+    const inspect = async () => {
+      if (settled) return;
+      try {
+        const t = await checkNow();
+        if (!t) {
+          done(new Error(`标签页 ${tabId} 不存在`));
+          return;
+        }
+        if (t.status === 'loading') {
+          sawLoading = true;
+        } else if (canResolveComplete(t)) {
+          done(null, t);
+        }
+      } catch (e) {
+        done(e);
+      }
+    };
+
+    const onUpdated = (updatedId, changeInfo, tab) => {
+      if (updatedId !== tabId || settled) return;
+      const status = (changeInfo && changeInfo.status) || (tab && tab.status);
+      const discarded = changeInfo && changeInfo.discarded !== undefined ? changeInfo.discarded : tab && tab.discarded;
+      const frozen = changeInfo && changeInfo.frozen !== undefined ? changeInfo.frozen : tab && tab.frozen;
+      if (status === 'loading') {
+        sawLoading = true;
+        return;
+      }
+      if (status === 'complete' && !discarded) {
+        if (sawLoading || (startAt > 0 && Date.now() - startAt >= 250 && !frozen)) {
+          done(null, tab || { id: tabId, status: 'complete', discarded: false });
+        }
+      }
+    };
+
+    const onRemoved = (removedId) => {
+      if (removedId === tabId) {
+        done(new Error(`标签页 ${tabId} 在 reload 唤醒期间被关闭`));
+      }
+    };
+
+    if (chrome.tabs.onUpdated && chrome.tabs.onUpdated.addListener) {
+      hasOnUpdated = true;
+      chrome.tabs.onUpdated.addListener(onUpdated);
+    }
+    if (chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener) {
+      hasOnRemoved = true;
+      chrome.tabs.onRemoved.addListener(onRemoved);
+    }
+
+    endTimer = setTimeout(() => done(new Error(`等待标签页 ${tabId} reload 完成超时 (${timeoutMs}ms)`)), timeoutMs);
+
+    const startPolling = () => {
+      if (settled) return;
+      startAt = Date.now();
+      pollTimer = setInterval(inspect, 150);
+      if (!waitForReloadStart) inspect();
+    };
+
+    if (typeof beforeWait === 'function') {
+      Promise.resolve()
+        .then(() => beforeWait())
+        .then(startPolling, (e) => done(e));
+    } else {
+      startPolling();
+    }
+  });
+}
+
+export async function reloadAndWaitForComplete(tabId, timeoutMs = 15000) {
+  return await waitForTabComplete(tabId, timeoutMs, {
+    waitForReloadStart: true,
+    beforeWait: () => chrome.tabs.reload(tabId),
+  });
+}
+
+export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } = {}) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab) throw new Error(`找不到标签页: ${tabId}`);
+
+  if (tab.discarded === true) {
+    if (wake !== true) {
+      const err = new Error(
+        `[TAB_DISCARDED] Tab ${tabId} 已被浏览器回收休眠 (discarded=true)；默认快速失败。传 wake=true（CLI --wake）可自动 reload 唤醒`,
+      );
+      err.code = 'TAB_DISCARDED';
+      err.data = {
+        code: 'TAB_DISCARDED',
+        tabId,
+        discarded: true,
+        frozen: !!tab.frozen,
+        autoDiscardable: tab.autoDiscardable !== undefined ? !!tab.autoDiscardable : true,
+        hint: '标签页渲染进程已被回收 (discarded)。请传入 wake: true（CLI 用 --wake）自动 reload 唤醒后再试。',
+      };
+      throw err;
+    }
+    const reloadBudgetMs = Math.max(5000, Math.min(20000, Number(timeoutMs) || 15000));
+    await reloadAndWaitForComplete(tabId, reloadBudgetMs);
+    return { woke: true, method: 'reload', wasDiscarded: true, wasFrozen: !!tab.frozen };
+  }
+
+  if (tab.frozen === true) {
+    const wakeResult = await withWindowFocusLock(
+      tabId,
+      async () => {
+        let cur = await chrome.tabs.get(tabId);
+        if (cur && cur.frozen) {
+          await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+        }
+        const delays = [0, 25, 50, 100, 100, 100, 125];
+        for (const d of delays) {
+          if (d > 0) await sleep(d);
+          cur = await chrome.tabs.get(tabId);
+          if (!cur || !cur.frozen) {
+            return { thawed: true };
+          }
+        }
+        return { thawed: false };
+      },
+      { restoreFocus: true, timeoutMs: 5000 },
+    );
+
+    if (wakeResult && wakeResult.thawed) {
+      return { woke: true, method: 'focus-lock', wasDiscarded: false, wasFrozen: true };
+    }
+
+    if (wake === true) {
+      const reloadBudgetMs = Math.max(5000, Math.min(20000, Number(timeoutMs) || 15000));
+      await reloadAndWaitForComplete(tabId, reloadBudgetMs);
+      return { woke: true, method: 'reload', wasDiscarded: false, wasFrozen: true };
+    }
+
+    const err = new Error(
+      `[TAB_FROZEN] Tab ${tabId} 仍处于 frozen 状态，焦点唤醒未解除；可稍后重试或传 wake: true 强制 reload`,
+    );
+    err.code = 'TAB_FROZEN';
+    err.data = {
+      code: 'TAB_FROZEN',
+      tabId,
+      frozen: true,
+      discarded: false,
+      hint: '标签页仍处于 frozen 状态，焦点唤醒未解除；可稍后重试或传 wake: true 强制 reload。',
+    };
+    throw err;
+  }
+
+  return { woke: false, wasDiscarded: false, wasFrozen: false };
+}
+
+export function registerTabListeners({ onRemoved } = {}) {
+  if (!chrome?.tabs?.onRemoved?.addListener) return;
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    clearTabState(tabId);
+    tabMuteLocks.delete(tabId);
+    if (typeof onRemoved === 'function') {
+      onRemoved(tabId);
+    }
+  });
+}
+
+export async function handleTabRpc(method, params) {
+  switch (method) {
+    case 'tabs.list':
+      return await listTabs();
+
+    case 'tab.create': {
+      const targetUrl = params.url || 'about:blank';
+      const active = params.active !== false;
+      try {
+        const t = await chrome.tabs.create({ url: targetUrl, active });
+        return { id: t.id, windowId: t.windowId, url: t.url, title: t.title };
+      } catch (e) {
+        if (!/no current window/i.test(String(e && e.message))) throw e;
+        const win = await chrome.windows.create({ url: targetUrl, focused: active });
+        const t = win && win.tabs && win.tabs[0];
+        return {
+          id: t ? t.id : 0,
+          windowId: t ? t.windowId : win ? win.id : 0,
+          url: t ? t.url : targetUrl,
+          title: t ? t.title : '',
+          createdWindow: true,
+        };
+      }
+    }
+
+    case 'tab.keepAwake': {
+      const keep = params.keepAwake !== false;
+      await chrome.tabs.update(params.tabId, { autoDiscardable: !keep });
+      return { tabId: params.tabId, keepAwake: keep, autoDiscardable: !keep };
+    }
+
+    case 'tab.close': {
+      const ids = Array.isArray(params.tabIds)
+        ? params.tabIds
+        : params.tabId != null
+          ? [params.tabId]
+          : [];
+      if (!ids.length) throw new Error('tab.close 需要 tabId 或 tabIds');
+      const closed = [];
+      for (const id of ids) {
+        try {
+          await chrome.tabs.remove(id);
+          clearTabState(id);
+          closed.push(id);
+        } catch {
+          /* ignore */
+        }
+      }
+      return { closed, count: closed.length };
+    }
+
+    case 'tab.activate':
+      await chrome.tabs.update(params.tabId, { active: true });
+      return { activated: true, tabId: params.tabId };
+
+    case 'nav.history': {
+      const op = params.op;
+      if (op === 'back') {
+        await chrome.tabs.goBack(params.tabId);
+        return { ok: true, op };
+      }
+      if (op === 'forward') {
+        await chrome.tabs.goForward(params.tabId);
+        return { ok: true, op };
+      }
+      if (op === 'reload') {
+        await chrome.tabs.reload(params.tabId, { bypassCache: !!params.ignoreCache });
+        return { ok: true, op, bypassCache: !!params.ignoreCache };
+      }
+      throw new Error(`未知 nav.history 操作: ${op}`);
+    }
+
+    default:
+      throw new Error(`unknown method: ${method}`);
+  }
+}

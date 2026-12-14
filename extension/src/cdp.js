@@ -1,0 +1,459 @@
+// src/cdp.js — chrome.debugger 会话管理、Network/Console/Dialog 捕获与 CDP RPC（零 chrome.* 顶层调用）
+
+import {
+  attached,
+  attaching,
+  enabledDomains,
+  enablingDomains,
+  netState,
+  consoleState,
+  dialogState,
+  clearTabState,
+} from './state.js';
+import { safeMatches } from './utils.js';
+
+export const CDP_METHODS = new Set([
+  'tab.attach',
+  'tab.detach',
+  'tab.detachAll',
+  'cdp',
+  'eval',
+  'nav',
+  'page.pdf',
+  'cookies.get',
+  'net.start',
+  'net.stop',
+  'net.list',
+  'net.body',
+  'console.start',
+  'console.stop',
+  'console.list',
+  'dialog.config',
+  'dialog.status',
+  'dialog.handle',
+]);
+
+export async function ensureAttached(tabId) {
+  if (attached.has(tabId)) return;
+  if (attaching.has(tabId)) return await attaching.get(tabId);
+
+  const p = (async () => {
+    try {
+      await chrome.debugger.attach({ tabId }, '1.3');
+      attached.add(tabId);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (/already attached/i.test(msg)) {
+        attached.add(tabId);
+        return;
+      }
+      throw e;
+    } finally {
+      attaching.delete(tabId);
+    }
+  })();
+
+  attaching.set(tabId, p);
+  return await p;
+}
+
+export async function cdp(tabId, method, params = {}) {
+  await ensureAttached(tabId);
+  try {
+    return await chrome.debugger.sendCommand({ tabId }, method, params);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/not attached|detached|target closed/i.test(msg)) {
+      clearTabState(tabId, { keepRefs: true });
+    }
+    throw e;
+  }
+}
+
+export async function ensureDomain(tabId, domain, enableParams = {}) {
+  await ensureAttached(tabId);
+  let set = enabledDomains.get(tabId);
+  if (!set) {
+    set = new Set();
+    enabledDomains.set(tabId, set);
+  }
+  if (set.has(domain)) return;
+
+  const key = `${tabId}:${domain}`;
+  if (enablingDomains.has(key)) return await enablingDomains.get(key);
+
+  const p = (async () => {
+    try {
+      let cur = enabledDomains.get(tabId);
+      if (cur && cur.has(domain)) return;
+      await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`, enableParams);
+      cur = enabledDomains.get(tabId);
+      if (!cur) {
+        cur = new Set();
+        enabledDomains.set(tabId, cur);
+      }
+      cur.add(domain);
+    } finally {
+      enablingDomains.delete(key);
+    }
+  })();
+
+  enablingDomains.set(key, p);
+  return await p;
+}
+
+export async function detachAllTabs() {
+  const targets = await chrome.debugger.getTargets();
+  const ids = new Set(attached);
+  for (const t of targets) {
+    if (t.attached && t.tabId != null) ids.add(t.tabId);
+  }
+  const detached = [];
+  for (const tabId of ids) {
+    try {
+      await chrome.debugger.detach({ tabId });
+      detached.push(tabId);
+    } catch {
+      /* already detached */
+    }
+    clearTabState(tabId);
+  }
+  return { detached, count: detached.length };
+}
+
+function sanitizeHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'set-cookie' || lk === 'cookie' || lk === 'authorization') {
+      out[k] = '[redacted]';
+    } else {
+      out[k] = String(v).slice(0, 200);
+    }
+  }
+  return out;
+}
+
+function formatRemoteObject(arg) {
+  if (!arg || typeof arg !== 'object') return String(arg);
+  if ('value' in arg) {
+    return typeof arg.value === 'string' ? arg.value : JSON.stringify(arg.value);
+  }
+  if (arg.unserializableValue) return arg.unserializableValue;
+  if (arg.description) return arg.description;
+  return `[${arg.type || 'object'}]`;
+}
+
+export function registerDebuggerListeners() {
+  if (!chrome?.debugger) return;
+
+  if (chrome.debugger.onEvent && chrome.debugger.onEvent.addListener) {
+    chrome.debugger.onEvent.addListener((source, method, params) => {
+      const tabId = source && source.tabId;
+      if (tabId == null) return;
+
+      // 1) 网络抓包缓冲
+      const ns = netState.get(tabId);
+      if (ns && ns.enabled) {
+        if (method === 'Network.requestWillBeSent') {
+          const entry = {
+            requestId: params.requestId,
+            url: params.request?.url || '',
+            method: params.request?.method || 'GET',
+            type: params.type || 'Other',
+            ts: Date.now(),
+            status: null,
+            statusText: '',
+            mimeType: '',
+            failed: false,
+          };
+          ns.byId.set(entry.requestId, entry);
+          ns.items.push(entry);
+          while (ns.items.length > ns.max) {
+            const old = ns.items.shift();
+            if (old) ns.byId.delete(old.requestId);
+          }
+        } else if (method === 'Network.responseReceived') {
+          const entry = ns.byId.get(params.requestId);
+          if (entry && params.response) {
+            entry.status = params.response.status;
+            entry.statusText = params.response.statusText || '';
+            entry.mimeType = params.response.mimeType || '';
+            entry.headers = sanitizeHeaders(params.response.headers);
+          }
+        } else if (method === 'Network.loadingFailed') {
+          const entry = ns.byId.get(params.requestId);
+          if (entry) {
+            entry.failed = true;
+            entry.errorText = params.errorText || 'failed';
+          }
+        }
+      }
+
+      // 2) Console / 异常缓冲
+      const cs = consoleState.get(tabId);
+      if (cs && cs.enabled) {
+        if (method === 'Runtime.consoleAPICalled') {
+          const text = (params.args || []).map(formatRemoteObject).join(' ').slice(0, 1000);
+          cs.items.push({ kind: 'console', level: params.type || 'log', text, ts: Date.now() });
+          while (cs.items.length > cs.max) cs.items.shift();
+        } else if (method === 'Runtime.exceptionThrown') {
+          const det = params.exceptionDetails || {};
+          const msg = det.exception?.description || det.text || 'uncaught exception';
+          cs.items.push({ kind: 'exception', level: 'error', text: String(msg).slice(0, 1000), ts: Date.now() });
+          while (cs.items.length > cs.max) cs.items.shift();
+        }
+      }
+
+      // 3) 原生弹窗拦截
+      if (method === 'Page.javascriptDialogOpening') {
+        let ds = dialogState.get(tabId);
+        if (!ds) {
+          ds = { autoMode: null, promptText: '', pending: null, history: [] };
+          dialogState.set(tabId, ds);
+        }
+        const info = {
+          type: params.type || 'alert',
+          message: params.message || '',
+          defaultPrompt: params.defaultPrompt || '',
+          url: params.url || '',
+          ts: Date.now(),
+        };
+        ds.pending = info;
+        ds.history.push(info);
+        if (ds.history.length > 50) ds.history.shift();
+        if (ds.autoMode === 'accept' || ds.autoMode === 'dismiss') {
+          const accept = ds.autoMode === 'accept';
+          chrome.debugger
+            .sendCommand({ tabId }, 'Page.handleJavaScriptDialog', {
+              accept,
+              ...(accept && info.type === 'prompt' ? { promptText: ds.promptText || info.defaultPrompt || '' } : {}),
+            })
+            .then(() => {
+              if (ds.pending === info) ds.pending = null;
+            })
+            .catch(() => {});
+        }
+      } else if (method === 'Page.javascriptDialogClosed') {
+        const ds = dialogState.get(tabId);
+        if (ds) ds.pending = null;
+      }
+    });
+  }
+
+  if (chrome.debugger.onDetach && chrome.debugger.onDetach.addListener) {
+    chrome.debugger.onDetach.addListener((source) => {
+      if (source && source.tabId != null) clearTabState(source.tabId, { keepRefs: true });
+    });
+  }
+}
+
+export async function handleCdpRpc(method, params) {
+  switch (method) {
+    case 'tab.attach':
+      await ensureAttached(params.tabId);
+      return { attached: true, tabId: params.tabId };
+
+    case 'tab.detach':
+      try {
+        await chrome.debugger.detach({ tabId: params.tabId });
+      } catch {
+        /* already gone */
+      }
+      clearTabState(params.tabId, { keepRefs: true });
+      return { attached: false, tabId: params.tabId };
+
+    case 'tab.detachAll':
+      return await detachAllTabs();
+
+    case 'cdp':
+      return await cdp(params.tabId, params.method, params.params || {});
+
+    case 'eval': {
+      const r = await cdp(params.tabId, 'Runtime.evaluate', {
+        expression: params.expression,
+        returnByValue: true,
+        awaitPromise: params.awaitPromise !== false,
+        userGesture: params.userGesture !== false,
+      });
+      if (r.exceptionDetails) {
+        throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'eval threw');
+      }
+      return r.result?.value !== undefined ? r.result.value : (r.result?.description ?? null);
+    }
+
+    case 'nav':
+      await ensureDomain(params.tabId, 'Page');
+      return await cdp(params.tabId, 'Page.navigate', { url: params.url });
+
+    case 'page.pdf': {
+      await ensureDomain(params.tabId, 'Page');
+      const r = await cdp(params.tabId, 'Page.printToPDF', {
+        landscape: !!params.landscape,
+        printBackground: params.printBackground !== false,
+        ...(params.pageRanges ? { pageRanges: String(params.pageRanges) } : {}),
+        ...(params.scale ? { scale: Number(params.scale) } : {}),
+      });
+      return { data: r.data };
+    }
+
+    case 'cookies.get': {
+      await ensureDomain(params.tabId, 'Network');
+      let cookies;
+      if (params.all === true) {
+        const r = await cdp(params.tabId, 'Network.getAllCookies', {});
+        cookies = r.cookies || [];
+      } else {
+        let urls;
+        if (params.url) {
+          urls = [params.url];
+        } else {
+          const tab = await chrome.tabs.get(params.tabId);
+          if (tab && tab.url && /^https?:/i.test(tab.url)) urls = [tab.url];
+        }
+        const r = urls
+          ? await cdp(params.tabId, 'Network.getCookies', { urls })
+          : await cdp(params.tabId, 'Network.getAllCookies', {});
+        cookies = r.cookies || [];
+      }
+      if (params.domain) {
+        const d = String(params.domain).toLowerCase();
+        cookies = cookies.filter((c) => String(c.domain || '').toLowerCase().includes(d));
+      }
+      return cookies.map((c) => ({
+        name: c.name,
+        domain: c.domain,
+        path: c.path,
+        secure: c.secure,
+        httpOnly: c.httpOnly,
+        expires: c.expires,
+        session: c.session,
+      }));
+    }
+
+    case 'net.start': {
+      const max = Math.max(10, Math.min(1000, Number(params.max || 200)));
+      await ensureDomain(params.tabId, 'Network', {
+        maxTotalBufferSize: 16 * 1024 * 1024,
+        maxResourceBufferSize: 4 * 1024 * 1024,
+      });
+      netState.set(params.tabId, { enabled: true, max, items: [], byId: new Map() });
+      return { capturing: true, tabId: params.tabId, max };
+    }
+
+    case 'net.stop': {
+      const ns = netState.get(params.tabId);
+      if (ns) ns.enabled = false;
+      const set = enabledDomains.get(params.tabId);
+      if (set && set.has('Network')) {
+        set.delete('Network');
+        await cdp(params.tabId, 'Network.disable', {}).catch(() => {});
+      }
+      return { capturing: false, tabId: params.tabId };
+    }
+
+    case 'net.list': {
+      const ns = netState.get(params.tabId);
+      if (!ns) return { capturing: false, items: [] };
+      let items = ns.items;
+      if (params.filter) {
+        items = items.filter((x) => safeMatches(x.url, params.filter));
+      }
+      if (params.type) {
+        const tp = String(params.type).toLowerCase();
+        items = items.filter((x) => String(x.type || '').toLowerCase() === tp);
+      }
+      if (params.clear) {
+        const out = items.slice();
+        ns.items = [];
+        ns.byId.clear();
+        return { capturing: ns.enabled, count: out.length, items: out };
+      }
+      return { capturing: ns.enabled, count: items.length, items: items.slice(-Number(params.limit || 100)) };
+    }
+
+    case 'net.body': {
+      const maxChars = Number(params.maxChars || 16000);
+      const r = await cdp(params.tabId, 'Network.getResponseBody', { requestId: params.requestId });
+      const body = String(r.body || '');
+      return {
+        requestId: params.requestId,
+        base64Encoded: !!r.base64Encoded,
+        length: body.length,
+        truncated: body.length > maxChars,
+        body: body.slice(0, maxChars),
+      };
+    }
+
+    case 'console.start': {
+      const max = Math.max(10, Math.min(1000, Number(params.max || 200)));
+      await ensureDomain(params.tabId, 'Runtime');
+      consoleState.set(params.tabId, { enabled: true, max, items: [] });
+      return { capturing: true, tabId: params.tabId, max };
+    }
+
+    case 'console.stop': {
+      const cs = consoleState.get(params.tabId);
+      if (cs) cs.enabled = false;
+      const set = enabledDomains.get(params.tabId);
+      if (set && set.has('Runtime')) {
+        set.delete('Runtime');
+        await cdp(params.tabId, 'Runtime.disable', {}).catch(() => {});
+      }
+      return { capturing: false, tabId: params.tabId };
+    }
+
+    case 'console.list': {
+      const cs = consoleState.get(params.tabId);
+      if (!cs) return { capturing: false, items: [] };
+      let items = cs.items;
+      if (params.level) {
+        const lv = String(params.level).toLowerCase();
+        items = items.filter((x) => String(x.level || '').toLowerCase() === lv);
+      }
+      if (params.clear) {
+        const out = items.slice();
+        cs.items = [];
+        return { capturing: cs.enabled, count: out.length, items: out };
+      }
+      return { capturing: cs.enabled, count: items.length, items: items.slice(-Number(params.limit || 100)) };
+    }
+
+    case 'dialog.config': {
+      await ensureDomain(params.tabId, 'Page');
+      let ds = dialogState.get(params.tabId);
+      if (!ds) {
+        ds = { autoMode: null, promptText: '', pending: null, history: [] };
+        dialogState.set(params.tabId, ds);
+      }
+      if (params.autoMode !== undefined) {
+        ds.autoMode = params.autoMode === 'accept' || params.autoMode === 'dismiss' ? params.autoMode : null;
+      }
+      if (params.promptText !== undefined) ds.promptText = String(params.promptText || '');
+      return { configured: true, autoMode: ds.autoMode, pending: ds.pending };
+    }
+
+    case 'dialog.status': {
+      const ds = dialogState.get(params.tabId);
+      return ds
+        ? { autoMode: ds.autoMode, pending: ds.pending, history: ds.history }
+        : { autoMode: null, pending: null, history: [] };
+    }
+
+    case 'dialog.handle': {
+      await ensureDomain(params.tabId, 'Page');
+      const accept = params.accept !== false;
+      await cdp(params.tabId, 'Page.handleJavaScriptDialog', {
+        accept,
+        ...(accept && params.promptText !== undefined ? { promptText: String(params.promptText) } : {}),
+      });
+      const ds = dialogState.get(params.tabId);
+      if (ds) ds.pending = null;
+      return { handled: true, accept };
+    }
+
+    default:
+      throw new Error(`unknown method: ${method}`);
+  }
+}

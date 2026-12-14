@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.6.1）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.7.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
@@ -43,7 +43,7 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.6.1';
+const VERSION = '1.7.0';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
   if (!raw || raw === 'edge' || raw === 'msedge' || raw === 'microsoft-edge') return 'edge';
@@ -468,7 +468,10 @@ const ws = createWsServer({
       if (msg.ok) p.resolve(msg.result);
       else {
         rpcErrorCount++;
-        p.reject(new Error(msg.error || 'extension error'));
+        const err = new Error(msg.error || 'extension error');
+        if (msg.errorCode) err.code = msg.errorCode;
+        if (msg.errorData) err.details = msg.errorData;
+        p.reject(err);
       }
     });
 
@@ -713,6 +716,7 @@ function annotateAndSyncTabs(tabs, clientIdForSync = '') {
 }
 
 function needsTabSerialization(method, params) {
+  if (params && params.wake === true) return true;
   if (SERIALIZED_METHODS.has(method)) return true;
   if (method === 'cdp') {
     const m = String(params?.method || '');
@@ -754,6 +758,9 @@ function assertTabAccess(tabId, agentId, method, params) {
     return;
   }
   if (params && params.allowSharedRead === true && SHARED_READ_METHODS.has(method)) {
+    if (params.wake === true) {
+      throw new HttpError(409, `Tab ${id} 已被 agent "${lease.agentId}" 独占锁定（只读共享访问不允许 wake=true reload）`);
+    }
     return;
   }
   const remSec = Math.max(1, Math.round((lease.expiresAt - now) / 1000));
@@ -1295,7 +1302,12 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     const code = e instanceof HttpError ? e.status : 500;
-    return json(res, code, { ok: false, error: String((e && e.message) || e) });
+    return json(res, code, {
+      ok: false,
+      error: String((e && e.message) || e),
+      ...(e?.code ? { code: e.code } : {}),
+      ...(e?.details ? { details: e.details } : {}),
+    });
   }
 });
 

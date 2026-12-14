@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.6.1）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.7.0）
 //
 // 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
-// 支持 zero-bar 只读 / Snapshot 2.0 (iframe+ShadowDOM+ref+SoM) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
+// 支持 zero-bar 只读 / Snapshot 3.0 (diff+locator+iframe+ShadowDOM+ref+SoM) / 休眠唤醒 (--wake) / 抓包 / 控制台 / 同源 fetch / 上传 / 弹窗 / 下拉 / 拖拽 / 历史 / PDF / Storage / Batch
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import {
@@ -103,9 +103,10 @@ const rest = normArgs.slice(1);
 const VALUE_FLAGS = new Set([
   'url', 'sel', 'root', 'ref', 'text', 'js', 'clip', 'scale', 'quality', 'max', 'timeout',
   'x', 'y', 'dx', 'file', 'f', 'filter', 'type', 'level', 'limit', 'method',
-  'body', 'headers', 'value', 'label', 'index', 'area', 'key', 'prompt',
+  'body', 'headers', 'value', 'label', 'target-label', 'index', 'area', 'key', 'prompt',
   'steps', 'duration', 'ranges', 'mark-max', 'domain', 'hidden', 'button',
   'agent', 'browser', 'client', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
+  'locator', 'role', 'name', 'auto-wait',
 ]);
 
 function parseArgs(args) {
@@ -203,11 +204,51 @@ function parseClipStr(s) {
   return { x: p[0], y: p[1], width: p[2], height: p[3], ...(p[4] ? { scale: p[4] } : {}) };
 }
 
-async function waitStep(tabId, { sel, hidden, text, url, js, timeout = 15000 }) {
+function buildLocatorFromFlags(flags, { allowLabel = true } = {}) {
+  let loc = null;
+  if (flags.locator !== undefined) {
+    const raw = optStrFlag(flags, 'locator');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      die(`参数 --locator JSON 解析失败: ${e.message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      die('参数 --locator 必须为 JSON 对象');
+    }
+    loc = { ...parsed };
+  }
+  const role = flags.role !== undefined ? optStrFlag(flags, 'role') : null;
+  const name = flags.name !== undefined ? optStrFlag(flags, 'name', { allowEmpty: true }) : null;
+  const targetLabel = flags['target-label'] !== undefined ? optStrFlag(flags, 'target-label', { allowEmpty: true }) : null;
+  const label = allowLabel && flags.label !== undefined ? optStrFlag(flags, 'label', { allowEmpty: true }) : null;
+  const exact = !!flags.exact;
+  if (role || name != null || targetLabel != null || label != null || (loc && exact)) {
+    loc = loc || {};
+    if (role) loc.role = role;
+    if (name != null) loc.name = name;
+    if (targetLabel != null) loc.label = targetLabel;
+    else if (label != null && loc.label == null) loc.label = label;
+    if (exact) loc.exact = true;
+  }
+  return loc;
+}
+
+async function waitStep(tabId, { sel, hidden, text, url, js, locator, shadowPath, wake, timeout = 15000 }) {
   const timeoutMs = Number(timeout);
   let w;
-  if (!js && (sel || text || url)) {
-    w = await waitDom(tabId, { selector: sel || null, hidden: !!hidden, text: text || null, url: url || null, timeoutMs });
+  if (!js && (sel || text || url || locator)) {
+    w = await waitDom(tabId, {
+      selector: sel || null,
+      hidden: !!hidden,
+      text: text || null,
+      url: url || null,
+      locator: locator || null,
+      shadowPath: shadowPath || null,
+      wake: !!wake,
+      timeoutMs,
+    });
   } else {
     w = await waitFor(async () => {
       if (js) return await evaluate(tabId, js).then((r) => r.value);
@@ -221,6 +262,10 @@ async function waitStep(tabId, { sel, hidden, text, url, js, timeout = 15000 }) 
 async function runStep(step) {
   const op = step.op || step.cmd || step.action;
   const tabId = step.tabId ? Number(step.tabId) : await resolveTab(step.tab || '--active');
+  const wake = !!step.wake;
+  const autoWaitMs = step.autoWaitMs !== undefined ? Number(step.autoWaitMs) : undefined;
+  const locator = step.locator ?? null;
+  const shadowPath = Array.isArray(step.shadowPath) ? step.shadowPath : null;
   switch (op) {
     case 'nav':
       return await navigate(tabId, step.url);
@@ -233,23 +278,61 @@ async function runStep(step) {
     case 'wait':
       return await waitStep(tabId, step);
     case 'click':
-      return await click(tabId, Number(step.x), Number(step.y), { hover: !!step.hover });
+      return await click(tabId, Number(step.x), Number(step.y), {
+        hover: !!step.hover,
+        ...(step.sel || step.selector ? { selector: step.sel || step.selector } : {}),
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click-ref':
     case 'click_ref':
-      return await clickRef(tabId, step.ref, { hover: !!step.hover });
+      return await clickRef(tabId, step.ref, {
+        hover: !!step.hover,
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click-sel':
     case 'click_sel':
-      return await clickSelector(tabId, step.sel || step.selector);
+      return await clickSelector(tabId, step.sel || step.selector || null, {
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click-text':
     case 'click_text':
-      return await clickText(tabId, step.text, { exact: !!step.exact });
+      return await clickText(tabId, step.text, {
+        exact: !!step.exact,
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'fill':
-      return await fill(tabId, step.sel || step.selector, step.text ?? '', { clear: step.clear !== false });
+      return await fill(tabId, step.sel || step.selector || null, step.text ?? '', {
+        clear: step.clear !== false,
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'fill-ref':
     case 'fill_ref':
-      return await fillRef(tabId, step.ref, step.text ?? '', { clear: step.clear !== false });
+      return await fillRef(tabId, step.ref, step.text ?? '', {
+        clear: step.clear !== false,
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'select':
-      return await selectOption(tabId, step.sel || step.selector, { value: step.value ?? null, label: step.label ?? null, index: step.index ?? null });
+      return await selectOption(tabId, step.sel || step.selector || null, {
+        value: step.value ?? null,
+        label: step.label ?? null,
+        index: step.index ?? null,
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'upload':
       return await uploadFiles(tabId, step.sel || step.selector, step.files);
     case 'drag':
@@ -265,19 +348,38 @@ async function runStep(step) {
         dx: Number(step.dx ?? 0),
         mode: step.mode || 'auto',
         selector: step.sel || step.selector || null,
+        ...(wake ? { wake: true } : {}),
       });
     case 'dom-click':
     case 'dom_click':
-      return await domClick(tabId, step.sel || step.selector);
+      return await domClick(tabId, step.sel || step.selector || null, {
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'eval': {
       const r = await evaluate(tabId, step.js || step.expression);
       if ('err' in r) throw new Error(r.err);
       return r.value;
     }
     case 'read':
-      return await domRead(tabId, { selector: step.sel || step.selector || null, maxChars: Number(step.max || 4000), includeFrames: step.includeFrames !== false });
+      return await domRead(tabId, {
+        selector: step.sel || step.selector || null,
+        maxChars: Number(step.max || 4000),
+        includeFrames: step.includeFrames !== false,
+        ...(wake ? { wake: true } : {}),
+      });
     case 'snapshot':
-      return await snapshot(tabId, { max: Number(step.max || 80), viewportOnly: !!step.viewportOnly, filter: step.filter || '', includeFrames: step.includeFrames !== false });
+      return await snapshot(tabId, {
+        max: Number(step.max || 80),
+        viewportOnly: !!step.viewportOnly,
+        filter: step.filter || '',
+        includeFrames: step.includeFrames !== false,
+        ...(step.diff ? { diff: true } : {}),
+        ...(locator ? { locator } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'capture-audio':
     case 'audio-capture':
       return await capturePageAudio(tabId, {
@@ -288,9 +390,16 @@ async function runStep(step) {
         selector: step.sel || step.selector || null,
         urlPattern: step.urlPattern || null,
         filename: step.filename || null,
+        ...(wake ? { wake: true } : {}),
       });
     case 'fetch':
-      return await pageFetch(tabId, step.url, { method: step.method, headers: step.headers, body: step.body, maxChars: step.maxChars });
+      return await pageFetch(tabId, step.url, {
+        method: step.method,
+        headers: step.headers,
+        body: step.body,
+        maxChars: step.maxChars,
+        ...(wake ? { wake: true } : {}),
+      });
     case 'dialog':
       return step.autoMode !== undefined
         ? await dialogConfig(tabId, { autoMode: step.autoMode, promptText: step.promptText })
@@ -304,6 +413,7 @@ async function runStep(step) {
         selector: step.sel || step.selector || null,
         scale: Number(step.scale || 1.5),
         mark: !!step.mark,
+        ...(wake ? { wake: true } : {}),
       });
       writeFileSync(out, buf);
       return { out, bytes: buf.length, ...meta, ...(marks ? { marks } : {}) };
@@ -387,7 +497,9 @@ const cmds = {
     }
     for (const t of tabs) {
       const leaseTag = t.leasedBy ? ` [leased:${t.leasedBy}]` : '';
-      console.log(`${String(t.id).padStart(10)}  ${t.active ? '*' : ' '}  ${(t.title || '').slice(0, 48)}${leaseTag}`);
+      const stateTag = [t.discarded ? 'discarded' : '', t.frozen ? 'frozen' : ''].filter(Boolean).join(',');
+      const stateStr = stateTag ? ` [${stateTag}]` : '';
+      console.log(`${String(t.id).padStart(10)}  ${t.active ? '*' : ' '}  ${(t.title || '').slice(0, 48)}${leaseTag}${stateStr}`);
       console.log(`              ${t.url}`);
     }
   },
@@ -510,6 +622,7 @@ const cmds = {
       selector: optStrFlag(flags, 'sel'),
       maxChars: optNumFlag(flags, 'max', { integer: true, min: 1 }) ?? 4000,
       includeFrames: !flags['no-frames'],
+      wake: !!flags.wake,
     });
     console.log(JSON.stringify(res, null, 2));
   },
@@ -517,31 +630,67 @@ const cmds = {
   async snapshot() {
     await ensureReady({ autoStart: true });
     const { tabId } = await resolveTabFromArgs(pos, flags);
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
     const snap = await snapshot(tabId, {
       max: optNumFlag(flags, 'max', { integer: true, min: 1 }) ?? 80,
       viewportOnly: !!flags.viewport,
       filter: optStrFlag(flags, 'filter', { allowEmpty: true }) ?? '',
       rootSelector: optStrFlag(flags, 'root'),
       includeFrames: !flags['no-frames'],
+      diff: !!flags.diff,
+      ...(locator ? { locator } : {}),
+      wake: !!flags.wake,
     });
     if (flags.json) {
       console.log(JSON.stringify(snap, null, 2));
       return;
     }
-    console.log(`${snap.title} | ${snap.url}`);
-    console.log(`viewport ${snap.viewport.w}x${snap.viewport.h} dpr=${snap.dpr} frames=${snap.frameCount || 0} | items=${snap.items.length}/${snap.totalFound}`);
-    for (const it of snap.items) {
+    const formatSnapItem = (it, prefix = '') => {
       const refTag = it.ref || `e${it.idx}`;
       const label = [it.tag, it.role && `role=${it.role}`, it.type && `type=${it.type}`].filter(Boolean).join(' ');
-      const desc = it.text || it.placeholder || it.value || '';
+      const desc = it.text || it.name || it.label || it.placeholder || it.value || '';
       const flagsStr = [
         it.inFrame ? 'iframe' : '',
         it.inShadow ? 'shadow' : '',
+        it.inScrollContainer ? 'scroll' : '',
         it.inViewport ? '' : 'offscreen',
         it.disabled ? 'disabled' : '',
-        it.checked ? 'checked' : '',
+        it.checked !== undefined ? (it.checked === 'mixed' ? 'checked=mixed' : it.checked ? 'checked' : 'unchecked') : '',
+        it.expanded !== undefined ? `expanded=${it.expanded}` : '',
+        it.selected !== undefined ? `selected=${it.selected}` : '',
       ].filter(Boolean).join(',');
-      console.log(`[${refTag}] ${label} ${desc ? JSON.stringify(desc) : ''} (${it.x},${it.y}) ${it.selector}${flagsStr ? ` [${flagsStr}]` : ''}`);
+      const changedStr = Array.isArray(it.changedFields) && it.changedFields.length ? ` ~(${it.changedFields.join(',')})` : '';
+      console.log(`${prefix}[${refTag}] ${label} ${desc ? JSON.stringify(desc) : ''} (${it.x},${it.y}) ${it.selector}${changedStr}${flagsStr ? ` [${flagsStr}]` : ''}`);
+    };
+    console.log(`${snap.title || ''} | ${snap.url || ''}`);
+    if (snap.diff === true) {
+      const vp = snap.viewport ? `${snap.viewport.w}x${snap.viewport.h}` : '-';
+      const stats = snap.stats || {};
+      const added = Array.isArray(snap.added) ? snap.added : [];
+      const changed = Array.isArray(snap.changed) ? snap.changed : [];
+      const removed = Array.isArray(snap.removed) ? snap.removed : [];
+      const unchanged = snap.unchangedCount ?? stats.unchanged ?? 0;
+      console.log(
+        `viewport ${vp} dpr=${snap.dpr ?? '-'} frames=${snap.frameCount || 0} | diff baseline=${!!snap.baseline} +${added.length} ~${changed.length} -${removed.length} unchanged=${unchanged} total=${stats.total ?? (added.length + changed.length + unchanged)}`,
+      );
+      for (const it of added) formatSnapItem(it, '[+] ');
+      for (const it of changed) formatSnapItem(it, '[~] ');
+      for (const it of removed) {
+        const refTag = it.ref || '?';
+        const label = [it.tag, it.role && `role=${it.role}`].filter(Boolean).join(' ');
+        const desc = it.text ? JSON.stringify(it.text) : '';
+        console.log(`[-] [${refTag}] ${label} ${desc} ${it.selector || ''}`.trimEnd());
+      }
+      if (Array.isArray(snap.scrollContainers) && snap.scrollContainers.length) {
+        console.log(`scrollContainers (${snap.scrollContainers.length}): ${snap.scrollContainers.map((c) => `${c.selector}(${c.progressPct ?? 0}%${c.isVirtualized ? ',virtual' : ''})`).join(', ')}`);
+      }
+      return;
+    }
+    const items = Array.isArray(snap.items) ? snap.items : [];
+    console.log(`viewport ${snap.viewport.w}x${snap.viewport.h} dpr=${snap.dpr} frames=${snap.frameCount || 0} | items=${items.length}/${snap.totalFound}`);
+    for (const it of items) formatSnapItem(it);
+    if (Array.isArray(snap.scrollContainers) && snap.scrollContainers.length) {
+      console.log(`scrollContainers (${snap.scrollContainers.length}): ${snap.scrollContainers.map((c) => `${c.selector}(${c.progressPct ?? 0}%${c.isVirtualized ? ',virtual' : ''})`).join(', ')}`);
     }
   },
 
@@ -586,9 +735,15 @@ const cmds = {
   async 'hover-sel'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = flags.sel || restPos.join(' ');
-    if (!sel) die('用法: edge-ctl hover-sel <tab> "<css>"');
-    console.log(JSON.stringify(await hoverSelector(tabId, sel)));
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    const sel = optStrFlag(flags, 'sel') || (locator ? (restPos[0] || null) : restPos.join(' '));
+    if (!sel && !locator) die('用法: edge-ctl hover-sel <tab> "<css>" | --role <r> --name <n> [--auto-wait ms] [--wake]');
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await hoverSelector(tabId, sel, {
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async click() {
@@ -596,50 +751,86 @@ const cmds = {
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const x = Number(restPos[0]);
     const y = Number(restPos[1]);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) die('用法: edge-ctl click <tab> <x> <y> [--hover] [--right|--double]');
+    if (!Number.isFinite(x) || !Number.isFinite(y)) die('用法: edge-ctl click <tab> <x> <y> [--hover] [--right|--double] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
-    console.log(JSON.stringify(await click(tabId, x, y, { hover: !!flags.hover, button, clickCount })));
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await click(tabId, x, y, {
+      hover: !!flags.hover,
+      button,
+      clickCount,
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async 'click-ref'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const ref = restPos[0];
-    if (!ref) die('用法: edge-ctl click-ref <tab> <e1|1> [--hover] [--right|--double]');
+    if (!ref) die('用法: edge-ctl click-ref <tab> <e1|1> [--hover] [--right|--double] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
-    console.log(JSON.stringify(await clickRef(tabId, ref, { hover: !!flags.hover, button, clickCount })));
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await clickRef(tabId, ref, {
+      hover: !!flags.hover,
+      button,
+      clickCount,
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async 'click-sel'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = flags.sel || restPos.join(' ');
-    if (!sel) die('用法: edge-ctl click-sel <tab> "<css>" [--hover] [--right|--double]');
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    const sel = optStrFlag(flags, 'sel') || (locator ? (restPos[0] || null) : restPos.join(' '));
+    if (!sel && !locator) die('用法: edge-ctl click-sel <tab> "<css>" | --role <r> --name <n> [--hover] [--right|--double] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
-    console.log(JSON.stringify(await clickSelector(tabId, sel, { hover: !!flags.hover, button, clickCount })));
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await clickSelector(tabId, sel, {
+      hover: !!flags.hover,
+      button,
+      clickCount,
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async 'click-text'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const text = flags.text || restPos.join(' ');
-    if (!text) die('用法: edge-ctl click-text <tab> "<文本>" [--exact] [--right|--double]');
+    if (!text) die('用法: edge-ctl click-text <tab> "<文本>" [--exact] [--right|--double] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
-    console.log(JSON.stringify(await clickText(tabId, text, { exact: !!flags.exact, hover: !!flags.hover, button, clickCount })));
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await clickText(tabId, text, {
+      exact: !!flags.exact,
+      hover: !!flags.hover,
+      button,
+      clickCount,
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async 'dom-click'() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = optStrFlag(flags, 'sel') || restPos.join(' ');
-    if (!sel) die('用法: edge-ctl dom-click <tab> "<css>" [--frame <id>] [--no-frames]');
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    const sel = optStrFlag(flags, 'sel') || (locator ? (restPos[0] || null) : restPos.join(' '));
+    if (!sel && !locator) die('用法: edge-ctl dom-click <tab> "<css>" | --role <r> --name <n> [--frame <id>] [--no-frames] [--auto-wait ms] [--wake]');
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
     console.log(JSON.stringify(await domClick(tabId, sel, {
       frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
       allFrames: !flags['no-frames'],
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
     })));
   },
 
@@ -654,13 +845,28 @@ const cmds = {
   async fill() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = restPos[0];
-    const text = restPos.slice(1).join(' ');
-    if (!sel) die('用法: edge-ctl fill <tab> "<css>" "<text>" [--no-clear] [--frame <id>] [--no-frames]');
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    const explicitSel = optStrFlag(flags, 'sel');
+    let sel = explicitSel;
+    let text;
+    if (explicitSel) {
+      text = flags.text !== undefined ? optStrFlag(flags, 'text', { allowEmpty: true }) : restPos.join(' ');
+    } else if (locator) {
+      sel = null;
+      text = flags.text !== undefined ? optStrFlag(flags, 'text', { allowEmpty: true }) : restPos.join(' ');
+    } else {
+      sel = restPos[0];
+      text = flags.text !== undefined ? optStrFlag(flags, 'text', { allowEmpty: true }) : restPos.slice(1).join(' ');
+    }
+    if (!sel && !locator) die('用法: edge-ctl fill <tab> "<css>" "<text>" | --role <r> --name <n> "<text>" [--no-clear] [--frame <id>] [--no-frames] [--auto-wait ms] [--wake]');
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
     console.log(JSON.stringify(await fill(tabId, sel, text, {
       clear: !flags['no-clear'],
       frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
       allFrames: !flags['no-frames'],
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
     })));
   },
 
@@ -668,22 +874,32 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const ref = restPos[0];
-    const text = restPos.slice(1).join(' ');
-    if (!ref) die('用法: edge-ctl fill-ref <tab> <e1|1> "<text>" [--no-clear]');
-    console.log(JSON.stringify(await fillRef(tabId, ref, text, { clear: !flags['no-clear'] })));
+    const text = flags.text !== undefined ? optStrFlag(flags, 'text', { allowEmpty: true }) : restPos.slice(1).join(' ');
+    if (!ref) die('用法: edge-ctl fill-ref <tab> <e1|1> "<text>" [--no-clear] [--auto-wait ms] [--wake]');
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await fillRef(tabId, ref, text, {
+      clear: !flags['no-clear'],
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
+    })));
   },
 
   async select() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = optStrFlag(flags, 'sel') || restPos[0];
-    if (!sel) die('用法: edge-ctl select <tab> "<css>" --value <v> | --label <文本> | --index <n> [--frame <id>] [--no-frames]');
+    const locator = buildLocatorFromFlags(flags, { allowLabel: false });
+    const sel = optStrFlag(flags, 'sel') || (locator ? (restPos[0] || null) : restPos[0]);
+    if (!sel && !locator) die('用法: edge-ctl select <tab> "<css>" | --target-label <lbl> --value <v> | --label <文本> | --index <n> [--frame <id>] [--no-frames] [--auto-wait ms] [--wake]');
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
     const res = await selectOption(tabId, sel, {
       value: optStrFlag(flags, 'value', { allowEmpty: true }),
       label: optStrFlag(flags, 'label', { allowEmpty: true }),
       index: optNumFlag(flags, 'index', { integer: true, min: 0 }),
       frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
       allFrames: !flags['no-frames'],
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      wake: !!flags.wake,
     });
     console.log(JSON.stringify(res));
   },
@@ -725,6 +941,7 @@ const cmds = {
           dx: Number(flags.dx ?? 0),
           mode: flags.mode || 'auto',
           selector: flags.sel || null,
+          wake: !!flags.wake,
         }),
       ),
     );
@@ -733,10 +950,20 @@ const cmds = {
   async wait() {
     await ensureReady({ autoStart: true });
     const { tabId } = await resolveTabFromArgs(pos, flags, { urlFlagIsParam: true });
-    if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js) {
-      die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js "<条件>" [--timeout ms]');
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js && !locator) {
+      die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js|--role/--name "<条件>" [--timeout ms] [--wake]');
     }
-    console.log(JSON.stringify(await waitStep(tabId, { sel: flags.sel || (typeof flags.hidden === 'string' ? flags.hidden : null), hidden: !!flags.hidden, text: flags.text, url: flags.url, js: flags.js, timeout: flags.timeout || 15000 })));
+    console.log(JSON.stringify(await waitStep(tabId, {
+      sel: flags.sel || (typeof flags.hidden === 'string' ? flags.hidden : null),
+      hidden: !!flags.hidden,
+      text: flags.text,
+      url: flags.url,
+      js: flags.js,
+      locator,
+      wake: !!flags.wake,
+      timeout: flags.timeout || 15000,
+    })));
   },
 
   async cookies() {
@@ -765,6 +992,7 @@ const cmds = {
       filter: flags.filter || '',
       autoFocus: !flags['no-auto-focus'],
       restoreFocus: !flags['no-restore'],
+      wake: !!flags.wake,
     });
     writeFileSync(out, buf);
     console.log(`${out}  (${(buf.length / 1024).toFixed(0)} KB, ${JSON.stringify(meta)})`);
@@ -829,9 +1057,9 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const url = restPos[0];
-    if (!url) die('用法: edge-ctl fetch <tab> <url> [--method POST] [--body "..."] [--max N]');
+    if (!url) die('用法: edge-ctl fetch <tab> <url> [--method POST] [--body "..."] [--max N] [--wake]');
     const headers = flags.headers ? JSON.parse(flags.headers) : null;
-    console.log(JSON.stringify(await pageFetch(tabId, url, { method: flags.method || 'GET', headers, body: flags.body ?? null, maxChars: Number(flags.max || 8000) }), null, 2));
+    console.log(JSON.stringify(await pageFetch(tabId, url, { method: flags.method || 'GET', headers, body: flags.body ?? null, maxChars: Number(flags.max || 8000), wake: !!flags.wake }), null, 2));
   },
 
   async dialog() {
@@ -859,14 +1087,14 @@ const cmds = {
     const area = flags.session ? 'session' : flags.area === 'session' ? 'session' : 'local';
     if (sub === 'get') {
       const key = flags.key ?? restPos[0] ?? null;
-      console.log(JSON.stringify(await storageGet(tabId, { area, key, includeValues: !!flags.values, maxKeys: Number(flags.max || 100) }), null, 2));
+      console.log(JSON.stringify(await storageGet(tabId, { area, key, includeValues: !!flags.values, maxKeys: Number(flags.max || 100), wake: !!flags.wake }), null, 2));
     } else if (sub === 'set') {
       const key = restPos[0];
       const value = restPos.length > 1 ? restPos.slice(1).join(' ') : null;
-      if (!key) die('用法: edge-ctl storage set <tab> <key> [value] [--session]（省略 value 即删除）');
-      console.log(JSON.stringify(await storageSet(tabId, { area, key, value }), null, 2));
+      if (!key) die('用法: edge-ctl storage set <tab> <key> [value] [--session] [--wake]（省略 value 即删除）');
+      console.log(JSON.stringify(await storageSet(tabId, { area, key, value, wake: !!flags.wake }), null, 2));
     } else {
-      die('用法: edge-ctl storage <get|set> <tab> ... [--session] [--values]');
+      die('用法: edge-ctl storage <get|set> <tab> ... [--session] [--values] [--wake]');
     }
   },
 
@@ -916,6 +1144,7 @@ const cmds = {
       selector,
       urlPattern,
       filename,
+      wake: !!flags.wake,
     });
     console.log(JSON.stringify(res, null, 2));
   },
@@ -974,7 +1203,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.6.1) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v1.7.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
@@ -985,29 +1214,29 @@ if (!fn) {
   activate <tab> | focus <tab> | detach <tab> | --all
   back <tab> | forward <tab> | reload <tab> [--hard]
 
-无黄条只读 & Snapshot 2.0 (穿透 iframe / Shadow DOM):
-  read <tab> [--sel <css>] [--max N] [--no-frames]
-  snapshot <tab> [--viewport] [--root <css>] [--filter <kw>] [--max N] [--no-frames] [--json]
-  fetch <tab> <url> [--method POST] [--body "..."]
-  storage <get|set> <tab> [key] [val] [--session] [--values]
+无黄条只读 & Snapshot 3.0 (diff / locator / Shadow DOM / 虚拟列表 / 唤醒):
+  read <tab> [--sel <css>] [--max N] [--no-frames] [--wake]
+  snapshot <tab> [--viewport] [--root <css>] [--filter <kw>] [--max N] [--diff] [--role <r> --name <n> --label <l> --exact] [--no-frames] [--wake] [--json]
+  fetch <tab> <url> [--method POST] [--body "..."] [--wake]
+  storage <get|set> <tab> [key] [val] [--session] [--values] [--wake]
   cookies <tab> [--domain <d>] [--all]
 
-交互与表单:
+交互与表单 (支持 --role/--name/--label/--locator/--auto-wait/--wake 自愈):
   eval <tab> "<js>" | -f <f> | --stdin
-  nav <tab> <url> | wait <tab> --sel|--hidden|--text|--url|--js "<条件>"
-  hover <tab> <x> <y> | hover-ref <tab> <e1> | hover-sel <tab> "<css>"
-  click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> "<css>" | click-text <tab> "<文本>" [--right|--double] | dom-click <tab> "<css>"
-  fill <tab> "<css>" "<文本>" [--no-clear] | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
-  select <tab> "<css>" --value|--label|--index | upload <tab> "<css>" <files...>
-  drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy> [--mode auto|dom|wheel] [--sel "<css>"]
+  nav <tab> <url> | wait <tab> --sel|--hidden|--text|--url|--js|--role/--name "<条件>" [--wake]
+  hover <tab> <x> <y> | hover-ref <tab> <e1> | hover-sel <tab> ["<css>"|--role <r>] [--auto-wait ms] [--wake]
+  click <tab> <x> <y> | click-ref <tab> <e1> | click-sel <tab> ["<css>"|--role <r>] | click-text <tab> "<文本>" [--right|--double] | dom-click <tab> ["<css>"|--role <r>]
+  fill <tab> ["<css>"|--role <r> --name <n>] "<文本>" [--no-clear] [--auto-wait ms] [--wake] | fill-ref <tab> <e1> "<文本>" | type <tab> "<文本>" | press <tab> <key>
+  select <tab> ["<css>"|--target-label <l>] --value|--label|--index [--auto-wait ms] [--wake] | upload <tab> "<css>" <files...>
+  drag <tab> <x1> <y1> <x2> <y2> | scroll <tab> <dy> [--mode auto|dom|wheel] [--sel "<css>"] [--wake]
   dialog <auto|status|accept|dismiss> <tab> [--dismiss|--off] [--prompt "..."]
 
 音频提取与清理:
-  capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--filename <name>] [--json]
+  capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--filename <name>] [--wake] [--json]
   cleanup-audio [<filePath...>] [--file <path>] [--download-id <id>] [--all] [--json]
 
 截图 / PDF / 抓包 / 批量:
-  shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale]
+  shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale] [--wake]
   pdf <tab> [out.pdf] [--landscape] [--ranges "1-2"]
   net <start|stop|list|body> <tab> [--filter <re>] [--type XHR]
   console <start|stop|list> <tab> [--level error]
@@ -1024,6 +1253,10 @@ fn().then(
   (e) => {
     closeHttpPool();
     console.error('错误:', e.message);
+    if (e?.code) console.error('错误码:', e.code);
+    if (e?.details?.hint && !String(e.message || '').includes(e.details.hint)) {
+      console.error('提示:', e.details.hint);
+    }
     process.exit(1);
   },
 );

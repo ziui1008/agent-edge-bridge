@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.6.1）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v1.7.0）
 //
 // 暴露 9 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio
@@ -69,7 +69,19 @@ import {
   cleanupDownloadedAudio,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '1.6.1' };
+const SERVER_INFO = { name: 'edge-bridge', version: '1.7.0' };
+const LOCATOR_SCHEMA = {
+  type: 'object',
+  properties: {
+    role: { type: 'string' },
+    name: { type: 'string' },
+    label: { type: 'string' },
+    text: { type: 'string' },
+    exact: { type: 'boolean' },
+    nth: { type: 'integer' },
+  },
+  additionalProperties: false,
+};
 const AGENT_ID = process.env.BRIDGE_AGENT_ID || `mcp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
 setDefaultAgentId(AGENT_ID);
 const HEALTH_CACHE_MS = 30_000;
@@ -92,7 +104,7 @@ const TOOLS = [
   {
     name: 'edge_tabs',
     description:
-      'Manage real, logged-in Microsoft Edge tabs, history (back/forward/reload), and bridge status. Automatically starts the local bridge if offline (except action="health" with autoStart=false).',
+      'Manage real, logged-in Microsoft Edge/Chrome tabs (including discarded/frozen/autoDiscardable states on list), history (back/forward/reload), and bridge status. Automatically starts the local bridge if offline (except action="health" with autoStart=false).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -119,7 +131,7 @@ const TOOLS = [
   {
     name: 'edge_read',
     description:
-      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text (with cross-origin iframe aggregation), "snapshot" interactive elements (penetrates same-origin & cross-origin iframes + Shadow DOM, returning ref e1/e2...), "fetch" logged-in same-origin URL, "storage" (localStorage/sessionStorage), or "cookies" (metadata).',
+      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text (with cross-origin iframe aggregation), "snapshot" interactive elements (Snapshot 3.0: incremental diff=true, semantic locator, nested Shadow DOM, virtual scroll hints, aria-* states, ref e1/e2...), "fetch" logged-in same-origin URL, "storage", or "cookies". Supports wake=true to reload discarded tabs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -132,6 +144,9 @@ const TOOLS = [
         maxItems: { type: 'integer', description: 'Max interactive items for snapshot (default 80).' },
         viewportOnly: { type: 'boolean', description: 'Only include visible viewport items in snapshot.' },
         filter: { type: 'string', description: 'Case-insensitive keyword filter for snapshot.' },
+        diff: { type: 'boolean', description: 'For mode="snapshot", return only added/changed/removed elements since the last snapshot for this tab.' },
+        locator: { ...LOCATOR_SCHEMA, description: 'Semantic locator filter ({ role, name, label, text, exact, nth }) for mode="snapshot".' },
+        wake: { type: 'boolean', description: 'Reload discarded tab before reading (default false; frozen tabs auto-wake losslessly).' },
         url: { type: 'string', description: 'Target URL for mode="fetch" or mode="cookies".' },
         domain: { type: 'string', description: 'Optional domain substring filter for mode="cookies".' },
         all: { type: 'boolean', description: 'Return all browser cookies instead of active tab URL when mode="cookies".' },
@@ -163,7 +178,7 @@ const TOOLS = [
   {
     name: 'edge_act',
     description:
-      'Perform one interaction or a sequential batch (steps[]) in a live Edge tab: nav, hover, hover_ref, hover_sel, click, click_ref, click_sel, click_text, fill, fill_ref, select, upload, drag, type, press, scroll, wait, sleep, dialog_config, dialog_status, dialog_handle, storage_set, detach.',
+      'Perform one interaction or a sequential batch (steps[]) in a live Edge tab with self-healing autoWaitMs, semantic locator ({ role, name, label, text, exact, nth }), CDP/DOM smart fallbacks (via/fallbackReason), and optional wake=true for discarded tabs: nav, hover, hover_ref, hover_sel, click, click_ref, click_sel, click_text, dom_click, fill, fill_ref, select, upload, drag, type, press, scroll, wait, sleep, dialog_config, dialog_status, dialog_handle, storage_set, detach.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -192,6 +207,9 @@ const TOOLS = [
         hidden: { type: 'boolean', description: 'For action="wait" with selector, wait until element disappears or becomes hidden.' },
         continueOnError: { type: 'boolean', description: 'For steps[] batch, continue remaining steps if one fails.' },
         selector: { type: 'string', description: 'CSS selector for click_sel, fill, select, upload, or wait.' },
+        locator: { ...LOCATOR_SCHEMA, description: 'Semantic locator ({ role, name, label, text, exact, nth }) for fill, select, dom_click, click_sel, hover_sel, or wait.' },
+        autoWaitMs: { type: 'integer', description: 'Auto-wait timeout in ms (0-30000, default 1000; 0 disables) for target readiness.' },
+        wake: { type: 'boolean', description: 'Reload discarded tab before acting (default false; frozen tabs auto-wake losslessly).' },
         text: { type: 'string', description: 'Text for click_text, fill, fill_ref, type, or wait.' },
         exact: { type: 'boolean', description: 'Exact text match for click_text.' },
         clear: { type: 'boolean', description: 'Clear existing value before fill/fill_ref (default true).' },
@@ -222,7 +240,7 @@ const TOOLS = [
   {
     name: 'edge_shot',
     description:
-      'Capture a primer-accelerated screenshot (png/jpeg, optional Set-of-Mark ref badges via mark=true) OR export the page as PDF (format="pdf") to outputPath.',
+      'Capture a primer-accelerated screenshot (png/jpeg, optional Set-of-Mark ref badges via mark=true, optional wake=true for discarded tabs) OR export the page as PDF (format="pdf") to outputPath.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -242,6 +260,7 @@ const TOOLS = [
         pageRanges: { type: 'string', description: 'Page ranges e.g. "1-3" when format="pdf".' },
         autoFocus: { type: 'boolean', description: 'Temporarily activate background tab under window focus lock before capture (default true).' },
         restoreFocus: { type: 'boolean', description: 'Restore previously active tab after capture finishes (default true).' },
+        wake: { type: 'boolean', description: 'Reload discarded tab before capture when mark/ref/selector is used (default false).' },
         clip: {
           type: 'object',
           properties: {
@@ -342,6 +361,10 @@ async function runSingleAction(defaultTab, step) {
   if (!action) throw new Error('edge_act 需要 action（或 steps[]）');
   const tabSpec = step.tab !== undefined ? step.tab : defaultTab;
   const tabId = await resolveTabFast(tabSpec);
+  const wake = !!step.wake;
+  const autoWaitMs = step.autoWaitMs !== undefined ? Number(step.autoWaitMs) : undefined;
+  const locator = step.locator || null;
+  const shadowPath = Array.isArray(step.shadowPath) ? step.shadowPath : null;
 
   switch (action) {
     case 'nav':
@@ -353,40 +376,98 @@ async function runSingleAction(defaultTab, step) {
     case 'hover_ref':
     case 'hover-ref':
       if (!step.ref) throw new Error('hover_ref 需要 ref');
-      return await hoverRef(tabId, step.ref);
+      return await hoverRef(tabId, step.ref, { ...(wake ? { wake: true } : {}) });
     case 'hover_sel':
     case 'hover-sel':
-      if (!step.selector) throw new Error('hover_sel 需要 selector');
-      return await hoverSelector(tabId, step.selector);
+      if (!step.selector && !locator) throw new Error('hover_sel 需要 selector 或 locator');
+      return await hoverSelector(tabId, step.selector || null, {
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click':
       if (step.x == null || step.y == null) throw new Error('click 需要 x 和 y');
-      return await click(tabId, Number(step.x), Number(step.y), { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+      return await click(tabId, Number(step.x), Number(step.y), {
+        hover: !!step.hover,
+        button: step.button || 'left',
+        clickCount: Number(step.clickCount || 1),
+        ...(step.selector ? { selector: step.selector } : {}),
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click_ref':
     case 'click-ref':
       if (!step.ref) throw new Error('click_ref 需要 ref');
-      return await clickRef(tabId, step.ref, { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+      return await clickRef(tabId, step.ref, {
+        hover: !!step.hover,
+        button: step.button || 'left',
+        clickCount: Number(step.clickCount || 1),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click_sel':
     case 'click-sel':
-      if (!step.selector) throw new Error('click_sel 需要 selector');
-      return await clickSelector(tabId, step.selector, { hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+      if (!step.selector && !locator) throw new Error('click_sel 需要 selector 或 locator');
+      return await clickSelector(tabId, step.selector || null, {
+        hover: !!step.hover,
+        button: step.button || 'left',
+        clickCount: Number(step.clickCount || 1),
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'click_text':
     case 'click-text':
       if (!step.text) throw new Error('click_text 需要 text');
-      return await clickText(tabId, step.text, { exact: !!step.exact, hover: !!step.hover, button: step.button || 'left', clickCount: Number(step.clickCount || 1) });
+      return await clickText(tabId, step.text, {
+        exact: !!step.exact,
+        hover: !!step.hover,
+        button: step.button || 'left',
+        clickCount: Number(step.clickCount || 1),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'dom_click':
     case 'dom-click':
-      if (!step.selector) throw new Error('dom_click 需要 selector');
-      return await domClick(tabId, step.selector);
+      if (!step.selector && !locator) throw new Error('dom_click 需要 selector 或 locator');
+      return await domClick(tabId, step.selector || null, {
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'fill':
-      if (!step.selector) throw new Error('fill 需要 selector');
-      return await fill(tabId, step.selector, step.text ?? '', { clear: step.clear !== false });
+      if (!step.selector && !locator) throw new Error('fill 需要 selector 或 locator');
+      return await fill(tabId, step.selector || null, step.text ?? '', {
+        clear: step.clear !== false,
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'fill_ref':
     case 'fill-ref':
       if (!step.ref) throw new Error('fill_ref 需要 ref');
-      return await fillRef(tabId, step.ref, step.text ?? '', { clear: step.clear !== false });
+      return await fillRef(tabId, step.ref, step.text ?? '', {
+        clear: step.clear !== false,
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'select':
-      if (!step.selector) throw new Error('select 需要 selector');
-      return await selectOption(tabId, step.selector, { value: step.value ?? null, label: step.label ?? null, index: step.index ?? null });
+      if (!step.selector && !locator) throw new Error('select 需要 selector 或 locator');
+      return await selectOption(tabId, step.selector || null, {
+        value: step.value ?? null,
+        label: step.label ?? null,
+        index: step.index ?? null,
+        ...(locator ? { locator } : {}),
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
     case 'upload':
       if (!step.selector || !step.files) throw new Error('upload 需要 selector 和 files');
       return await uploadFiles(tabId, step.selector, step.files);
@@ -405,16 +486,20 @@ async function runSingleAction(defaultTab, step) {
         dx: Number(step.dx ?? 0),
         mode: step.mode || 'auto',
         selector: step.selector || null,
+        ...(wake ? { wake: true } : {}),
       });
     case 'wait': {
       const timeoutMs = Number(step.timeoutMs || 15000);
       let w;
-      if (!step.js && (step.selector || step.text || step.url)) {
+      if (!step.js && (step.selector || step.text || step.url || locator)) {
         w = await waitDom(tabId, {
           selector: step.selector || null,
           hidden: !!step.hidden,
           text: step.text || null,
           url: step.url || null,
+          ...(locator ? { locator } : {}),
+          ...(shadowPath ? { shadowPath } : {}),
+          ...(wake ? { wake: true } : {}),
           timeoutMs,
         });
       } else {
@@ -440,7 +525,7 @@ async function runSingleAction(defaultTab, step) {
       return await dialogHandle(tabId, { accept: step.accept !== false, ...(step.promptText !== undefined ? { promptText: step.promptText } : {}) });
     case 'storage_set':
       if (!step.key) throw new Error('storage_set 需要 key');
-      return await storageSet(tabId, { area: step.area || 'local', key: step.key, value: step.value ?? null });
+      return await storageSet(tabId, { area: step.area || 'local', key: step.key, value: step.value ?? null, ...(wake ? { wake: true } : {}) });
     case 'detach':
       return await detach(tabId);
     default:
@@ -525,6 +610,7 @@ async function handleToolCall(name, args = {}) {
       await ensureReadyFast();
       const tabId = await resolveTabFast(args.tab);
       const mode = args.mode || 'read';
+      const wake = !!args.wake;
       if (mode === 'snapshot') {
         return await snapshot(tabId, {
           max: Number(args.maxItems || 80),
@@ -532,6 +618,9 @@ async function handleToolCall(name, args = {}) {
           filter: args.filter || '',
           rootSelector: args.rootSelector || null,
           includeFrames: args.includeFrames !== false,
+          diff: !!args.diff,
+          locator: args.locator || null,
+          wake,
         });
       }
       if (mode === 'cookies') {
@@ -548,6 +637,7 @@ async function handleToolCall(name, args = {}) {
           headers: args.headers || null,
           body: args.body ?? null,
           maxChars: Number(args.maxChars || 8000),
+          wake,
         });
       }
       if (mode === 'storage') {
@@ -556,12 +646,14 @@ async function handleToolCall(name, args = {}) {
           key: args.key ?? null,
           includeValues: !!args.includeValues,
           maxKeys: Number(args.maxKeys || 100),
+          wake,
         });
       }
       return await domRead(tabId, {
         selector: args.selector || null,
         maxChars: Number(args.maxChars || 4000),
         includeFrames: args.includeFrames !== false,
+        wake,
       });
     }
 
@@ -579,9 +671,14 @@ async function handleToolCall(name, args = {}) {
         const batchDefaultTab = await resolveTabFast(args.tab ?? 'active');
         const results = [];
         for (let i = 0; i < args.steps.length; i++) {
-          const actionName = args.steps[i].action || args.steps[i].op;
+          const mergedStep = {
+            ...(args.wake !== undefined ? { wake: args.wake } : {}),
+            ...(args.autoWaitMs !== undefined ? { autoWaitMs: args.autoWaitMs } : {}),
+            ...args.steps[i],
+          };
+          const actionName = mergedStep.action || mergedStep.op;
           try {
-            const res = await runSingleAction(batchDefaultTab, args.steps[i]);
+            const res = await runSingleAction(batchDefaultTab, mergedStep);
             results.push({ step: i + 1, action: actionName, ok: true, result: res });
           } catch (err) {
             if (!args.continueOnError) throw err;
@@ -621,6 +718,7 @@ async function handleToolCall(name, args = {}) {
         filter: args.filter || '',
         autoFocus: args.autoFocus !== false,
         restoreFocus: args.restoreFocus !== false,
+        wake: !!args.wake,
       });
       writeFileSync(out, buf);
       return { outputPath: out, bytes: buf.length, tabId, ...meta, ...(marks ? { marks } : {}) };

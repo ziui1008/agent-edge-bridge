@@ -68,7 +68,13 @@ function notify(method, params = {}) {
 try {
   console.log('\n[MCP Stdio E2E]');
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
-  assert(init.result?.serverInfo?.name === 'edge-bridge' && /^1\.6\./.test(init.result?.serverInfo?.version || ''), 'initialize 返回 edge-bridge v1.6.x', init.result?.serverInfo?.version || '');
+  assert(
+    init.result?.serverInfo?.name === 'edge-bridge' &&
+      init.result?.serverInfo?.version === '1.7.0' &&
+      /^1\.7\./.test(init.result?.serverInfo?.version || ''),
+    'initialize 返回 edge-bridge v1.7.0',
+    init.result?.serverInfo?.version || '',
+  );
   notify('notifications/initialized', {});
 
   const list = await request('tools/list', {});
@@ -88,9 +94,20 @@ try {
   assert(expected.every((n) => names.includes(n)) && names.length === 9, 'tools/list 暴露全部 9 个高内聚工具', names.join(', '));
 
   const edgeReadTool = tools.find((t) => t.name === 'edge_read');
+  const edgeActTool = tools.find((t) => t.name === 'edge_act');
+  const edgeShotTool = tools.find((t) => t.name === 'edge_shot');
+  const allStrictSchema = tools.every((t) => t.inputSchema?.additionalProperties === false);
   assert(
-    edgeReadTool?.inputSchema?.properties?.includeFrames?.type === 'boolean',
-    'edge_read schema 包含 includeFrames 布尔参数',
+    allStrictSchema &&
+      edgeReadTool?.inputSchema?.properties?.includeFrames?.type === 'boolean' &&
+      edgeReadTool?.inputSchema?.properties?.wake?.type === 'boolean' &&
+      edgeReadTool?.inputSchema?.properties?.diff?.type === 'boolean' &&
+      edgeReadTool?.inputSchema?.properties?.locator?.additionalProperties === false &&
+      edgeActTool?.inputSchema?.properties?.wake?.type === 'boolean' &&
+      edgeActTool?.inputSchema?.properties?.autoWaitMs?.type === 'integer' &&
+      edgeActTool?.inputSchema?.properties?.locator?.additionalProperties === false &&
+      edgeShotTool?.inputSchema?.properties?.wake?.type === 'boolean',
+    'tools schema 严格 additionalProperties:false 且包含 v1.7.0 (wake/diff/locator/autoWaitMs) 参数',
   );
 
   await request('tools/call', { name: 'edge_tabs', arguments: { action: 'detach_all' } });
@@ -98,11 +115,19 @@ try {
   const healthRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'health' } });
   const healthObj = JSON.parse(healthRes.result?.content?.[0]?.text || '{}');
   const extVer = String(healthObj.extension?.version || '');
-  const extIsV16 = /^1\.6\./.test(extVer);
+  const extIsV17 = /^1\.7\./.test(extVer);
 
   const tabsRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'list' } });
   const tabs = JSON.parse(tabsRes.result?.content?.[0]?.text || '[]');
   assert(!tabsRes.result?.isError && Array.isArray(tabs) && tabs.length > 0, 'edge_tabs(list) 返回实时标签页', `${tabs.length} 个`);
+  if (extIsV17 && tabs.length > 0) {
+    assert(
+      typeof tabs[0].discarded === 'boolean' &&
+        typeof tabs[0].frozen === 'boolean' &&
+        typeof tabs[0].autoDiscardable === 'boolean',
+      'edge_tabs(list) 暴露 discarded / frozen / autoDiscardable 布尔状态',
+    );
+  }
 
   const snapRes = await request(
     'tools/call',
@@ -110,8 +135,8 @@ try {
     22000,
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
-  if (snapRes.result?.isError && !extIsV16 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v1.6.0）`);
+  if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v1.7.0）`);
   } else {
     let snap = {};
     try {
@@ -120,6 +145,38 @@ try {
       /* handled by assert */
     }
     assert(!snapRes.result?.isError && Array.isArray(snap.items), 'edge_read(snapshot) 返回可交互元素', `${snap.items?.length || 0} 个`);
+
+    if (extIsV17) {
+      const diffRes1 = await request(
+        'tools/call',
+        { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, diff: true } },
+        22000,
+      );
+      const diffRes2 = await request(
+        'tools/call',
+        { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, diff: true } },
+        22000,
+      );
+      let d1 = {};
+      let d2 = {};
+      try {
+        d1 = JSON.parse(diffRes1.result?.content?.[0]?.text || '{}');
+        d2 = JSON.parse(diffRes2.result?.content?.[0]?.text || '{}');
+      } catch {
+        /* handled by assert */
+      }
+      assert(
+        !diffRes1.result?.isError &&
+          !diffRes2.result?.isError &&
+          d1.diff === true &&
+          d1.baseline === true &&
+          d2.diff === true &&
+          d2.baseline === false &&
+          typeof d2.unchangedCount === 'number',
+        'edge_read(snapshot, diff=true) 增量 baseline -> diff 闭环正常',
+        `unchanged=${d2.unchangedCount}`,
+      );
+    }
   }
 
   const statusRes = await request('tools/call', { name: 'edge_rpc', arguments: { method: 'status.get', params: {} } });

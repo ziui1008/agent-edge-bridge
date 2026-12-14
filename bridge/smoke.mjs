@@ -1,4 +1,4 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.6.0）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.7.0）
 //
 //   node smoke.mjs [tabId | --tab <tabId>] [--require-audio]
 
@@ -59,12 +59,21 @@ const main = async () => {
   const h = await ensureReady({ autoStart: true, waitSec: 6 });
   const extVer = h.extension?.version || '?';
   const extModern = /^1\.[3-9]\./.test(extVer);
-  const extV16 = /^1\.6\./.test(extVer);
-  check('桥在线', h.ok === true && /^1\.6\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
+  const extV16Plus = /^1\.[6-9]\./.test(extVer);
+  const extV17 = /^1\.7\./.test(extVer);
+  check('桥在线', h.ok === true && h.version === '1.7.0' && /^1\.7\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
   check('扩展已连接', h.extensionConnected === true, `ext v${extVer}${h.extensionCount > 1 ? ` (共${h.extensionCount}实例)` : ''}`);
 
   const tabs = await listTabs();
   check('能列 tab', Array.isArray(tabs) && tabs.length > 0, `${tabs.length} 个`);
+  if (extV17 && tabs.length > 0) {
+    check(
+      'tabs.list 暴露 discarded/frozen/autoDiscardable',
+      typeof tabs[0].discarded === 'boolean' &&
+        typeof tabs[0].frozen === 'boolean' &&
+        typeof tabs[0].autoDiscardable === 'boolean',
+    );
+  }
 
   let tabId = argTabId;
   if (!tabId) {
@@ -83,10 +92,19 @@ const main = async () => {
 
     const snap = await snapshot(tabId, { max: 20, includeFrames: true });
     check('domSnapshot 元素扫描 (includeFrames)', Array.isArray(snap?.items) && snap.items.length > 0, `${snap?.items?.length || 0} 个元素 (frames=${snap?.frameCount || 0}, ref=${snap?.items?.[0]?.ref || 'none'})`);
+    if (extV17) {
+      const sd1 = await snapshot(tabId, { max: 20, diff: true });
+      const sd2 = await snapshot(tabId, { max: 20, diff: true });
+      check(
+        'Snapshot 3.0 增量 diff 模式',
+        sd1?.diff === true && sd1?.baseline === true && sd2?.diff === true && sd2?.baseline === false && typeof sd2?.unchangedCount === 'number',
+        `unchanged=${sd2?.unchangedCount ?? '?'} saved=${sd2?.stats?.savedItems ?? '?'}`,
+      );
+    }
   } catch (e) {
-    if (!extV16 && /超时|timeout/i.test(String(e?.message || e))) {
+    if (!extV17 && /超时|timeout/i.test(String(e?.message || e))) {
       preReloadScriptingFrozen = true;
-      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 1.6.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
+      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 1.7.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
     } else {
       throw e;
     }
@@ -166,7 +184,7 @@ const main = async () => {
     const dc = await domClick(tabId, 'body');
     check('domClick 零黄条点击', dc && dc.clicked === true && dc.via === 'dom');
 
-    if (extV16) {
+    if (extV16Plus) {
       // 7) v1.6.0 Vue/React 兼容 dom.fill 测试（使用临时沙盒输入框并在 finally 清理）
       await ev(
         tabId,
@@ -242,10 +260,10 @@ const main = async () => {
       }
       check('cleanupDownloadedAudio 越界路径拦截', badCleanRejected);
     } else {
-      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.6.0 全部新特性（跨 iframe DOM、Vue/React dom.fill、静默音频提取与清理）。`);
+      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.7.0 全部新特性（Snapshot 3.0、休眠智能唤醒、动作自愈、连截稳态、静默音频提取与清理）。`);
     }
   } else {
-    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.6.0 全部新特性。');
+    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.7.0 全部新特性。');
   }
 
   await detach(tabId).catch(() => {});
