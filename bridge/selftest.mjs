@@ -138,6 +138,7 @@ async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
   const parse = makeParser();
   const inbox = [];
   let onMsgHandler = null;
+  let deliveredIdx = 0;
 
   const head = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('WS 连接超时')), 6000);
@@ -169,7 +170,10 @@ async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
       if (/^HTTP\/1\.1 101/.test(h)) {
         const dispatch = (f) => {
           inbox.push(f);
-          if (onMsgHandler) onMsgHandler(f);
+          if (onMsgHandler) {
+            deliveredIdx = inbox.length;
+            onMsgHandler(f);
+          }
         };
         sock.on('data', (c) => parse(c, dispatch));
         const rest = chunk.subarray(idx + 4);
@@ -187,6 +191,9 @@ async function wsHandshake(wsPort, { origin = null, path = '/' } = {}) {
     expectedAccept: createHash('sha1').update(head.key + GUID).digest('base64'),
     setOnFrame(fn) {
       onMsgHandler = fn;
+      while (onMsgHandler && deliveredIdx < inbox.length) {
+        onMsgHandler(inbox[deliveredIdx++]);
+      }
     },
     sendJson(o) {
       sock.write(frame(0x1, JSON.stringify(o)));
