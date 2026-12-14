@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.0.2）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.0）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -912,6 +912,11 @@ export async function hoverRef(tabId, ref, { wake = false } = {}) {
   return { ...r, ref: item.ref, text: item.text, inFrame: item.inFrame, inShadow: item.inShadow };
 }
 
+function autoWaitRpcTimeout(baseMs, autoWaitMs, wake) {
+  const waitBudget = Number.isFinite(Number(autoWaitMs)) && Number(autoWaitMs) > 0 ? Math.min(30000, Number(autoWaitMs)) + 5000 : 0;
+  return Math.max(baseMs, waitBudget, wake ? 30000 : 0);
+}
+
 export async function hoverSelector(
   tabId,
   selector,
@@ -928,7 +933,7 @@ export async function hoverSelector(
       allFrames: allFrames !== false,
       ...(wake ? { wake: true } : {}),
     },
-    wake ? 30000 : 12000,
+    autoWaitRpcTimeout(12000, autoWaitMs, wake),
   );
   if (!geo || geo.w < 1 || geo.h < 1) throw new Error(`找不到可悬停元素: ${selector || JSON.stringify(locator)}`);
   const r = await hover(tabId, geo.cx, geo.cy);
@@ -979,7 +984,7 @@ export async function click(
       ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
       ...(wake ? { wake: true } : {}),
     },
-    wake ? Math.max(baseTimeout, 30000) : baseTimeout,
+    autoWaitRpcTimeout(baseTimeout, autoWaitMs, wake),
   );
   const settleMs = settle !== undefined ? settle : res && res.via === 'dom-bg' ? 0 : 80;
   if (settleMs > 0) await sleep(settleMs);
@@ -1013,7 +1018,7 @@ export async function clickSelector(tabId, selector, opts = {}) {
       allFrames: allFrames !== false,
       ...(wake ? { wake: true } : {}),
     },
-    wake ? 30000 : 12000,
+    autoWaitRpcTimeout(12000, autoWaitMs, wake),
   ).catch((e) => {
     if (selector && /unknown method/i.test(e.message)) return '__FALLBACK__';
     throw e;
@@ -1057,7 +1062,7 @@ export async function clickText(tabId, text, opts = {}) {
       allFrames: allFrames !== false,
       ...(wake ? { wake: true } : {}),
     },
-    wake ? 30000 : 12000,
+    autoWaitRpcTimeout(12000, autoWaitMs, wake),
   ).catch((e) => {
     if (/unknown method/i.test(e.message)) return '__FALLBACK__';
     throw e;
@@ -1130,7 +1135,7 @@ export async function fill(
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       },
-      wake ? 30000 : 15000,
+      autoWaitRpcTimeout(15000, autoWaitMs, wake),
     );
     return { ...res, ...(selector ? { selector } : {}), ...(locator ? { locator } : {}) };
   } catch (e) {
@@ -1201,7 +1206,7 @@ export async function fillRef(tabId, ref, text, { clear = true, autoWaitMs, wake
           ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
           ...(wake ? { wake: true } : {}),
         },
-        wake ? 30000 : 15000,
+        autoWaitRpcTimeout(15000, autoWaitMs, wake),
       );
       return { ...res, ref: item.ref };
     } catch (e) {
@@ -1237,7 +1242,7 @@ export async function selectOption(
       ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
       ...(wake ? { wake: true } : {}),
     },
-    wake ? 30000 : 15000,
+    autoWaitRpcTimeout(15000, autoWaitMs, wake),
   );
 }
 
@@ -1288,7 +1293,7 @@ export async function domClick(
       ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
       ...(wake ? { wake: true } : {}),
     },
-    wake ? 30000 : 12000,
+    autoWaitRpcTimeout(12000, autoWaitMs, wake),
   );
 }
 
@@ -1475,7 +1480,7 @@ export async function mockAdd(
     urlPattern,
     method = '',
     action = '',
-    status = 200,
+    status = undefined,
     headers = null,
     body = undefined,
     json = undefined,
@@ -1658,19 +1663,24 @@ export async function closeTabs(tabIds) {
   if (!ids.length) return { closed: [], count: 0 };
   try {
     return await rpc('tab.close', { tabIds: ids });
-  } catch {
+  } catch (e) {
+    if (!/unknown method/i.test(String(e?.message || ''))) throw e;
     const closed = [];
     for (const id of ids) {
-      await rpc(
-        'cdp',
-        {
-          tabId: id,
-          method: 'Runtime.evaluate',
-          params: { expression: 'window.close()', userGesture: true, returnByValue: true },
-        },
-        8000,
-      ).catch(() => {});
-      closed.push(id);
+      try {
+        await rpc(
+          'cdp',
+          {
+            tabId: id,
+            method: 'Runtime.evaluate',
+            params: { expression: 'window.close()', userGesture: true, returnByValue: true },
+          },
+          8000,
+        );
+        closed.push(id);
+      } catch {
+        /* skip failed fallback tab */
+      }
     }
     return { closed, count: closed.length, via: 'window.close' };
   }

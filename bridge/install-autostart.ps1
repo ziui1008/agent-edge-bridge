@@ -7,7 +7,9 @@ param(
   [switch]$Uninstall,
   [switch]$Status,
   [int]$Port = 9223,
-  [int]$Http = 9224
+  [int]$Http = 9224,
+  [string]$PreferBrowser = 'edge',
+  [string]$AuthMode = 'dual'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +55,11 @@ if (-not (Test-Path $vbs)) {
   throw "找不到隐藏启动脚本: $vbs"
 }
 
-$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$vbs`"" -WorkingDirectory $here
+$vbsArgList = "`"$vbs`" --port $Port --http $Http"
+if ($PreferBrowser) { $vbsArgList += " --prefer-browser $PreferBrowser" }
+if ($AuthMode -eq 'strict') { $vbsArgList += ' --strict-auth' }
+elseif ($AuthMode -eq 'none') { $vbsArgList += ' --compat-v1-no-auth' }
+$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $vbsArgList -WorkingDirectory $here
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet `
   -AllowStartIfOnBatteries `

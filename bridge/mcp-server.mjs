@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.0.2）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.0）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -80,7 +80,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.0.2' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.0' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -221,13 +221,14 @@ const TOOLS = [
         hidden: { type: 'boolean', description: 'For action="wait" with selector, wait until element disappears or becomes hidden.' },
         continueOnError: { type: 'boolean', description: 'For steps[] batch, continue remaining steps if one fails.' },
         selector: { type: 'string', description: 'CSS selector for click_sel, fill, select, upload, or wait.' },
+        shadowPath: { type: 'array', items: { type: 'string' }, description: 'Optional Shadow DOM host selector path.' },
         locator: { ...LOCATOR_SCHEMA, description: 'Semantic locator ({ role, name, label, text, exact, nth }) for fill, select, dom_click, click_sel, hover_sel, or wait.' },
         autoWaitMs: { type: 'integer', description: 'Auto-wait timeout in ms (0-30000, default 1000; 0 disables) for target readiness.' },
         wake: { type: 'boolean', description: 'Reload discarded tab before acting (default false; frozen tabs auto-wake losslessly).' },
         text: { type: 'string', description: 'Text for click_text, fill, fill_ref, type, or wait.' },
         exact: { type: 'boolean', description: 'Exact text match for click_text.' },
         clear: { type: 'boolean', description: 'Clear existing value before fill/fill_ref (default true).' },
-        value: { type: 'string', description: 'Option value for select, or storage value for storage_set (null to delete).' },
+        value: { type: ['string', 'null'], description: 'Option value for select, or storage value for storage_set (null to delete).' },
         label: { type: 'string', description: 'Option label for select.' },
         index: { type: 'integer', description: 'Option index for select.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Local file paths for action="upload".' },
@@ -668,7 +669,7 @@ async function handleToolCall(name, args = {}) {
         });
       }
       if (action === 'release') {
-        const targetTabId = args.tab != null ? await resolveTabFast(args.tab) : null;
+        const targetTabId = args.tab != null ? await resolveTab(args.tab) : null;
         return await releaseTab({
           tabId: targetTabId,
           agentId: args.agentId || AGENT_ID,
@@ -852,7 +853,7 @@ async function handleToolCall(name, args = {}) {
             urlPattern: args.urlPattern,
             method: args.method || '',
             action: args.mockAction || '',
-            status: args.status != null ? Number(args.status) : 200,
+            status: args.status != null ? Number(args.status) : undefined,
             headers: args.headers || null,
             body: args.body,
             json: args.json,
@@ -963,14 +964,22 @@ async function handleToolCall(name, args = {}) {
 }
 
 function isIdempotentToolCall(name, args = {}) {
-  if (name === 'edge_read' || name === 'edge_shot') return true;
+  if (name === 'edge_shot') return true;
+  if (name === 'edge_read') {
+    if (String(args.mode || 'read') === 'fetch') {
+      const m = String(args.method || 'GET').trim().toUpperCase();
+      return m === 'GET' || m === 'HEAD' || m === 'OPTIONS';
+    }
+    return true;
+  }
   if (name === 'edge_tabs') {
     const a = String(args.action || 'list');
     return a === 'list' || a === 'health' || a === 'leases' || a === 'trace';
   }
   if (name === 'edge_net') {
     const a = String(args.action || '');
-    return a === 'net_list' || a === 'net_body' || a === 'light_list' || a === 'mock_list' || a === 'console_list' || a === 'dialog_status' || a === 'storage_get' || a === 'cookies_get';
+    if (args.clear === true && (a === 'net_list' || a === 'light_net_list' || a === 'console_list')) return false;
+    return a === 'net_list' || a === 'net_body' || a === 'light_net_list' || a === 'mock_list' || a === 'console_list';
   }
   if (name === 'edge_download') return String(args.action || '') === 'list';
   return false;
@@ -1002,14 +1011,16 @@ async function handleToolCallWithRetry(name, args = {}) {
 
 const MAX_STDIN_LINE_BYTES = 32 * 1024 * 1024;
 let closing = false;
+let stdoutBroken = false;
 
 function writeMsg(obj) {
-  if (closing || process.stdout.destroyed || process.stdout.writableEnded) return;
+  if (stdoutBroken || process.stdout.destroyed || process.stdout.writableEnded) return;
   try {
     process.stdout.write(JSON.stringify(obj) + '\n');
   } catch (e) {
     if (e && (e.code === 'EPIPE' || e.code === 'ERR_STREAM_DESTROYED')) {
-      finishExit();
+      stdoutBroken = true;
+      finishExit({ immediate: true });
     }
   }
 }
@@ -1098,10 +1109,12 @@ function handleLine(line) {
   p.finally(() => inflight.delete(p));
 }
 
-function finishExit() {
+function finishExit({ immediate = false } = {}) {
+  if (immediate) stdoutBroken = true;
   if (closing) return;
   closing = true;
-  Promise.race([Promise.allSettled([...inflight]), sleep(1500)])
+  const drainWait = immediate ? Promise.resolve() : Promise.race([Promise.allSettled([...inflight]), sleep(30_000)]);
+  drainWait
     .then(() => Promise.race([releaseTab({ agentId: AGENT_ID, all: true }).catch(() => {}), sleep(800)]))
     .finally(() => {
       closeHttpPool();
@@ -1111,10 +1124,10 @@ function finishExit() {
 
 process.stdout.on('error', (err) => {
   if (err && (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED')) {
-    finishExit();
+    finishExit({ immediate: true });
   }
 });
-process.stdin.on('error', () => finishExit());
+process.stdin.on('error', () => finishExit({ immediate: true }));
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
   if (closing) return;
@@ -1138,7 +1151,7 @@ process.stdin.on('end', () => {
   if (buf.trim()) handleLine(buf);
   buf = '';
   searchPos = 0;
-  finishExit();
+  finishExit({ immediate: false });
 });
-process.on('SIGINT', finishExit);
-process.on('SIGTERM', finishExit);
+process.on('SIGINT', () => finishExit({ immediate: true }));
+process.on('SIGTERM', () => finishExit({ immediate: true }));

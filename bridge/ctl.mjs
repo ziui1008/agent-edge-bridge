@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.0.2）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.0）
 //
 // 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
 // 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
@@ -142,7 +142,7 @@ function parseArgs(args) {
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (next && !next.startsWith('--') && VALUE_FLAGS.has(key)) {
+        if (next !== undefined && !next.startsWith('--') && VALUE_FLAGS.has(key)) {
           flags[key] = next;
           i++;
         } else {
@@ -150,7 +150,7 @@ function parseArgs(args) {
         }
       }
     } else if (a === '-f') {
-      if (args[i + 1] && !args[i + 1].startsWith('--')) flags.f = args[++i];
+      if (args[i + 1] !== undefined && !args[i + 1].startsWith('--')) flags.f = args[++i];
       else flags.f = true;
     } else {
       pos.push(a);
@@ -256,12 +256,13 @@ function buildLocatorFromFlags(flags, { allowLabel = true } = {}) {
   return loc;
 }
 
-async function waitStep(tabId, { sel, hidden, text, url, js, locator, shadowPath, wake, timeout = 15000 }) {
-  const timeoutMs = Number(timeout);
+async function waitStep(tabId, { sel, selector, hidden, text, url, js, locator, shadowPath, wake, timeout, timeoutMs: rawTimeoutMs }) {
+  const effectiveSel = sel || selector || null;
+  const timeoutMs = Number(rawTimeoutMs ?? timeout ?? 15000);
   let w;
-  if (!js && (sel || text || url || locator)) {
+  if (!js && (effectiveSel || text || url || locator)) {
     w = await waitDom(tabId, {
-      selector: sel || null,
+      selector: effectiveSel,
       hidden: !!hidden,
       text: text || null,
       url: url || null,
@@ -485,8 +486,8 @@ const cmds = {
       limit: flags.limit != null ? Number(flags.limit) : 50,
       onlyErrors: !!flags.errors,
       method: flags.method ? String(flags.method) : '',
-      browser: flags.browser ? String(flags.browser) : '',
-      clientId: flags.client ? String(flags.client) : '',
+      browser: flags.browser ? String(flags.browser) : leadingBrowser || '',
+      clientId: flags.client ? String(flags.client) : leadingClient || '',
       clear: !!flags.clear,
     });
     console.log(JSON.stringify(res, null, 2));
@@ -573,7 +574,7 @@ const cmds = {
     } else if (tokSt.exists && !tokSt.modeOk) {
       push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
     } else {
-      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.0.2 首次启动时自动创建）`);
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.0 首次启动时自动创建）`);
     }
 
     let h = null;
@@ -676,7 +677,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.0.2) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.2.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -740,7 +741,7 @@ const cmds = {
 
   async claim() {
     await ensureReady({ autoStart: true });
-    const agentId = flags.agent ? String(flags.agent) : `cli-${process.pid}`;
+    const agentId = flags.agent ? String(flags.agent) : leadingAgent || `cli-${process.pid}`;
     let tabId = null;
     if (flags.active) tabId = 'active';
     else if (pos[0] && /^\d+$/.test(pos[0])) tabId = Number(pos[0]);
@@ -760,11 +761,21 @@ const cmds = {
 
   async release() {
     await ensureReady({ autoStart: true });
-    const tabId = pos[0] && /^\d+$/.test(pos[0]) ? Number(pos[0]) : null;
+    const effAgent = flags.agent ? String(flags.agent) : leadingAgent || '';
+    const hasExplicitTarget = pos.length > 0 || !!flags.active || !!flags.url;
+    if (hasExplicitTarget && flags.all) {
+      die('release 不能同时指定目标标签页与 --all');
+    }
+    let tabId = null;
+    if (hasExplicitTarget) {
+      tabId = (await resolveTabFromArgs(pos, flags)).tabId;
+    } else if (!flags.all && !effAgent && !flags.force) {
+      die('用法: edge-ctl release <tabId | --active | --url <regex> | --all> [--agent id] [--close] [--force]');
+    }
     const res = await releaseTab({
       tabId,
-      agentId: flags.agent ? String(flags.agent) : '',
-      all: !!flags.all || tabId == null,
+      agentId: effAgent,
+      all: !!flags.all || !hasExplicitTarget,
       close: !!flags.close,
       force: !!flags.force,
     });
@@ -776,7 +787,7 @@ const cmds = {
     const { tabId } = await resolveTabFromArgs(pos, flags);
     const res = await renewLease({
       tabId,
-      agentId: flags.agent ? String(flags.agent) : '',
+      agentId: flags.agent ? String(flags.agent) : leadingAgent || '',
       ttlMs: flags.ttl != null ? Number(flags.ttl) : null,
       force: !!flags.force,
     });
@@ -785,7 +796,7 @@ const cmds = {
 
   async leases() {
     await ensureReady({ autoStart: true });
-    console.log(JSON.stringify(await listLeases({ agentId: flags.agent ? String(flags.agent) : '' }), null, 2));
+    console.log(JSON.stringify(await listLeases({ agentId: flags.agent ? String(flags.agent) : leadingAgent || '' }), null, 2));
   },
 
   async open() {
@@ -1577,7 +1588,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.0.2) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.2.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 

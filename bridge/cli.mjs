@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.0.2）
+// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.2.0）
 //
 // 用法：
 //   npx agent-edge-bridge init [--yes] [--dir <path>] [--client <antigravity|claude-code|cursor|codex|windsurf|all|none>] [--browser <edge|chrome|both>] [--mode <npx|local>] [--no-service] [--dry-run]
@@ -9,7 +9,7 @@
 //   npx agent-edge-bridge <start|stop|restart|health|doctor|trace|token|service|tabs|...>  (委托给 ctl.mjs)
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -127,9 +127,25 @@ async function runInit(args) {
   let serviceRes = { skipped: true };
   if (!noService && !dryRun) {
     try {
+      let serviceBridgeDir = HERE;
+      // npx 临时缓存目录容易被清理，安装自启服务前先将 bridge/ 持久化复制到 ~/.agent-edge-bridge/bridge
+      if (/[\\/]_npx[\\/]/i.test(HERE)) {
+        const durableBridgeDir = join(stateDir, 'bridge');
+        mkdirSync(durableBridgeDir, { recursive: true });
+        for (const name of readdirSync(HERE)) {
+          if (/\.(log|err|pid)(\.\d+)?$/i.test(name)) continue;
+          const srcFile = join(HERE, name);
+          try {
+            copyFileSync(srcFile, join(durableBridgeDir, name));
+          } catch {
+            /* skip subdirectories if any */
+          }
+        }
+        serviceBridgeDir = durableBridgeDir;
+      }
       serviceRes = installService({
         home,
-        bridgeDir: HERE,
+        bridgeDir: serviceBridgeDir,
         preferBrowser: browsers.includes('edge') ? 'edge' : 'chrome',
       });
     } catch (e) {
@@ -208,7 +224,7 @@ function runWizard(args) {
 }
 
 function printHelp() {
-  console.log(`Agent Edge Bridge CLI (v2.0.2)
+  console.log(`Agent Edge Bridge CLI (v2.2.0)
 
 用法：
   agent-edge-bridge init [选项]          一键导出扩展、生成本机令牌、配置 MCP 客户端与开机自启

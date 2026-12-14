@@ -1,4 +1,4 @@
-// wizard.mjs — 多客户端 MCP 自动探测与安全配置向导（零依赖 v2.0.2）
+// wizard.mjs — 多客户端 MCP 自动探测与安全配置向导（零依赖 v2.2.0）
 //
 // 支持客户端：
 //   - antigravity  (~/.gemini/config/mcp_config.json)
@@ -110,13 +110,15 @@ export function mergeTomlMcpServers(existingContent, serverEntries) {
     const header = `[mcp_servers.${name}]`;
     const envHeader = `[mcp_servers.${name}.env]`;
     // Remove existing blocks for this server cleanly before appending updated block
-    const removeSection = (text, sectionHeader) => {
-      const escaped = sectionHeader.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(^|\\r?\\n)${escaped}\\r?\\n[\\s\\S]*?(?=\\r?\\n\\[|$)`, 'g');
+    const removeSection = (text, serverName, isEnv) => {
+      const escName = serverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const keyPart = `(?:${escName}|"${escName}"|'${escName}')`;
+      const suffix = isEnv ? '\\.(?:env|"env"|\'env\')' : '';
+      const re = new RegExp(`(^|\\r?\\n)[ \\t]*\\[mcp_servers\\.${keyPart}${suffix}\\][ \\t]*(?:#[^\\r\\n]*)?(?=\\r?\\n|$)[\\s\\S]*?(?=\\r?\\n[ \\t]*\\[|$)`, 'g');
       return text.replace(re, '');
     };
-    content = removeSection(content, envHeader);
-    content = removeSection(content, header);
+    content = removeSection(content, name, true);
+    content = removeSection(content, name, false);
 
     const lines = [
       header,

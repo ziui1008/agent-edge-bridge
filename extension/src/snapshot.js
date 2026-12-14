@@ -88,6 +88,8 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
   const curVp = !!curSnap?.viewportOnly;
   const curFilter = curSnap?.filter || '';
   const curLocKey = curSnap?.locatorKey || (curSnap?.locator ? JSON.stringify(curSnap.locator) : '');
+  const curMaxItems = curSnap?.maxItems != null ? Number(curSnap.maxItems) : null;
+  const curIncludeFrames = curSnap?.includeFrames !== undefined ? !!curSnap.includeFrames : null;
   const curMap = buildItemsByKey(curItems);
 
   const cacheEntry = {
@@ -96,6 +98,8 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
     viewportOnly: curVp,
     filter: curFilter,
     locatorKey: curLocKey,
+    maxItems: curMaxItems,
+    includeFrames: curIncludeFrames,
     ts: Date.now(),
     itemsByKey: curMap,
   };
@@ -109,12 +113,16 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
     const prevFilter = prevSnapOrEntry.filter || '';
     const prevLocKey =
       prevSnapOrEntry.locatorKey || (prevSnapOrEntry.locator ? JSON.stringify(prevSnapOrEntry.locator) : '');
+    const prevMaxItems = prevSnapOrEntry.maxItems != null ? Number(prevSnapOrEntry.maxItems) : null;
+    const prevIncludeFrames = prevSnapOrEntry.includeFrames !== undefined ? (prevSnapOrEntry.includeFrames === null ? null : !!prevSnapOrEntry.includeFrames) : null;
     baselineMatches =
       prevUrl === curUrl &&
       prevRoot === curRoot &&
       prevVp === curVp &&
       prevFilter === curFilter &&
-      prevLocKey === curLocKey;
+      prevLocKey === curLocKey &&
+      (prevMaxItems === null || curMaxItems === null || prevMaxItems === curMaxItems) &&
+      (prevIncludeFrames === null || curIncludeFrames === null || prevIncludeFrames === curIncludeFrames);
     if (baselineMatches) {
       if (prevSnapOrEntry.itemsByKey instanceof Map) {
         prevMap = prevSnapOrEntry.itemsByKey;
@@ -197,7 +205,7 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
 }
 
 export function matchCrossOriginIframeRect(childUrl, crossOriginIframes, pageUrl) {
-  if (!Array.isArray(crossOriginIframes) || !crossOriginIframes.length) return { left: 0, top: 0 };
+  if (!Array.isArray(crossOriginIframes) || !crossOriginIframes.length) return { left: 0, top: 0, matched: false };
   const target = String(childUrl || '').toLowerCase();
   for (const fr of crossOriginIframes) {
     if (!fr || !fr.src) continue;
@@ -208,20 +216,20 @@ export function matchCrossOriginIframeRect(childUrl, crossOriginIframes, pageUrl
       /* ignore */
     }
     if (abs.toLowerCase() === target || fr.src.toLowerCase() === target) {
-      return { left: fr.left || 0, top: fr.top || 0 };
+      return { left: fr.left || 0, top: fr.top || 0, matched: true };
     }
   }
   for (const fr of crossOriginIframes) {
     if (!fr || !fr.src) continue;
     const raw = fr.src.toLowerCase();
     if (target.includes(raw) || raw.includes(target)) {
-      return { left: fr.left || 0, top: fr.top || 0 };
+      return { left: fr.left || 0, top: fr.top || 0, matched: true };
     }
   }
   if (crossOriginIframes.length === 1) {
-    return { left: crossOriginIframes[0].left || 0, top: crossOriginIframes[0].top || 0 };
+    return { left: crossOriginIframes[0].left || 0, top: crossOriginIframes[0].top || 0, matched: true };
   }
-  return { left: 0, top: 0 };
+  return { left: 0, top: 0, matched: false };
 }
 
 /* ----------------------------------------------- 注入页面的自包含函数 (100% 独立) */
@@ -474,7 +482,7 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
         parts.unshift('#' + cssEscapeIdent(cur.id));
         break;
       }
-      const same = getSameTagSiblings(cur.parentElement, cur.tagName);
+      const same = getSameTagSiblings(cur.parentElement || cur.parentNode, cur.tagName);
       if (same && same.length > 1) {
         const idx = same.indexOf(cur);
         parts.unshift(`${t}:nth-of-type(${idx >= 0 ? idx + 1 : 1})`);
@@ -864,10 +872,11 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
       const scEl = scrollContainers[i].el;
       if (scEl !== el && typeof scEl.contains === 'function' && scEl.contains(el)) return true;
     }
-    let p = el.parentElement;
-    while (p) {
+    let p = el.parentElement || (typeof el.getRootNode === 'function' ? el.getRootNode()?.host : null);
+    let hops = 0;
+    while (p && hops++ < 64) {
       if (scrollContainerSet.has(p)) return true;
-      p = p.parentElement;
+      p = p.parentElement || (typeof p.getRootNode === 'function' ? p.getRootNode()?.host : null);
     }
     return false;
   }
@@ -1945,11 +1954,16 @@ export function pageLocateFunc(target, mode, clear, locator) {
     focused = rootNode && rootNode.activeElement ? rootNode.activeElement === el : document.activeElement === el;
     isNativeInput = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
     if (clear && 'value' in el) {
-      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const proto =
+        el.tagName === 'TEXTAREA'
+          ? (ownerWin.HTMLTextAreaElement || HTMLTextAreaElement).prototype
+          : (ownerWin.HTMLInputElement || HTMLInputElement).prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, 'value');
       if (desc && desc.set) desc.set.call(el, '');
       else el.value = '';
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+      const EvCtor = ownerWin.Event || Event;
+      el.dispatchEvent(new EvCtor('input', { bubbles: true }));
     }
   }
   return {
@@ -2301,7 +2315,7 @@ export async function pageWaitFunc(opts) {
     return null;
   }
 
-  function findLocatorEl(loc) {
+  function findLocatorEl(loc, { requireVisible = false } = {}) {
     const exact = !!loc.exact;
     const nth = Number.isInteger(loc.nth) && loc.nth >= 0 ? loc.nth : 0;
     const normCmp = (a, b) => {
@@ -2309,7 +2323,10 @@ export async function pageWaitFunc(opts) {
       const sb = String(b || '').replace(/\s+/g, ' ').trim().toLowerCase();
       return exact ? sa === sb : sa.includes(sb);
     };
-    const candSel = 'a[href],button,input,textarea,select,[role],[onclick],[tabindex]';
+    const isTextOnly = loc.text != null && loc.text !== '' && !loc.role && !loc.label;
+    const candSel = isTextOnly
+      ? 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable],label,summary,span,div,h1,h2,h3,h4,li'
+      : 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable]';
     const matches = [];
     const vis = new Set();
     function scan(root, depth) {
@@ -2321,10 +2338,15 @@ export async function pageWaitFunc(opts) {
         if (loc.role != null && loc.role !== '' && getImplicitRole(el) !== String(loc.role).trim().toLowerCase()) continue;
         const lbl = getAssociatedLabel(el, root);
         if (loc.label != null && loc.label !== '' && (!lbl || !normCmp(lbl, loc.label))) continue;
-        const txt = String(el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+        const txt = String(
+          el.textContent || el.value || (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '',
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
         const accName = lbl || txt;
         if (loc.name != null && loc.name !== '' && (!accName || !normCmp(accName, loc.name))) continue;
         if (loc.text != null && loc.text !== '' && (!txt || !normCmp(txt, loc.text))) continue;
+        if (requireVisible && !isElementVisible(el)) continue;
         matches.push(el);
         if (matches.length > nth) return;
       }
@@ -2359,8 +2381,8 @@ export async function pageWaitFunc(opts) {
       return hidden ? !el || !isElementVisible(el) : !!el;
     }
     if (locator && typeof locator === 'object') {
-      const el = findLocatorEl(locator);
-      return hidden ? !el || !isElementVisible(el) : !!(el && isElementVisible(el));
+      const visEl = findLocatorEl(locator, { requireVisible: true });
+      return hidden ? !visEl : !!visEl;
     }
     if (text) {
       return (document.body ? document.body.textContent : document.documentElement?.textContent || '').includes(text);
@@ -2583,12 +2605,15 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       const sb = String(b || '').replace(/\s+/g, ' ').trim().toLowerCase();
       return exact ? sa === sb : sa.includes(sb);
     };
-    const candSel = 'a[href],button,input,textarea,select,[role],[onclick],[tabindex]';
     const needRole = loc.role != null && loc.role !== '';
     const wantRole = needRole ? String(loc.role).trim().toLowerCase() : '';
     const needLabel = loc.label != null && loc.label !== '';
     const needName = loc.name != null && loc.name !== '';
     const needText = loc.text != null && loc.text !== '';
+    const candSel =
+      needText && !needRole && !needLabel
+        ? 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable],label,summary,span,div,h1,h2,h3,h4,li'
+        : 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable]';
     const visibleMatches = [];
     let firstHidden = null;
     const vis = new Set();
@@ -2599,7 +2624,17 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         if (needRole && getImplicitRole(el) !== wantRole) continue;
-        const txt = needText || needName ? String(el.textContent || el.value || '').replace(/\s+/g, ' ').trim() : '';
+        const txt =
+          needText || needName
+            ? String(
+                el.textContent ||
+                  el.value ||
+                  (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) ||
+                  '',
+              )
+                .replace(/\s+/g, ' ')
+                .trim()
+            : '';
         if (needText && (!txt || !normCmp(txt, loc.text))) continue;
         const lbl = needLabel || needName ? getAssociatedLabel(el, root) : '';
         if (needLabel && (!lbl || !normCmp(lbl, loc.label))) continue;
@@ -2711,11 +2746,12 @@ export async function waitForInteractive(
   }
   const target = shadowPath && shadowPath.length && selector ? { selector, shadowPath } : selector || null;
 
-  // 0ms fast-path probe
+  // 0ms fast-path probe（仅在真正 ready === true 时短路跨帧探测，避免 frame 0 隐藏节点屏蔽子 iframe 可见节点）
   const first = await execLightFrames(tabId, pageWaitInteractiveFunc, [target, locator || null, 0], {
     world: 'MAIN',
     frameId,
     allFrames,
+    matchPredicate: (r) => !!(r && r.ready),
   });
   if (first && first.ready) return first;
   if (waitMs <= 0) {
@@ -2723,9 +2759,9 @@ export async function waitForInteractive(
     throw new Error(`元素不可交互 (${reason}): ${selector || JSON.stringify(locator)}`);
   }
 
-  // 单帧等待（已知 frameId，或已在某帧发现元素但处于 hidden/disabled）
-  if (frameId != null || allFrames === false || (first && first.found)) {
-    const targetFrame = first && first.frameId != null ? first.frameId : frameId;
+  // 单帧等待（仅当调用方显式限定单帧，或明确关闭 allFrames）
+  if (frameId != null || allFrames === false) {
+    const targetFrame = frameId;
     const waited =
       targetFrame != null
         ? await execLightFrame(tabId, targetFrame, pageWaitInteractiveFunc, [target, locator || null, waitMs], 'MAIN')
@@ -2747,6 +2783,7 @@ export async function waitForInteractive(
       frameId: null,
       allFrames: true,
       singlePass: true,
+      matchPredicate: (r) => !!(r && r.ready),
     });
     if (last && last.ready) return last;
   }
@@ -2901,7 +2938,10 @@ export async function handleSnapshotRpc(method, params) {
           text: txt,
         });
       }
-      if (!childFrames.length) return mainRes;
+      childFrames.sort((a, b) => a.frameId - b.frameId);
+      if (!childFrames.length) {
+        return mainRes || (await execLight(params.tabId, pageReadFunc, [null, maxChars]));
+      }
 
       const base = mainRes || {
         title: '',
@@ -2966,6 +3006,8 @@ export async function handleSnapshotRpc(method, params) {
 
         for (const r of childResults) {
           if (!r || r.frameId === 0 || !r.result || r.result.skipped) continue;
+          const off = matchCrossOriginIframeRect(r.result.url, snap.crossOriginIframes, snap.url);
+          if (rootSelector && !off.matched) continue;
           extraFrameCount++;
           extraTotal += Number(r.result.totalFound || 0);
           if (Array.isArray(r.result.scrollContainers)) {
@@ -2974,7 +3016,6 @@ export async function handleSnapshotRpc(method, params) {
               mergedScrollContainers.push({ ...sc, frameId: r.frameId });
             }
           }
-          const off = matchCrossOriginIframeRect(r.result.url, snap.crossOriginIframes, snap.url);
           const frameOffset = { left: off.left, top: off.top };
           for (const it of r.result.items || []) {
             const left = it.left + off.left;
@@ -3037,28 +3078,35 @@ export async function handleSnapshotRpc(method, params) {
         setSnapshotRefs(params.tabId, refMap);
       }
 
-      if (diff && snap) {
+      if (snap) {
         const locatorKey = locator ? JSON.stringify(locator) : '';
-        const prevEntry = snapshotCache.get(params.tabId) || null;
-        const diffOut = computeSnapshotDiff(prevEntry, {
+        const snapMeta = {
           ...snap,
           rootSelector,
           viewportOnly,
           filter: filterText,
           locatorKey,
-        });
-        setSnapshotCache(params.tabId, diffOut._cacheEntry);
-        const { items: _omitted, ...meta } = snap;
-        return {
-          ...meta,
-          diff: true,
-          baseline: diffOut.baseline,
-          unchangedCount: diffOut.unchangedCount,
-          stats: diffOut.stats,
-          added: diffOut.added,
-          changed: diffOut.changed,
-          removed: diffOut.removed,
+          maxItems,
+          includeFrames,
         };
+        if (diff) {
+          const prevEntry = snapshotCache.get(params.tabId) || null;
+          const diffOut = computeSnapshotDiff(prevEntry, snapMeta);
+          setSnapshotCache(params.tabId, diffOut._cacheEntry);
+          const { items: _omitted, ...meta } = snap;
+          return {
+            ...meta,
+            diff: true,
+            baseline: diffOut.baseline,
+            unchangedCount: diffOut.unchangedCount,
+            stats: diffOut.stats,
+            added: diffOut.added,
+            changed: diffOut.changed,
+            removed: diffOut.removed,
+          };
+        }
+        // 非 diff 快照同样回填基线缓存，保证紧随其后的 diff=true 能直接命中增量比较
+        setSnapshotCache(params.tabId, computeSnapshotDiff(null, snapMeta)._cacheEntry);
       }
       return snap;
     }

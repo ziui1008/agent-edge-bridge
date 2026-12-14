@@ -254,15 +254,23 @@ export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } 
   if (tab.frozen === true) {
     const wakeResult = await withWindowFocusLock(
       tabId,
-      async () => {
+      async (_switched, abortState) => {
+        if (abortState?.aborted) return { thawed: false };
         let cur = await chrome.tabs.get(tabId);
+        if (cur && cur.discarded) return { thawed: false, becameDiscarded: true };
         if (cur && cur.frozen) {
+          if (abortState?.aborted) return { thawed: false };
           await chrome.tabs.update(tabId, { active: true }).catch(() => {});
         }
         const delays = [0, 25, 50, 100, 100, 100, 125];
         for (const d of delays) {
+          if (abortState?.aborted) return { thawed: false };
           if (d > 0) await sleep(d);
+          if (abortState?.aborted) return { thawed: false };
           cur = await chrome.tabs.get(tabId);
+          if (cur && cur.discarded) {
+            return { thawed: false, becameDiscarded: true };
+          }
           if (!cur || !cur.frozen) {
             return { thawed: true };
           }
@@ -271,6 +279,27 @@ export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } 
       },
       { restoreFocus: true, timeoutMs: 5000 },
     );
+
+    if (wakeResult && wakeResult.becameDiscarded) {
+      if (wake !== true) {
+        const err = new Error(
+          `[TAB_DISCARDED] Tab ${tabId} 在唤醒过程中被浏览器回收 (discarded)；请传入 wake: true（CLI 用 --wake）自动 reload 后重试`,
+        );
+        err.code = 'TAB_DISCARDED';
+        err.data = {
+          code: 'TAB_DISCARDED',
+          tabId,
+          discarded: true,
+          frozen: false,
+          autoDiscardable: tab.autoDiscardable !== undefined ? !!tab.autoDiscardable : true,
+          hint: '标签页在唤醒途中被回收 (discarded)。请传入 wake: true（CLI 用 --wake）自动 reload 唤醒后再试。',
+        };
+        throw err;
+      }
+      const reloadBudgetMs = Math.max(5000, Math.min(20000, Number(timeoutMs) || 15000));
+      await reloadAndWaitForComplete(tabId, reloadBudgetMs);
+      return { woke: true, method: 'reload', wasDiscarded: true, wasFrozen: true };
+    }
 
     if (wakeResult && wakeResult.thawed) {
       return { woke: true, method: 'focus-lock', wasDiscarded: false, wasFrozen: true };
@@ -299,9 +328,21 @@ export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } 
   return { woke: false, wasDiscarded: false, wasFrozen: false };
 }
 
+const tabOriginPaths = new Map();
+
+function extractOriginPath(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(rawUrl || '').split('#')[0].split('?')[0];
+  }
+}
+
 export function registerTabListeners({ onRemoved } = {}) {
   if (chrome?.tabs?.onRemoved?.addListener) {
     chrome.tabs.onRemoved.addListener((tabId) => {
+      tabOriginPaths.delete(tabId);
       clearTabState(tabId);
       tabMuteLocks.delete(tabId);
       if (typeof onRemoved === 'function') {
@@ -311,9 +352,19 @@ export function registerTabListeners({ onRemoved } = {}) {
   }
   if (chrome?.tabs?.onUpdated?.addListener) {
     chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-      if (changeInfo && (changeInfo.url || changeInfo.status === 'loading')) {
+      if (!changeInfo) return;
+      if (changeInfo.status === 'loading') {
         snapshotRefs.delete(tabId);
         snapshotCache.delete(tabId);
+      } else if (changeInfo.url) {
+        // 忽略仅 #hash 或同路径 query replaceState 变更，避免 SPA 局部更新误清空句柄与增量基线
+        const nextOriginPath = extractOriginPath(changeInfo.url);
+        const prevOriginPath = tabOriginPaths.get(tabId);
+        tabOriginPaths.set(tabId, nextOriginPath);
+        if (prevOriginPath && prevOriginPath !== nextOriginPath) {
+          snapshotRefs.delete(tabId);
+          snapshotCache.delete(tabId);
+        }
       }
     });
   }

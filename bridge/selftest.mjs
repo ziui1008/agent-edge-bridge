@@ -385,7 +385,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.0.2', 'health 在线且版本为 2.0.2');
+  assert(h.extensionConnected === true && h.version === '2.2.0', 'health 在线且版本为 2.2.0');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1099,6 +1099,7 @@ try {
       tabs: new Map(),
       execHandler: async () => [],
       cdpHandler: async () => ({}),
+      attachHandler: null,
       reloadCalls: [],
       updateCalls: [],
       attachedSet: new Set(),
@@ -1107,7 +1108,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '2.0.2' }),
+        getManifest: () => ({ version: '2.2.0' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1176,6 +1177,9 @@ try {
       },
       debugger: {
         attach: async ({ tabId }) => {
+          if (mockState.attachHandler) {
+            await mockState.attachHandler(tabId);
+          }
           mockState.attachedSet.add(tabId);
         },
         detach: async ({ tabId }) => {
@@ -1220,7 +1224,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.0.2' &&
+        stateMod.VERSION === '2.2.0' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2212,7 +2216,7 @@ try {
           'dom.fill 自定义编辑器 (ql-editor) 与写入拒绝自动降级 CDP 并标注 via/fallbackReason',
         );
 
-        // 11.3 click 遮挡 (cdp_occluded) 与 CDP 超时 (cdp_timeout) 回退 dom-fallback
+        // 11.3 click 遮挡 (cdp_occluded)、attach 超时安全回退 (cdp_timeout) 与 mousePressed 超时防双提交
         let cdpClickInvoked = false;
         mockState.execHandler = async (opts) => {
           const fnName = opts.func?.name || '';
@@ -2226,14 +2230,24 @@ try {
         };
         const clickOccOut = await actMod.handleActionRpc('click', { tabId: 10, x: 50, y: 50, selector: '#delayed-btn', mode: 'auto', autoWaitMs: 0 });
 
+        // 11.3a 场景 A：debugger.attach 挂起 >220ms（mousePressed 从未送出）→ 安全回退 dom-fallback (cdp_timeout)
+        stateMod.clearTabState(10, { keepRefs: true });
+        mockState.attachedSet.delete(10);
+        let attachTimeoutCdpSent = false;
         mockState.execHandler = async (opts) => {
           const fnName = opts.func?.name || '';
           if (fnName === 'pageCheckOcclusionFunc') return [{ frameId: 0, result: { checked: true, occluded: false } }];
           if (fnName === 'pageDomClickFunc') return [{ frameId: 0, result: { clicked: true, via: 'dom', tag: 'button' } }];
           return [{ frameId: 0, result: null }];
         };
-        mockState.cdpHandler = async () => new Promise(() => {});
-        const clickTimeoutOut = await actMod.handleActionRpc('click', {
+        mockState.attachHandler = async () => {
+          await sleep(280);
+        };
+        mockState.cdpHandler = async () => {
+          attachTimeoutCdpSent = true;
+          return {};
+        };
+        const clickAttachTimeoutOut = await actMod.handleActionRpc('click', {
           tabId: 10,
           x: 50,
           y: 50,
@@ -2242,15 +2256,66 @@ try {
           autoWaitMs: 0,
           cdpTimeoutMs: 220,
         });
+        await sleep(90);
+        mockState.attachHandler = null;
+        stateMod.clearTabState(10, { keepRefs: true });
+        mockState.attachedSet.delete(10);
         assert(
           !cdpClickInvoked &&
+            !attachTimeoutCdpSent &&
             clickOccOut.clicked === true &&
             clickOccOut.via === 'dom-fallback' &&
             clickOccOut.fallbackReason === 'cdp_occluded' &&
-            clickTimeoutOut.clicked === true &&
-            clickTimeoutOut.via === 'dom-fallback' &&
-            clickTimeoutOut.fallbackReason === 'cdp_timeout',
-          'click 遮挡与 CDP 超时均自动回退 dom-fallback 并返回准确 fallbackReason',
+            clickAttachTimeoutOut.clicked === true &&
+            clickAttachTimeoutOut.via === 'dom-fallback' &&
+            clickAttachTimeoutOut.fallbackReason === 'cdp_timeout',
+          'click 遮挡与 attach 阶段 CDP 超时均安全回退 dom-fallback 且滞后 attach 不二次发 CDP',
+        );
+
+        // 11.3b-pre 场景 B：mousePressed 挂起 >220ms → 严防双提交（不调 DOM fallback）、仅补发 1 次 mouseReleased 并抛超时
+        let pressedDomFallbackCalled = false;
+        let mouseReleasedCount = 0;
+        mockState.execHandler = async (opts) => {
+          const fnName = opts.func?.name || '';
+          if (fnName === 'pageCheckOcclusionFunc') return [{ frameId: 0, result: { checked: true, occluded: false } }];
+          if (fnName === 'pageDomClickFunc' || fnName === 'pageDomClickAtFunc') {
+            pressedDomFallbackCalled = true;
+            return [{ frameId: 0, result: { clicked: true, via: 'dom', tag: 'button' } }];
+          }
+          return [{ frameId: 0, result: null }];
+        };
+        mockState.cdpHandler = async (_tid, m, p) => {
+          if (m === 'Input.dispatchMouseEvent' && p?.type === 'mousePressed') {
+            return await new Promise(() => {});
+          }
+          if (m === 'Input.dispatchMouseEvent' && p?.type === 'mouseReleased') {
+            mouseReleasedCount++;
+            return {};
+          }
+          return {};
+        };
+        let pressedTimeoutErr = null;
+        try {
+          await actMod.handleActionRpc('click', {
+            tabId: 10,
+            x: 50,
+            y: 50,
+            selector: '#delayed-btn',
+            mode: 'auto',
+            autoWaitMs: 0,
+            cdpTimeoutMs: 220,
+          });
+        } catch (e) {
+          pressedTimeoutErr = e;
+        }
+        await sleep(30);
+        mockState.cdpHandler = async () => ({});
+        assert(
+          pressedTimeoutErr &&
+            /CDP click 超时/.test(String(pressedTimeoutErr.message)) &&
+            !pressedDomFallbackCalled &&
+            mouseReleasedCount === 1,
+          'click mousePressed 卡死超时拒绝 DOM 回退（防双提交）并仅补发 1 次 mouseReleased',
         );
 
         // 11.3b 后台标签页 click (mode=auto): 遮挡走 dom-fallback，跨域 iframe 仅在子帧内点击而不误击顶层 host
@@ -2444,7 +2509,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.0.2' &&
+        init.result?.serverInfo?.version === '2.2.0' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2460,7 +2525,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.0.2 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.2.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2476,7 +2541,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '2.0.2', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.2.0', extensionConnected: true }));
           return;
         }
         if (req.url === '/rpc') {
@@ -2592,7 +2657,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.0.2' &&
+        trAll.version === '2.2.0' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2662,7 +2727,7 @@ try {
         v18Ext.sendJson({ id: msg.id, ok: true, result: { ok: true } });
       }
     });
-    v18Ext.sendJson({ type: 'hello', version: '2.0.2', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+    v18Ext.sendJson({ type: 'hello', version: '2.2.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
     await sleep(120);
 
     try {
@@ -2881,7 +2946,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.0.2' &&
+        v2AuthedHJ.data?.version === '2.2.0' &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -2907,8 +2972,8 @@ try {
     const chromeV2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v2chrome' });
     attachFakeExtHandler(chromeV2, 'v2-chrome');
     try {
-      edgeV2.sendJson({ type: 'hello', version: '2.0.2', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
-      chromeV2.sendJson({ type: 'hello', version: '2.0.2', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
+      edgeV2.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      chromeV2.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
       await sleep(100);
 
       const authHeaders = { 'content-type': 'application/json', authorization: `Bearer ${localTok}` };
@@ -3028,7 +3093,7 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.0.2' &&
+        packRes.version === '2.2.0' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&
@@ -3040,6 +3105,843 @@ try {
       'cli.mjs init --dry-run、纯 Node 扩展 ZIP+SHA256 打包（含 16/48/128 图标）与 ws-client token URL 全部通过',
       `zip=${packRes.zipBytes}B files=${packRes.fileCount}`,
     );
+  }
+
+  console.log('\n[15] v2.2.0 全栈审查 Bug 回归断言');
+  {
+    // 15.1 mcp-server.mjs EOF 优雅排空不丢在飞响应 + edge_act Schema 补齐 + edge_tabs(release, tab="active")
+    const mcpRpcCalls = [];
+    const mockMcpBridge = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url === '/health' || req.url?.startsWith('/health?')) {
+          setTimeout(() => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                version: '2.2.0',
+                extensionConnected: true,
+                extensions: [{ clientId: 'mock-edge-15', browser: 'edge', role: 'primary' }],
+              }),
+            );
+          }, 80);
+          return;
+        }
+        if (req.url === '/tabs' || req.url?.startsWith('/tabs?')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, tabs: [{ id: 42, active: true, title: 'ActiveTab', url: 'https://active.test/' }] }));
+          return;
+        }
+        if (req.url === '/rpc') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          mcpRpcCalls.push(body);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { released: [body.params?.tabId], count: 1 } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => mockMcpBridge.listen(0, '127.0.0.1', r));
+    const mcpMockPort = mockMcpBridge.address().port;
+    const mcpEofChild = spawn(process.execPath, [join(HERE, 'mcp-server.mjs')], {
+      cwd: HERE,
+      env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${mcpMockPort}`, BRIDGE_BROWSER: 'edge', BRIDGE_AGENT: 'eof-agent', BRIDGE_TOKEN: '' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let mcpEofOut = '';
+    mcpEofChild.stdout.on('data', (d) => (mcpEofOut += d.toString('utf8')));
+    try {
+      const linesToSend = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'eof-test', version: '1.0' } } }),
+        JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'edge_tabs', arguments: { action: 'health' } } }),
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'edge_tabs', arguments: { action: 'release', tab: 'active' } } }),
+      ];
+      mcpEofChild.stdin.write(linesToSend.join('\n') + '\n');
+      mcpEofChild.stdin.end();
+      const mcpEofExit = await new Promise((resolvePromise, rejectPromise) => {
+        const timer = setTimeout(() => {
+          mcpEofChild.kill('SIGKILL');
+          rejectPromise(new Error('mcp-server EOF 排空超时'));
+        }, 8000);
+        mcpEofChild.once('exit', (code) => {
+          clearTimeout(timer);
+          resolvePromise(code);
+        });
+      });
+      const msgs = mcpEofOut
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => JSON.parse(s));
+      const byId = new Map(msgs.map((m) => [m.id, m]));
+      const tools15 = byId.get(2)?.result?.tools || [];
+      const tAct15 = tools15.find((t) => t.name === 'edge_act');
+      const valTypes = tAct15?.inputSchema?.properties?.value?.type;
+      const relCall = mcpRpcCalls.find((c) => c.method === 'tab.release');
+      assert(
+        mcpEofExit === 0 &&
+          byId.has(1) &&
+          byId.has(2) &&
+          byId.has(3) &&
+          byId.has(4) &&
+          !byId.get(3)?.result?.isError &&
+          !byId.get(4)?.result?.isError &&
+          tAct15?.inputSchema?.properties?.shadowPath?.type === 'array' &&
+          tAct15?.inputSchema?.properties?.shadowPath?.items?.type === 'string' &&
+          Array.isArray(valTypes) &&
+          valTypes.includes('string') &&
+          valTypes.includes('null') &&
+          relCall?.params?.tabId === 42 &&
+          relCall?.params?.all === false,
+        'mcp-server.mjs EOF 优雅排空全部在飞响应、edge_act Schema 补齐 shadowPath/value:null 且 release active 正确解析 tabId',
+        `exit=${mcpEofExit} ids=[${[...byId.keys()].join(',')}] rel=${JSON.stringify(relCall?.params || null)}`,
+      );
+    } finally {
+      try { mcpEofChild.kill('SIGKILL'); } catch {}
+      mockMcpBridge.close();
+    }
+
+    // 15.2 client.mjs closeTabs() 不吞 409 TAB_LOCKED
+    if (mainBridge) {
+      const tok15 = existsSync(TEST_TOKEN_FILE) ? readFileSync(TEST_TOKEN_FILE, 'utf8').trim() : '';
+      const lockExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://lockext15' });
+      attachFakeExtHandler(lockExt, 'lock-ext-15');
+      try {
+        lockExt.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-lock-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+        await sleep(100);
+        const claimA = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok15}` },
+          body: { method: 'tab.claim', params: { tabId: 1, label: 'lock-test' }, agentId: 'agent-lock-a', browser: 'edge' },
+        });
+        const clientUrl = new URL('./client.mjs', import.meta.url).href;
+        const probeScript = `
+          import { closeTabs } from ${JSON.stringify(clientUrl)};
+          try {
+            const r = await closeTabs([1]);
+            console.log(JSON.stringify({ rejected: false, r }));
+          } catch (e) {
+            console.log(JSON.stringify({ rejected: true, msg: String(e?.message || e) }));
+          }
+        `;
+        const subClose = spawnSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+          cwd: HERE,
+          env: {
+            ...process.env,
+            BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`,
+            BRIDGE_TOKEN: tok15,
+            BRIDGE_AGENT: 'agent-lock-b',
+            BRIDGE_BROWSER: 'edge',
+          },
+          encoding: 'utf8',
+          timeout: 8000,
+        });
+        const closeOut = JSON.parse((subClose.stdout || '{}').trim() || '{}');
+        await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok15}` },
+          body: { method: 'tab.release', params: { tabId: 1 }, agentId: 'agent-lock-a', browser: 'edge' },
+        });
+        assert(
+          claimA.status === 200 &&
+            subClose.status === 0 &&
+            closeOut.rejected === true &&
+            /409|TAB_LOCKED|锁定/i.test(closeOut.msg || ''),
+          'client.mjs closeTabs() 遇到 409 TAB_LOCKED 显式 reject 不吞错不回退假成功',
+          closeOut.msg || '',
+        );
+      } finally {
+        lockExt.sock.destroy();
+        await sleep(60);
+      }
+    }
+
+    // 15.3 bridge.mjs --strict-auth 无令牌 GET /health 脱敏，带 Bearer 返回完整 payload
+    if (mainBridge) {
+      const strictTok15 = 'v220-strict-health-token';
+      const strictHealthBridge = await spawnBridge(19235, 19236, ['--strict-auth'], { BRIDGE_TOKEN: strictTok15 });
+      try {
+        const hAnon = await httpReq(19236, 'GET', '/health');
+        const hAnonJ = JSON.parse(hAnon.text || '{}');
+        const hAuth = await httpReq(19236, 'GET', '/health', {
+          headers: { authorization: `Bearer ${strictTok15}` },
+        });
+        const hAuthJ = JSON.parse(hAuth.text || '{}');
+        assert(
+          hAnon.status === 200 &&
+            hAnonJ.ok === true &&
+            hAnonJ.authMode === 'strict' &&
+            hAnonJ.authRequired === true &&
+            !('pid' in hAnonJ) &&
+            !('extensions' in hAnonJ) &&
+            !('activeLeases' in hAnonJ) &&
+            hAuth.status === 200 &&
+            typeof hAuthJ.pid === 'number' &&
+            Array.isArray(hAuthJ.extensions),
+          'bridge.mjs --strict-auth 无令牌 /health 返回脱敏存活 JSON，带 Bearer 返回完整载荷',
+        );
+      } finally {
+        strictHealthBridge.child.kill('SIGKILL');
+      }
+    }
+
+    // 15.4 bridge.mjs 悬空符号链接 download.cleanup 必须返回 403
+    if (mainBridge) {
+      const tok15 = existsSync(TEST_TOKEN_FILE) ? readFileSync(TEST_TOKEN_FILE, 'utf8').trim() : '';
+      const dlDir15 = join(TEST_STATE_DIR, 'agent_edge_downloads');
+      mkdirSync(dlDir15, { recursive: true });
+      const danglingTarget = join(TEST_STATE_DIR, 'does-not-exist-target-v220.pdf');
+      const danglingLink = join(dlDir15, 'dangling-link-v220.pdf');
+      let danglingCreated = false;
+      try {
+        symlinkSync(danglingTarget, danglingLink);
+        danglingCreated = true;
+      } catch {
+        try {
+          if (process.platform === 'win32') {
+            symlinkSync(danglingTarget, danglingLink, 'junction');
+            danglingCreated = true;
+          }
+        } catch {
+          /* symlink/junction unavailable */
+        }
+      }
+      if (danglingCreated) {
+        const symExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://symext15' });
+        attachFakeExtHandler(symExt, 'sym-ext-15');
+        try {
+          symExt.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-sym-15', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+          await sleep(80);
+          const cleanDangling = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${tok15}` },
+            body: { method: 'download.cleanup', params: { filePath: danglingLink } },
+          });
+          assert(cleanDangling.status === 403, 'bridge.mjs download.cleanup 拦截悬空符号链接返回 403', `status=${cleanDangling.status}`);
+        } finally {
+          symExt.sock.destroy();
+          await sleep(50);
+          try { rmSync(danglingLink, { force: true }); } catch {}
+        }
+      }
+    }
+
+    // 15.5 ctl.mjs 回归：--text "" / --body "" / 前置 --agent claim|leases / release --active / batch wait selector+timeoutMs
+    const ctlV220Calls = [];
+    const mockCtlV220 = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url === '/health' || req.url?.startsWith('/health?')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, version: '2.2.0', extensionConnected: true }));
+          return;
+        }
+        if (req.url === '/tabs' || req.url?.startsWith('/tabs?')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, tabs: [{ id: 55, active: true, title: 'CtlTest', url: 'https://ctl.test/' }] }));
+          return;
+        }
+        if (req.url === '/rpc') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          ctlV220Calls.push(body);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { ok: true, tabId: 55, filled: true, leases: [], count: 0, released: [55], matched: true } }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise((r) => mockCtlV220.listen(0, '127.0.0.1', r));
+    const ctlV220Port = mockCtlV220.address().port;
+    const runCtlV220 = (args, stdinStr = null) =>
+      new Promise((resolvePromise, rejectPromise) => {
+        const ch = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...args], {
+          cwd: HERE,
+          env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${ctlV220Port}`, BRIDGE_TOKEN: '' },
+          stdio: [stdinStr != null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+        });
+        let out = '';
+        let err = '';
+        ch.stdout.on('data', (d) => (out += d.toString()));
+        ch.stderr.on('data', (d) => (err += d.toString()));
+        const timer = setTimeout(() => {
+          ch.kill('SIGKILL');
+          rejectPromise(new Error(`ctl v220 超时: ${args.join(' ')}`));
+        }, 6000);
+        ch.on('exit', (code) => {
+          clearTimeout(timer);
+          resolvePromise({ code, out, err });
+        });
+        if (stdinStr != null) {
+          ch.stdin.end(stdinStr);
+        }
+      });
+    try {
+      const rFillEmpty = await runCtlV220(['fill', '55', '#inp', '--text', '']);
+      const rFetchEmpty = await runCtlV220(['fetch', '55', 'https://ctl.test/api', '--method', 'POST', '--body', '']);
+      const rLeadClaim = await runCtlV220(['--agent', 'botA', 'claim', '55']);
+      const rLeadLeases = await runCtlV220(['--agent', 'botA', 'leases']);
+      const rRelActive = await runCtlV220(['release', '--active']);
+      const batchJson = JSON.stringify([{ op: 'wait', tab: 55, selector: '#ready', timeoutMs: 321 }]);
+      const rBatchWait = await runCtlV220(['batch', '--stdin'], batchJson);
+
+      const cFillEmpty = ctlV220Calls.find((c) => c.method === 'dom.fill');
+      const cFetchEmpty = ctlV220Calls.find((c) => c.method === 'page.fetch');
+      const cLeadClaim = ctlV220Calls.find((c) => c.method === 'tab.claim');
+      const cLeadLeases = ctlV220Calls.find((c) => c.method === 'tab.leases');
+      const cRelActive = ctlV220Calls.find((c) => c.method === 'tab.release');
+      const cBatchWait = ctlV220Calls.find((c) => c.method === 'dom.wait');
+      assert(
+        rFillEmpty.code === 0 &&
+          cFillEmpty?.params?.text === '' &&
+          rFetchEmpty.code === 0 &&
+          cFetchEmpty?.params?.body === '' &&
+          rLeadClaim.code === 0 &&
+          (cLeadClaim?.agentId === 'botA' || cLeadClaim?.params?.agentId === 'botA') &&
+          rLeadLeases.code === 0 &&
+          (cLeadLeases?.agentId === 'botA' || cLeadLeases?.params?.agentId === 'botA') &&
+          rRelActive.code === 0 &&
+          cRelActive?.params?.all === false &&
+          cRelActive?.params?.tabId === 55 &&
+          rBatchWait.code === 0 &&
+          cBatchWait?.params?.selector === '#ready' &&
+          cBatchWait?.params?.timeoutMs === 321,
+        'ctl.mjs --text ""/--body ""、前置 --agent claim/leases、release --active 与 batch wait(selector/timeoutMs) 全部回归通过',
+        `codes=${[rFillEmpty.code, rFetchEmpty.code, rLeadClaim.code, rLeadLeases.code, rRelActive.code, rBatchWait.code].join(',')} fill=${JSON.stringify(cFillEmpty?.params)} fetch=${JSON.stringify(cFetchEmpty?.params)} claim=${JSON.stringify(cLeadClaim)} leases=${JSON.stringify(cLeadLeases)} rel=${JSON.stringify(cRelActive?.params)} wait=${JSON.stringify(cBatchWait?.params)}`,
+      );
+    } finally {
+      mockCtlV220.close();
+    }
+
+    // 15.6 wizard.mjs TOML 带引号注释表头幂等替换 & service.mjs Windows 完整参数透传
+    const wizardMod15 = await import('./wizard.mjs');
+    const serviceMod15 = await import('./service.mjs');
+    const existingToml15 = [
+      'model = "o3"',
+      '[mcp_servers."edge-bridge"] # old comment',
+      'command = "old-cmd"',
+      'args = ["old"]',
+      '[mcp_servers."edge-bridge".env]',
+      'BRIDGE_BROWSER = "edge"',
+      '',
+    ].join('\n');
+    const entries15 = wizardMod15.buildServerEntries({ browsers: ['edge'], mode: 'npx' });
+    const mergedToml15 = wizardMod15.mergeTomlMcpServers(existingToml15, entries15);
+    const edgeTblMatches = mergedToml15.match(/^\[mcp_servers\.(?:"edge-bridge"|edge-bridge)\]/gm) || [];
+    const winSvc15 = serviceMod15.getServiceDescriptor({
+      platform: 'win32',
+      wsPort: 9323,
+      httpPort: 9324,
+      preferBrowser: 'chrome',
+      authMode: 'strict',
+    });
+    assert(
+      mergedToml15.includes('model = "o3"') &&
+        !mergedToml15.includes('old-cmd') &&
+        edgeTblMatches.length === 1 &&
+        winSvc15.content.includes('9323') &&
+        winSvc15.content.includes('9324') &&
+        winSvc15.content.includes('chrome') &&
+        winSvc15.content.includes('strict'),
+      'wizard.mjs TOML 带引号/注释表头幂等替换无重复表且 service.mjs Windows 描述符透传完整参数',
+    );
+
+    // 15.7 MV3 扩展 v2.2.0 单元测试（cdp / snapshot / network / tabs / actions / ws-client）
+    {
+      const stateMod15 = await import('../extension/src/state.js');
+      const cdpMod15 = await import('../extension/src/cdp.js');
+      const snapMod15 = await import('../extension/src/snapshot.js');
+      const netMod15 = await import('../extension/src/network.js');
+      const tabsMod15 = await import('../extension/src/tabs.js');
+      const actMod15 = await import('../extension/src/actions.js');
+      const wsMod15 = await import('../extension/src/ws-client.js');
+
+      const prevChrome15 = globalThis.chrome;
+      const cdp15Cmds = [];
+      let cdp15AttachMode = 'ok';
+      let cdp15ProbeOk = true;
+      let cdp15EvtListener = null;
+      let cdp15OnDomainEnable = null;
+      const tab15Listeners = { updated: new Set(), removed: new Set() };
+      const tab15Map = new Map();
+      let exec15Handler = async () => [{ frameId: 0, result: null }];
+
+      globalThis.chrome = {
+        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.0' }) },
+        storage: { local: { get: async () => ({}), set: async () => {} } },
+        tabs: {
+          query: async () => [...tab15Map.values()].map((t) => ({ ...t })),
+          get: async (id) => {
+            const t = tab15Map.get(id);
+            if (!t) throw new Error(`No tab: ${id}`);
+            return { ...t };
+          },
+          update: async (id, patch = {}) => {
+            const t = tab15Map.get(id);
+            if (!t) throw new Error(`No tab: ${id}`);
+            if (t.onUpdate) t.onUpdate(t, patch);
+            return { ...t };
+          },
+          reload: async () => {},
+          onUpdated: { addListener: (fn) => tab15Listeners.updated.add(fn), removeListener: (fn) => tab15Listeners.updated.delete(fn) },
+          onRemoved: { addListener: (fn) => tab15Listeners.removed.add(fn), removeListener: (fn) => tab15Listeners.removed.delete(fn) },
+        },
+        scripting: { executeScript: async (opts) => await exec15Handler(opts) },
+        debugger: {
+          attach: async () => {
+            if (cdp15AttachMode === 'already') {
+              throw new Error('Another debugger is already attached to the tab with id: 301.');
+            }
+          },
+          detach: async () => {},
+          getTargets: async () => [],
+          sendCommand: async ({ tabId }, method, params) => {
+            cdp15Cmds.push({ tabId, method, params });
+            if (method === 'Browser.getVersion') {
+              if (!cdp15ProbeOk) throw new Error('Debugger is not attached to the tab');
+              return { product: 'Chrome/159' };
+            }
+            if (method.endsWith('.enable') && cdp15OnDomainEnable) {
+              cdp15OnDomainEnable(tabId, method);
+            }
+            return {};
+          },
+          onEvent: { addListener: (fn) => { cdp15EvtListener = fn; } },
+          onDetach: { addListener: () => {} },
+        },
+      };
+
+      try {
+        // 15.7a cdp.js：SW 重启自愈 vs DevTools 占用、ensureDomain 代际抛错、mock.add 自动 continue + 大小写去重头
+        stateMod15.clearTabState(301);
+        cdp15AttachMode = 'already';
+        cdp15ProbeOk = true;
+        await cdpMod15.ensureAttached(301);
+        const healed301 = stateMod15.attached.has(301);
+
+        stateMod15.clearTabState(302);
+        cdp15AttachMode = 'already';
+        cdp15ProbeOk = false;
+        let devtoolsErr = null;
+        try {
+          await cdpMod15.ensureAttached(302);
+        } catch (e) {
+          devtoolsErr = e;
+        }
+
+        stateMod15.clearTabState(303);
+        cdp15AttachMode = 'ok';
+        cdp15OnDomainEnable = (tid) => {
+          if (tid === 303) stateMod15.bumpTabGeneration(303);
+        };
+        let genErr = null;
+        try {
+          await cdpMod15.ensureDomain(303, 'Page');
+        } catch (e) {
+          genErr = e;
+        }
+        cdp15OnDomainEnable = null;
+
+        stateMod15.clearTabState(304);
+        cdpMod15.registerDebuggerListeners();
+        cdp15Cmds.length = 0;
+        const mockContRes = await cdpMod15.handleCdpRpc('mock.add', {
+          tabId: 304,
+          urlPattern: '/api/header',
+          requestHeaders: { 'X-Custom': 'v220', Authorization: 'Bearer new' },
+        });
+        cdp15EvtListener(
+          { tabId: 304 },
+          'Fetch.requestPaused',
+          {
+            requestId: 'req-hdr-1',
+            request: {
+              url: 'https://t.local/api/header',
+              method: 'GET',
+              headers: { authorization: 'Bearer old', Accept: 'application/json' },
+            },
+          },
+        );
+        const contHdrCmd = cdp15Cmds.find((c) => c.method === 'Fetch.continueRequest' && c.params.requestId === 'req-hdr-1');
+        const mergedHdrs = contHdrCmd?.params?.headers || [];
+        const authHdrs = mergedHdrs.filter((h) => h.name.toLowerCase() === 'authorization');
+        await cdpMod15.handleCdpRpc('mock.clear', { tabId: 304 });
+        assert(
+          healed301 &&
+            devtoolsErr &&
+            /DevTools|占用/.test(String(devtoolsErr.message)) &&
+            genErr &&
+            /detached during Page\.enable/i.test(String(genErr.message)) &&
+            mockContRes.rule?.action === 'continue' &&
+            authHdrs.length === 1 &&
+            authHdrs[0].value === 'Bearer new' &&
+            mergedHdrs.some((h) => h.name === 'X-Custom' && h.value === 'v220'),
+          'cdp.js ensureAttached 自愈/DevTools 区分、ensureDomain 代际抛错与 mock.add continue 大小写去重合并头全部通过',
+          `action=${mockContRes.rule?.action} hdrs=${JSON.stringify(mergedHdrs)}`,
+        );
+
+        // 15.7b snapshot.js：ShadowRoot 直接子元素 :nth-of-type、非 diff 写 snapshotCache、computeSnapshotDiff 校验 maxItems/includeFrames
+        const prevWin15 = globalThis.window;
+        const prevDoc15 = globalThis.document;
+        const prevLoc15 = globalThis.location;
+        const prevNode15 = globalThis.Node;
+        const prevSr15 = globalThis.ShadowRoot;
+        try {
+          class MiniShadowRoot {
+            constructor(host) {
+              this.nodeType = 11;
+              this.host = host;
+              this.children = [];
+              this.childNodes = this.children;
+            }
+            querySelectorAll(sel) {
+              const all = [];
+              const walk = (nodes) => {
+                for (const c of nodes || []) {
+                  if (matchMini(c, sel)) all.push(c);
+                  walk(c.children);
+                }
+              };
+              walk(this.children);
+              return all;
+            }
+            querySelector(sel) {
+              return this.querySelectorAll(sel)[0] || null;
+            }
+          }
+          function matchMini(el, sel) {
+            for (const part of String(sel || '').split(',').map((s) => s.trim()).filter(Boolean)) {
+              if (part === '*') return true;
+              if (part.startsWith('#') && el.id === part.slice(1)) return true;
+              const m = part.match(/^([a-z0-9_-]+)(?::nth-of-type\((\d+)\))?$/i);
+              if (m && el.tagName === m[1].toUpperCase()) {
+                if (!m[2]) return true;
+                const sibs = (el.parentElement || el.parentNode)?.children?.filter((x) => x.tagName === el.tagName) || [];
+                if (sibs.indexOf(el) + 1 === Number(m[2])) return true;
+              }
+            }
+            return false;
+          }
+          const makeMiniEl = (tag, text, rect, rootNode = null) => {
+            const el = {
+              nodeType: 1,
+              tagName: tag.toUpperCase(),
+              id: '',
+              className: '',
+              textContent: text,
+              innerText: text,
+              children: [],
+              parentElement: null,
+              parentNode: null,
+              shadowRoot: null,
+              get firstElementChild() {
+                return this.children[0] || null;
+              },
+              get lastElementChild() {
+                return this.children[this.children.length - 1] || null;
+              },
+              get previousElementSibling() {
+                const sibs = (this.parentElement || this.parentNode)?.children;
+                if (!sibs) return null;
+                const idx = sibs.indexOf(this);
+                return idx > 0 ? sibs[idx - 1] : null;
+              },
+              getRootNode: () => rootNode || globalThis.document,
+              getAttribute: () => null,
+              hasAttribute: () => false,
+              matches: (s) => matchMini(el, s),
+              getBoundingClientRect: () => ({ ...rect, right: rect.left + rect.width, bottom: rect.top + rect.height }),
+              querySelectorAll: (sel) => {
+                const all = [];
+                const walk = (nodes) => {
+                  for (const c of nodes || []) {
+                    if (matchMini(c, sel)) all.push(c);
+                    walk(c.children);
+                  }
+                };
+                walk(el.children);
+                return all;
+              },
+              querySelector: (sel) => el.querySelectorAll(sel)[0] || null,
+              closest: () => null,
+            };
+            el.childNodes = el.children;
+            return el;
+          };
+          const host = makeMiniEl('div', '', { left: 0, top: 0, width: 300, height: 100 });
+          host.id = 'sr-host';
+          const sr = new MiniShadowRoot(host);
+          host.shadowRoot = sr;
+          const b1 = makeMiniEl('button', 'First', { left: 10, top: 10, width: 60, height: 24 }, sr);
+          const b2 = makeMiniEl('button', 'Second', { left: 80, top: 10, width: 60, height: 24 }, sr);
+          b1.parentNode = sr;
+          b2.parentNode = sr;
+          sr.children.push(b1, b2);
+          const body = makeMiniEl('body', '', { left: 0, top: 0, width: 1280, height: 720 });
+          host.parentElement = body;
+          host.parentNode = body;
+          body.children.push(host);
+          globalThis.Node = { ELEMENT_NODE: 1, DOCUMENT_FRAGMENT_NODE: 11 };
+          globalThis.ShadowRoot = MiniShadowRoot;
+          globalThis.location = { href: 'https://sr.test/' };
+          globalThis.document = {
+            nodeType: 9,
+            title: 'SRTest',
+            body,
+            documentElement: { clientWidth: 1280, clientHeight: 720 },
+            contains: () => true,
+            getElementById: (id) => (id === 'sr-host' ? host : null),
+            querySelectorAll: (sel) => body.querySelectorAll(sel),
+            querySelector: (sel) => body.querySelector(sel),
+          };
+          const srWin = {
+            innerWidth: 1280,
+            innerHeight: 720,
+            devicePixelRatio: 1,
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', overflow: 'visible', overflowX: 'visible', overflowY: 'visible', cursor: 'pointer' }),
+          };
+          srWin.top = srWin;
+          globalThis.window = srWin;
+          const srSnap = snapMod15.pageSnapshotFunc(50, false, '', false, null, null);
+          const srSels = (srSnap.items || []).map((it) => it.selector);
+
+          // 非 diff dom.snapshot 自动回填 snapshotCache，后续 diff:true 立即命中增量
+          stateMod15.snapshotCache.delete(305);
+          tab15Map.set(305, { id: 305, windowId: 1, active: true, url: 'https://cache.test/', status: 'complete', discarded: false, frozen: false });
+          exec15Handler = async () => [
+            {
+              frameId: 0,
+              result: {
+                title: 'CacheTest',
+                url: 'https://cache.test/',
+                viewport: { w: 1280, h: 720 },
+                dpr: 1,
+                totalFound: 1,
+                items: [{ ref: 'e1', tag: 'button', role: 'button', text: 'Go', x: 10, y: 10, w: 50, h: 20, inViewport: true, selector: '#go' }],
+              },
+            },
+          ];
+          await snapMod15.handleSnapshotRpc('dom.snapshot', { tabId: 305, max: 50, diff: false });
+          const cachedAfterFull = stateMod15.snapshotCache.has(305);
+          const snapDiffNext = await snapMod15.handleSnapshotRpc('dom.snapshot', { tabId: 305, max: 50, diff: true });
+          const diffMaxMismatch = snapMod15.computeSnapshotDiff(
+            { url: 'https://c.test', viewportOnly: false, filter: '', locatorKey: '', maxItems: 50, includeFrames: true, items: new Map() },
+            { url: 'https://c.test', viewportOnly: false, filter: '', locatorKey: '', maxItems: 80, includeFrames: true, items: [] },
+          );
+          const diffFramesMismatch = snapMod15.computeSnapshotDiff(
+            { url: 'https://c.test', viewportOnly: false, filter: '', locatorKey: '', maxItems: 50, includeFrames: true, items: new Map() },
+            { url: 'https://c.test', viewportOnly: false, filter: '', locatorKey: '', maxItems: 50, includeFrames: false, items: [] },
+          );
+          assert(
+            srSels.includes('button:nth-of-type(1)') &&
+              srSels.includes('button:nth-of-type(2)') &&
+              cachedAfterFull &&
+              snapDiffNext.diff === true &&
+              snapDiffNext.baseline === false &&
+              snapDiffNext.unchangedCount === 1 &&
+              diffMaxMismatch.baseline === true &&
+              diffFramesMismatch.baseline === true,
+            'snapshot.js ShadowRoot 直接子元素 :nth-of-type、非 diff 回填缓存与 computeSnapshotDiff 校验 maxItems/includeFrames 全部通过',
+            `srSels=${JSON.stringify(srSels)} cached=${cachedAfterFull} diffBase=${snapDiffNext.baseline}`,
+          );
+        } finally {
+          globalThis.window = prevWin15;
+          globalThis.document = prevDoc15;
+          globalThis.location = prevLoc15;
+          globalThis.Node = prevNode15;
+          globalThis.ShadowRoot = prevSr15;
+        }
+
+        // 15.7c network.js：lightStart → 第三方包裹 window.fetch → lightStop → 再次 lightStart 后 XHR 仍可捕获
+        const prevWinNet = globalThis.window;
+        const prevXhrNet = globalThis.XMLHttpRequest;
+        const prevLocNet = globalThis.location;
+        try {
+          class FakeXHR {
+            constructor() {
+              this._listeners = {};
+              this.status = 200;
+              this.responseType = '';
+              this.responseText = '{"xhr":true}';
+            }
+            addEventListener(ev, fn) {
+              (this._listeners[ev] ||= []).push(fn);
+            }
+            getResponseHeader() {
+              return 'application/json';
+            }
+            open(m, u) {
+              this._m = m;
+              this._u = u;
+            }
+            send() {
+              for (const fn of this._listeners.loadend || []) fn();
+            }
+          }
+          const fakeWin = { fetch: async () => ({ status: 200, ok: true, headers: { get: () => 'application/json' }, clone: () => ({ text: async () => '{}' }) }) };
+          globalThis.window = fakeWin;
+          globalThis.XMLHttpRequest = FakeXHR;
+          globalThis.location = { href: 'https://net.test/' };
+          tab15Map.set(306, { id: 306, windowId: 1, active: true, url: 'https://net.test/', status: 'complete', discarded: false, frozen: false });
+          exec15Handler = async ({ func, args }) => [{ frameId: 0, result: func(...(args || [])) }];
+
+          await netMod15.handleLightNetRpc('net.lightStart', { tabId: 306 });
+          // 第三方中间件接管 window.fetch（模拟局部无法卸载 fetch 的场景）
+          const prevWrappedFetch = fakeWin.fetch;
+          fakeWin.fetch = function thirdPartyFetch(...a) {
+            return prevWrappedFetch.apply(this, a);
+          };
+          await netMod15.handleLightNetRpc('net.lightStop', { tabId: 306, clear: true });
+          await netMod15.handleLightNetRpc('net.lightStart', { tabId: 306 });
+          const xhr = new FakeXHR();
+          xhr.open('GET', 'https://net.test/api/after-reinstall');
+          xhr.send();
+          const listRes = await netMod15.handleLightNetRpc('net.lightList', { tabId: 306 });
+          assert(
+            listRes.count === 1 && listRes.items[0]?.kind === 'xhr' && listRes.items[0]?.url.includes('/api/after-reinstall'),
+            'network.js 第三方包裹 fetch 后局部卸载再重启 lightStart，XHR 捕获仍完全恢复',
+          );
+        } finally {
+          globalThis.window = prevWinNet;
+          globalThis.XMLHttpRequest = prevXhrNet;
+          globalThis.location = prevLocNet;
+        }
+
+        // 15.7d tabs.js：#hash 变更不清空 snapshotRefs/snapshotCache，status:loading 清空；ensureTabAwake frozen→discarded 抛 TAB_DISCARDED
+        tabsMod15.registerTabListeners();
+        stateMod15.snapshotRefs.set(307, new Map([['e1', { selector: '#a' }]]));
+        stateMod15.snapshotCache.set(307, { url: 'https://spa.test/app' });
+        for (const fn of tab15Listeners.updated) fn(307, { url: 'https://spa.test/app#sec1' });
+        for (const fn of tab15Listeners.updated) fn(307, { url: 'https://spa.test/app#sec2' });
+        const keptAfterHash = stateMod15.snapshotRefs.has(307) && stateMod15.snapshotCache.has(307);
+        for (const fn of tab15Listeners.updated) fn(307, { status: 'loading' });
+        const clearedOnLoad = !stateMod15.snapshotRefs.has(307) && !stateMod15.snapshotCache.has(307);
+
+        tab15Map.set(308, {
+          id: 308,
+          windowId: 1,
+          active: false,
+          url: 'https://frozen.test/',
+          status: 'complete',
+          frozen: true,
+          discarded: false,
+          onUpdate: (t, patch) => {
+            if (patch.active === true) {
+              t.frozen = false;
+              t.discarded = true;
+            }
+          },
+        });
+        tab15Map.set(309, { id: 309, windowId: 1, active: true, url: 'https://other.test/', status: 'complete', frozen: false, discarded: false });
+        let frozenToDiscardedErr = null;
+        try {
+          await tabsMod15.ensureTabAwake(308, { wake: false, timeoutMs: 2000 });
+        } catch (e) {
+          frozenToDiscardedErr = e;
+        }
+        assert(
+          keptAfterHash &&
+            clearedOnLoad &&
+            frozenToDiscardedErr &&
+            /TAB_DISCARDED/.test(String(frozenToDiscardedErr.message)),
+          'tabs.js 忽略仅 #hash 变更不清空快照缓存、loading 正常清空，且 frozen→discarded 准确抛 TAB_DISCARDED',
+        );
+
+        // 15.7e actions.js：pageSelectFunc 重复 option.value 保持精确 selectedIndex；autoWaitMs: null 用默认 1000ms 而非 0
+        const prevWinAct = globalThis.window;
+        const prevDocAct = globalThis.document;
+        const prevEvAct = globalThis.Event;
+        const prevLocAct = globalThis.location;
+        try {
+          const opts = [
+            { value: 'dup', text: 'First Dup', selected: true },
+            { value: 'dup', text: 'Second Dup', selected: false },
+          ];
+          const fakeSelect = {
+            tagName: 'SELECT',
+            options: opts,
+            _idx: 0,
+            get selectedIndex() {
+              return this._idx;
+            },
+            set selectedIndex(v) {
+              this._idx = v;
+              opts.forEach((o, i) => (o.selected = i === v));
+            },
+            get value() {
+              return opts[this._idx]?.value ?? '';
+            },
+            set value(v) {
+              // 模拟浏览器：设置 select.value 会重置为第一个匹配该 value 的选项（index 0）
+              const first = opts.findIndex((o) => o.value === v);
+              if (first >= 0) this.selectedIndex = first;
+            },
+            dispatchEvent: () => true,
+            getAttribute: () => null,
+          };
+          globalThis.Event = class FakeEvent {
+            constructor(type, init) {
+              this.type = type;
+              this.bubbles = !!init?.bubbles;
+            }
+          };
+          const actWin = { HTMLSelectElement: { prototype: {} }, Event: globalThis.Event };
+          actWin.top = actWin;
+          globalThis.window = actWin;
+          globalThis.location = { href: 'https://act.test/' };
+          globalThis.document = {
+            querySelector: (s) => (s === '#dup-sel' ? fakeSelect : null),
+            querySelectorAll: (s) => (s === '#dup-sel' ? [fakeSelect] : []),
+          };
+          const selOut = actMod15.pageSelectFunc('#dup-sel', null, 'Second Dup', null, null);
+
+          // 验证 autoWaitMs: null 走默认 1000ms（先 0ms 探测未就绪后进入 waitMs=1000 等待，而非被 Number(null)=0 跳过）
+          const observedWaitTimeouts = [];
+          let waitCallCount = 0;
+          tab15Map.set(310, { id: 310, windowId: 1, active: true, url: 'https://act.test/', status: 'complete', frozen: false, discarded: false });
+          exec15Handler = async ({ func, args }) => {
+            if (func?.name === 'pageWaitInteractiveFunc') {
+              waitCallCount++;
+              observedWaitTimeouts.push(args?.[2]);
+              return [{ frameId: 0, result: { ready: waitCallCount >= 2 } }];
+            }
+            if (func?.name === 'pageDomFillFunc') {
+              return [{ frameId: 0, result: { filled: true, via: 'dom', tag: 'input' } }];
+            }
+            return [{ frameId: 0, result: null }];
+          };
+          await actMod15.handleActionRpc('dom.fill', { tabId: 310, selector: '#q', text: 'hi', autoWaitMs: null, allFrames: false });
+          assert(
+            selOut.ok === true &&
+              fakeSelect.selectedIndex === 1 &&
+              selOut.index === 1 &&
+              observedWaitTimeouts.includes(1000),
+            'actions.js pageSelectFunc 重复 option.value 精确保持 selectedIndex 且 autoWaitMs:null 回退默认 1000ms',
+            `selOut=${JSON.stringify(selOut)} idx=${fakeSelect.selectedIndex} waits=${JSON.stringify(observedWaitTimeouts)}`,
+          );
+        } finally {
+          globalThis.window = prevWinAct;
+          globalThis.document = prevDocAct;
+          globalThis.Event = prevEvAct;
+          globalThis.location = prevLocAct;
+        }
+
+        // 15.7f ws-client.js：buildWsConnectUrl 强制覆盖旧 token
+        const replacedWsUrl = wsMod15.buildWsConnectUrl('ws://127.0.0.1:9223/?token=old', 'new');
+        assert(
+          replacedWsUrl === 'ws://127.0.0.1:9223/?token=new',
+          'ws-client.js buildWsConnectUrl 强制覆盖旧 token 参数',
+          replacedWsUrl,
+        );
+      } finally {
+        globalThis.chrome = prevChrome15;
+      }
+    }
   }
 
   if (mainBridge) {

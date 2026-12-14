@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.0.2）
+// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.2.0）
 //
 // 生成标准 ZIP 压缩包（DEFLATE / CRC32）与 SHA256SUMS.txt，可用于 Chrome Web Store /
 // Microsoft Edge Add-ons / GitHub Release，不依赖外部 zip/powershell 工具。
@@ -184,7 +184,12 @@ export function packExtension({
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const _selfPath = fileURLToPath(import.meta.url);
+const _argPath = process.argv[1] ? resolve(process.argv[1]) : '';
+const _isMain =
+  _argPath &&
+  (process.platform === 'win32' ? _argPath.toLowerCase() === _selfPath.toLowerCase() : _argPath === _selfPath);
+if (_isMain) {
   const args = process.argv.slice(2);
   const checkOnly = args.includes('--check');
   const idxOut = args.indexOf('--out');

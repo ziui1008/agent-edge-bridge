@@ -24,7 +24,7 @@ Traditional browser automation (Playwright, Puppeteer, headless Chromium) spawns
 
 **Agent Edge Bridge** connects directly to your **running Microsoft Edge and Google Chrome** via a lightweight native MV3 extension and a pure Node.js (`>=18`) loopback bridge (`127.0.0.1`). Your cookies, SSO sessions, extensions, and tabs stay untouched — and multiple AI agents can work in parallel across separate tabs in the same window.
 
-| Capability | Headless / Playwright | Agent Edge Bridge (`v2.0.2`) |
+| Capability | Headless / Playwright | Agent Edge Bridge (`v2.2.0`) |
 | --- | --- | --- |
 | Uses your real, already-logged-in browser | No (fresh profile / restart required) | **Yes — zero restart, zero re-login** |
 | Avoids Chrome's yellow "debugging this browser" bar | No (always CDP-attached) | **Yes — 90% of read/fill/sniff ops run zero-bar (`chrome.scripting`)** |
@@ -114,7 +114,7 @@ flowchart LR
 - **Multi-Agent Concurrency, Dual-Browser Routing & Tiered Tab Wakeup**
   - **Composite Leases (`${clientId}:${tabId}`)**: `tab.claim` locks a background tab (`autoDiscardable: false`, `409` conflict protection including `tabId="active"` bypass prevention) while distinct tabs execute 100% in parallel.
   - **Tiered Tab Wakeup**: `frozen` tabs auto-wake losslessly without reload; `discarded` tabs fail fast (`<500 ms`, `TAB_DISCARDED`) unless `wake: true` is passed.
-- **Security-First & Hardened Performance (`v2.0.1`–`v2.0.2`)**
+- **Security-First & Hardened Performance (`v2.0.1`–`v2.2.0`)**
   - **Loopback-Only & Dual-Track `/v2/*` Auth**: Auto-generates `~/.agent-edge-bridge/token` (`0600`) with atomic `flag: 'wx'` creation; `/v2/*` enforces Bearer auth and normalized envelopes while keeping full `v1` compatibility (`dual` default, `--strict-auth` full lockdown).
   - **Sub-Millisecond Hot Path**: Word-aligned `Uint32Array` WebSocket XOR unmasking (~12 GB/s, 8 MB frame in `0.62 ms`), in-memory token cache (`0.28 ms/req` on `/v2/health`), 5 s Pong dead-peer failover, O(N) MCP stdio framing, and non-blocking async `ffmpeg` remux.
   - **Built-In AI Agent Skill Playbook**: Ships [skill/edge-browser-control/SKILL.md](./skill/edge-browser-control/SKILL.md) + progressive [references/cli-and-mcp-reference.md](./skill/edge-browser-control/references/cli-and-mcp-reference.md) so AI agents automatically follow L1→L2 escalation, `light_net → fetch`, `diff: true`, and batched `steps[]`.
@@ -210,7 +210,7 @@ agent-edge-bridge/
 - **Snapshot 3.0 增量省 Token**：支持 `diff: true`（仅返回 `added`/`changed`/`removed`，交互后立省 80–95% Token）、语义 `locator`（`role/name/label/text`）、12 层嵌套 Shadow DOM（`>>>` 穿透）、跨域 `iframe` 与虚拟滚动容器提示；`edge_act` 支持 `steps[]` 多步合批与智能自愈降级（富文本编辑器自动切 CDP、遮挡自动回退 DOM 点击）。
 - **接口捷径流、CDP Fetch Mock 与媒体/下载闭环**：先用零黄条 `light_net_*` 探明页面 API，再用 `edge_read(fetch)` 携带 Cookie 毫秒直取；支持 `mock_add` 拦截伪造 JSON/屏蔽埋点；支持静默抓取音频与 HLS `.m3u8`（AES-128 解密 + 异步 `ffmpeg` 无损转封）及受登录态保护的文件下载（严格隔离清理）。
 - **双浏览器确定性路由 & 同窗口多 Agent 并发**：Edge（`edge-bridge`）与 Chrome（`chrome-bridge`）共桥在线零串台；`${clientId}:${tabId}` 复合租约（`409` 越权拦截）+ 同 Tab 串行/跨 Tab 全并发；`frozen` 标签页无损瞬切唤醒、`discarded` 标签页快速失败或按需 `--wake` 重载。
-- **性能与安全双加固（`v2.0.1`–`v2.0.2`）**：4 字节对齐 `Uint32Array` WebSocket 解掩码（~12 GB/s，8 MB 帧仅 `0.62 ms`）、内存令牌缓存（`/v2/health` `0.28 ms/req`）、自动生成 `~/.agent-edge-bridge/token` 保护 `/v2/*` 双轨接口（默认 `dual` 兼容 `v1`，支持 `--strict-auth` 全强制），并内置开箱即用的实战级 AI Agent Skill 手册（[SKILL.md](./skill/edge-browser-control/SKILL.md)）。
+- **性能与安全双加固（`v2.0.1`–`v2.2.0`）**：4 字节对齐 `Uint32Array` WebSocket 解掩码（~12 GB/s，8 MB 帧仅 `0.62 ms`）、内存令牌缓存（`/v2/health` `0.28 ms/req`）、自动生成 `~/.agent-edge-bridge/token` 保护 `/v2/*` 双轨接口（默认 `dual` 兼容 `v1`，支持 `--strict-auth` 全强制），并内置开箱即用的实战级 AI Agent Skill 手册（[SKILL.md](./skill/edge-browser-control/SKILL.md)）。
 
 ### 30 秒快速上手
 

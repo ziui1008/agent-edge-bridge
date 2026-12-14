@@ -1,4 +1,4 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.0.2）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.2.0）
 //
 // 两条通道：
 //   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history，不弹黄条）
@@ -23,7 +23,7 @@ import { ACTION_METHODS, handleActionRpc } from './src/actions.js';
 import { MEDIA_METHODS, registerMediaListeners, handleMediaRpc } from './src/media.js';
 import { LIGHT_NET_METHODS, handleLightNetRpc } from './src/network.js';
 
-export const VERSION = STATE_VERSION || '2.0.2';
+export const VERSION = STATE_VERSION || '2.2.0';
 
 async function handle(msg) {
   const { method } = msg;

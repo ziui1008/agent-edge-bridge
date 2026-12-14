@@ -54,19 +54,20 @@ export async function ensureAttached(tabId) {
       attached.add(tabId);
     } catch (e) {
       const msg = String((e && e.message) || e);
-      if (/another debugger is already attached/i.test(msg)) {
-        throw new Error(`Tab ${tabId} 已被其他调试器占用（例如已打开 DevTools），请先关闭 DevTools 后重试`);
-      }
       if (/already attached/i.test(msg)) {
         try {
-          const targets = await chrome.debugger.getTargets();
-          const owned = targets.some((t) => t && t.tabId === tabId && t.attached);
-          if (owned && getTabGeneration(tabId) === gen) {
-            attached.add(tabId);
-            return;
+          // Chromium 无论 DevTools 占用还是本扩展 SW 休眠重启后重附都会抛 "Another debugger is already attached"，
+          // 用轻量只读探针确认当前扩展是否真正持有该调试会话
+          await chrome.debugger.sendCommand({ tabId }, 'Browser.getVersion', {});
+          if (getTabGeneration(tabId) !== gen) {
+            throw new Error(`Tab ${tabId} debugger detached during attach`);
           }
-        } catch {
-          /* fall through */
+          attached.add(tabId);
+          return;
+        } catch (probeErr) {
+          const pMsg = String((probeErr && probeErr.message) || probeErr);
+          if (/detached during attach/i.test(pMsg)) throw probeErr;
+          throw new Error(`Tab ${tabId} 已被其他调试器占用（例如已打开 DevTools），请先关闭 DevTools 后重试`);
         }
       }
       throw e;
@@ -109,8 +110,18 @@ export async function ensureDomain(tabId, domain, enableParams = {}, { forceReen
     try {
       let cur = enabledDomains.get(tabId);
       if (!forceReenable && cur && cur.has(domain)) return;
-      await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`, enableParams);
-      if (getTabGeneration(tabId) !== gen) return;
+      try {
+        await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`, enableParams);
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        if (/not attached|detached|target closed/i.test(msg)) {
+          clearTabState(tabId, { keepRefs: true });
+        }
+        throw e;
+      }
+      if (getTabGeneration(tabId) !== gen) {
+        throw new Error(`Tab ${tabId} debugger detached during ${domain}.enable`);
+      }
       cur = enabledDomains.get(tabId);
       if (!cur) {
         cur = new Set();
@@ -295,8 +306,14 @@ export function registerDebuggerListeners() {
                 })
                 .catch(fallbackContinue);
             } else if (matched.action === 'continue') {
-              const merged = { ...(params.request?.headers || {}), ...(matched.requestHeaders || {}) };
-              const headers = Object.entries(merged).map(([name, value]) => ({ name, value: String(value) }));
+              const headerMap = new Map();
+              for (const [name, value] of Object.entries(params.request?.headers || {})) {
+                headerMap.set(name.toLowerCase(), { name, value: String(value) });
+              }
+              for (const [name, value] of Object.entries(matched.requestHeaders || {})) {
+                headerMap.set(name.toLowerCase(), { name, value: String(value) });
+              }
+              const headers = [...headerMap.values()];
               chrome.debugger
                 .sendCommand({ tabId }, 'Fetch.continueRequest', {
                   requestId,
@@ -495,8 +512,10 @@ export async function handleCdpRpc(method, params) {
 
       let action = String(params.mockAction || params.action || '').trim().toLowerCase();
       if (!action || !['fulfill', 'fail', 'continue'].includes(action)) {
+        const hasRespHeaders = params.headers && typeof params.headers === 'object' && Object.keys(params.headers).length > 0;
+        const hasContinueMods = !!(params.requestHeaders || params.overrideUrl || params.overrideMethod);
         if (params.block === true || params.errorReason) action = 'fail';
-        else if (params.requestHeaders && params.body === undefined && params.json === undefined && params.status === undefined) {
+        else if (hasContinueMods && params.body === undefined && params.json === undefined && params.status === undefined && !hasRespHeaders) {
           action = 'continue';
         } else {
           action = 'fulfill';

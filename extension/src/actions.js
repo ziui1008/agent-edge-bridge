@@ -2,7 +2,7 @@
 
 import { shotState } from './state.js';
 import { sleep, execLight, execLightFrame, execLightFrames } from './utils.js';
-import { cdp, ensureDomain } from './cdp.js';
+import { cdp, ensureAttached, ensureDomain } from './cdp.js';
 import { withWindowFocusLock, ensureTabAwake } from './tabs.js';
 import { pageGetIframeOffsetFunc, pageLocateFunc, waitForInteractive } from './snapshot.js';
 
@@ -189,7 +189,8 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 220, 
       return null;
     });
 
-    const drainRef = Promise.allSettled([p1, p2]).finally(() => {
+    const prevDrain = st.pendingDrain;
+    const drainRef = Promise.allSettled([prevDrain, p1, p2].filter(Boolean)).finally(() => {
       const cur = shotState.get(tabId);
       if (cur && cur.pendingDrain === drainRef) cur.pendingDrain = null;
     });
@@ -226,7 +227,8 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 220, 
   } finally {
     if (raceTimer) clearTimeout(raceTimer);
     if (!drainAssigned && !p1Settled) {
-      const drainRef = Promise.allSettled([p1]).finally(() => {
+      const prevDrain = st.pendingDrain;
+      const drainRef = Promise.allSettled([prevDrain, p1].filter(Boolean)).finally(() => {
         const cur = shotState.get(tabId);
         if (cur && cur.pendingDrain === drainRef) cur.pendingDrain = null;
       });
@@ -463,6 +465,10 @@ export function pageSelectFunc(target, value, label, index, locator) {
   const desc = win.HTMLSelectElement && Object.getOwnPropertyDescriptor(win.HTMLSelectElement.prototype, 'value');
   if (desc && desc.set) desc.set.call(sel, nextValue);
   else sel.value = nextValue;
+  // 若存在重复 value 的 <option>，setter 会回弹到第一个同值项，需二次恢复精确索引
+  if (sel.selectedIndex !== targetIdx) {
+    sel.selectedIndex = targetIdx;
+  }
   if (sel._valueTracker && typeof sel._valueTracker.setValue === 'function') {
     sel._valueTracker.setValue(prevValue === nextValue && nextValue !== '' ? '' : prevValue);
   }
@@ -1073,7 +1079,23 @@ export function pageCheckOcclusionFunc(px, py, target, locator) {
       const sb = String(b || '').replace(/\s+/g, ' ').trim().toLowerCase();
       return exact ? sa === sb : sa.includes(sb);
     };
-    const candSel = 'a[href],button,input,textarea,select,[role],[onclick],[tabindex]';
+    const isElVisible = (el) => {
+      try {
+        const w = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < 1 || r.height < 1) return false;
+        const cs = w.getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+        if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        return true;
+      } catch {
+        return true;
+      }
+    };
+    const isTextOnly = loc.text != null && loc.text !== '' && !loc.role && !loc.label;
+    const candSel = isTextOnly
+      ? 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable],label,summary,span,div,h1,h2,h3,h4,li'
+      : 'a[href],button,input,textarea,select,[role],[onclick],[tabindex],[contenteditable]';
     const matches = [];
     const vis = new Set();
     function scan(root, depth) {
@@ -1082,10 +1104,15 @@ export function pageCheckOcclusionFunc(px, py, target, locator) {
       const list = root.querySelectorAll ? root.querySelectorAll(candSel) : [];
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
+        if (!isElVisible(el)) continue;
         if (loc.role != null && loc.role !== '' && getImplicitRole(el) !== String(loc.role).trim().toLowerCase()) continue;
         const lbl = getAssociatedLabel(el, root);
         if (loc.label != null && loc.label !== '' && (!lbl || !normCmp(lbl, loc.label))) continue;
-        const txt = String(el.textContent || el.value || '').replace(/\s+/g, ' ').trim();
+        const txt = String(
+          el.textContent || el.value || (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '',
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
         const accName = lbl || txt;
         if (loc.name != null && loc.name !== '' && (!accName || !normCmp(accName, loc.name))) continue;
         if (loc.text != null && loc.text !== '' && (!txt || !normCmp(txt, loc.text))) continue;
@@ -1612,7 +1639,7 @@ export async function handleActionRpc(method, params) {
       await ensureTabAwake(params.tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
       const text = String(params.text ?? '');
       const clear = params.clear !== false;
-      const autoWaitMs = params.autoWaitMs !== undefined ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+      const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
       const target =
         params.shadowPath && params.shadowPath.length && params.selector
           ? { selector: params.selector, shadowPath: params.shadowPath }
@@ -1647,7 +1674,8 @@ export async function handleActionRpc(method, params) {
             cy += off.offY;
           }
         }
-        const doCdpFill = async () => {
+        const doCdpFill = async (_switched, abortState) => {
+          if (abortState?.aborted) throw new Error('dom.fill CDP 焦点锁已超时中止');
           await cdp(params.tabId, 'Input.dispatchMouseEvent', {
             type: 'mousePressed',
             x: Math.round(cx),
@@ -1664,6 +1692,7 @@ export async function handleActionRpc(method, params) {
             clickCount: 1,
             buttons: 0,
           });
+          if (abortState?.aborted) throw new Error('dom.fill CDP 焦点锁已超时中止');
           if (clear !== false) {
             await cdp(params.tabId, 'Input.dispatchKeyEvent', {
               type: 'keyDown',
@@ -1734,7 +1763,7 @@ export async function handleActionRpc(method, params) {
 
     case 'dom.select': {
       await ensureTabAwake(params.tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
-      const autoWaitMs = params.autoWaitMs !== undefined ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+      const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
       const target =
         params.shadowPath && params.shadowPath.length && params.selector
           ? { selector: params.selector, shadowPath: params.shadowPath }
@@ -1768,7 +1797,7 @@ export async function handleActionRpc(method, params) {
     case 'dom.click': {
       if (!params.selector && !params.locator) throw new Error('dom.click 需要 selector 或 locator');
       await ensureTabAwake(params.tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
-      const autoWaitMs = params.autoWaitMs !== undefined ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+      const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
       const target =
         params.shadowPath && params.shadowPath.length && params.selector
           ? { selector: params.selector, shadowPath: params.shadowPath }
@@ -1815,7 +1844,8 @@ export async function handleActionRpc(method, params) {
       if (params.autoFocus === 'force') {
         return await withWindowFocusLock(
           params.tabId,
-          async (switched) => {
+          async (switched, abortState) => {
+            if (abortState?.aborted) throw new Error('screenshot 焦点锁已超时中止');
             const r = await captureWithPrimer(params.tabId, captureParams, { primerMs, timeoutMs: 12000 });
             return { data: r.data, format, switchedFocus: switched };
           },
@@ -1833,7 +1863,8 @@ export async function handleActionRpc(method, params) {
         if (/target closed|no tab/i.test(String((e && e.message) || e))) throw e;
         return await withWindowFocusLock(
           params.tabId,
-          async (switched) => {
+          async (switched, abortState) => {
+            if (abortState?.aborted) throw new Error('screenshot 焦点锁已超时中止');
             const r = await captureWithPrimer(params.tabId, captureParams, { primerMs, timeoutMs: 12000 });
             return { data: r.data, format, switchedFocus: switched };
           },
@@ -1845,7 +1876,8 @@ export async function handleActionRpc(method, params) {
     case 'hover': {
       const px = Math.round(params.x);
       const py = Math.round(params.y);
-      const doHover = async () => {
+      const doHover = async (_switched, abortState) => {
+        if (abortState?.aborted) throw new Error('hover 焦点锁已超时中止');
         await cdp(params.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
         return { hovered: true, x: px, y: py };
       };
@@ -1893,7 +1925,7 @@ export async function handleActionRpc(method, params) {
       let resolvedFrameOffset = frameOffset;
 
       if ((px == null || py == null) && (selector || locator)) {
-        const autoWaitMs = params.autoWaitMs !== undefined ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+        const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
         if (autoWaitMs > 0) {
           await waitForInteractive(tabId, {
             selector,
@@ -1924,12 +1956,17 @@ export async function handleActionRpc(method, params) {
       }
 
       const downButtons = button === 'left' ? 1 : button === 'right' ? 2 : 4;
-      const runRawCdp = async (cdpState = null) => {
-        if (cdpState && cdpState.aborted) throw new Error('CDP click aborted');
+      const runRawCdp = async (cdpState = null, focusAbort = null) => {
+        if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
+        // 先完成 debugger 附着再检查中断标志，避免超时后滞后附着补发第二次点击
+        await ensureAttached(tabId);
+        if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
         if (hover) {
           await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
         }
-        if (cdpState && cdpState.aborted) throw new Error('CDP click aborted');
+        if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
+        // 发送 mousePressed 前置位 pressed=true，杜绝超时后 catch 分支并发触发 DOM 二次点击
+        if (cdpState) cdpState.pressed = true;
         await cdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mousePressed',
           x: px,
@@ -1938,8 +1975,11 @@ export async function handleActionRpc(method, params) {
           clickCount,
           buttons: downButtons,
         });
-        if (cdpState) cdpState.pressed = true;
         if (holdMs > 0) await sleep(holdMs);
+        if (cdpState) {
+          if (cdpState.released) return { clicked: true, via: 'cdp', x: px, y: py, hovered: hover };
+          cdpState.released = true;
+        }
         await cdp(tabId, 'Input.dispatchMouseEvent', {
           type: 'mouseReleased',
           x: px,
@@ -1948,7 +1988,6 @@ export async function handleActionRpc(method, params) {
           clickCount,
           buttons: 0,
         });
-        if (cdpState) cdpState.released = true;
         return { clicked: true, via: 'cdp', x: px, y: py, hovered: hover };
       };
 
@@ -2025,10 +2064,12 @@ export async function handleActionRpc(method, params) {
         return null;
       };
 
-      const runCdpWithPolicy = async () => {
+      const runCdpWithPolicy = async (_switched = false, focusAbort = null) => {
+        if (focusAbort?.aborted) throw new Error('CDP click 焦点锁已超时中止');
         const canFallback = mode === 'auto' && button === 'left' && clickCount === 1 && !hover;
         if (canFallback && (selector || shadowPath || locator)) {
           const occ = await checkOcclusion();
+          if (focusAbort?.aborted) throw new Error('CDP click 焦点锁已超时中止');
           if (occ && occ.checked && occ.occluded) {
             const fb = await tryDomFallback('cdp_occluded');
             if (fb) return fb;
@@ -2036,7 +2077,7 @@ export async function handleActionRpc(method, params) {
         }
 
         if (!canFallback) {
-          return await runRawCdp();
+          return await runRawCdp(null, focusAbort);
         }
 
         const boundMs = Math.max(200, Number(cdpTimeoutMs) || 2500);
@@ -2045,7 +2086,7 @@ export async function handleActionRpc(method, params) {
         const cdpState = { pressed: false, released: false, aborted: false };
         try {
           return await Promise.race([
-            runRawCdp(cdpState),
+            runRawCdp(cdpState, focusAbort),
             new Promise((_, reject) => {
               timer = setTimeout(() => {
                 timedOut = true;
@@ -2055,9 +2096,10 @@ export async function handleActionRpc(method, params) {
             }),
           ]);
         } catch (err) {
-          // 若 mousePressed 已发出：补发 mouseReleased 防粘滞，且不重复触发 DOM 二次点击避免双提交
+          // 若 mousePressed 已发出：以 released 标志互斥补发一次 mouseReleased，且绝不触发 DOM 二次点击
           if (cdpState.pressed) {
             if (!cdpState.released) {
+              cdpState.released = true;
               cdp(tabId, 'Input.dispatchMouseEvent', {
                 type: 'mouseReleased',
                 x: px,
@@ -2069,6 +2111,7 @@ export async function handleActionRpc(method, params) {
             }
             throw err;
           }
+          if (focusAbort?.aborted) throw err;
           const fb = await tryDomFallback(timedOut ? 'cdp_timeout' : 'cdp_error');
           if (fb) return fb;
           throw err;
@@ -2157,14 +2200,24 @@ export async function handleActionRpc(method, params) {
       const n = Math.max(2, Math.min(40, Number(steps) || 10));
       const stepDelay = Math.max(5, Math.round((Number(durationMs) || 240) / n));
 
-      const doDrag = async () => {
+      const doDrag = async (_switched, abortState) => {
+        if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
         await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, buttons: 0 });
+        if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
         await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button: 'left', clickCount: 1, buttons: 1 });
+        let lastX = sx;
+        let lastY = sy;
         for (let i = 1; i <= n; i++) {
+          if (abortState?.aborted) {
+            await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', clickCount: 1, buttons: 0 }).catch(() => {});
+            throw new Error('drag 焦点锁已超时中止');
+          }
           const t = i / n;
           const cx = Math.round(sx + (ex - sx) * t);
           const cy = Math.round(sy + (ey - sy) * t);
           await sleep(stepDelay);
+          lastX = cx;
+          lastY = cy;
           await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'left', buttons: 1 });
         }
         await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', clickCount: 1, buttons: 0 });
@@ -2225,7 +2278,14 @@ export async function handleActionRpc(method, params) {
 
       if (mode === 'dom' || selector) {
         await ensureTabAwake(params.tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
-        const r = await execLight(params.tabId, pageScrollFunc, [deltaX, deltaY, target], 'MAIN');
+        const r = selector
+          ? await execLightFrames(params.tabId, pageScrollFunc, [deltaX, deltaY, target], {
+              world: 'MAIN',
+              frameId: params.frameId ?? null,
+              allFrames: params.allFrames !== false,
+              matchPredicate: (res) => !!(res && res.scrolled !== false),
+            })
+          : await execLight(params.tabId, pageScrollFunc, [deltaX, deltaY, null], 'MAIN');
         if (r && r.scrolled === false) throw new Error(r.error || 'scroll 失败');
         return r || { scrolled: true, via: 'dom', deltaX, deltaY };
       }

@@ -70,9 +70,9 @@ try {
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
   assert(
     init.result?.serverInfo?.name === 'edge-bridge' &&
-      init.result?.serverInfo?.version === '2.0.2' &&
+      init.result?.serverInfo?.version === '2.2.0' &&
       /^2\./.test(init.result?.serverInfo?.version || ''),
-    'initialize 返回 edge-bridge v2.0.2',
+    'initialize 返回 edge-bridge v2.2.0',
     init.result?.serverInfo?.version || '',
   );
   notify('notifications/initialized', {});
@@ -155,7 +155,7 @@ try {
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
   if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.0.2）`);
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.2.0）`);
   } else {
     let snap = {};
     try {
@@ -235,12 +235,30 @@ try {
   );
 
   const claimRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'claim', tab: 'active', label: 'mcp-selftest' } });
-  const claim = JSON.parse(claimRes.result?.content?.[0]?.text || '{}');
+  const claimText = claimRes.result?.content?.[0]?.text || '{}';
+  let claim = {};
+  try {
+    claim = JSON.parse(claimText);
+  } catch {
+    /* non-JSON error text handled below */
+  }
   const leasesRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'leases' } });
-  const leases = JSON.parse(leasesRes.result?.content?.[0]?.text || '{}');
+  const leasesText = leasesRes.result?.content?.[0]?.text || '{}';
+  let leases = {};
+  try {
+    leases = JSON.parse(leasesText);
+  } catch {
+    /* non-JSON error text handled below */
+  }
   const relRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'release' } });
-  const rel = JSON.parse(relRes.result?.content?.[0]?.text || '{}');
-  assert(!claimRes.result?.isError && claim.claimed && leases.count >= 1 && !relRes.result?.isError && rel.count >= 1, 'edge_tabs claim/leases/release 闭环正常');
+  const relText = relRes.result?.content?.[0]?.text || '{}';
+  let rel = {};
+  try {
+    rel = JSON.parse(relText);
+  } catch {
+    /* non-JSON error text handled below */
+  }
+  assert(!claimRes.result?.isError && claim.claimed && leases.count >= 1 && !relRes.result?.isError && rel.count >= 1, 'edge_tabs claim/leases/release 闭环正常', claimRes.result?.isError ? claimText : '');
 
   child.stdin.end();
   const exitCode = await new Promise((resolve, reject) => {

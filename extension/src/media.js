@@ -605,6 +605,8 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
     let mediaSeq = 0;
     let currentKey = null;
     let initMapUrl = null;
+    let nextByteRange = null;
+    let lastByteRangeEnd = 0;
     const segments = [];
 
     for (let i = 0; i < lines.length; i++) {
@@ -624,12 +626,24 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
       } else if (line.startsWith('#EXT-X-MAP:')) {
         const attrs = parseAttrs(line);
         if (attrs.URI) initMapUrl = resolveRel(attrs.URI, cur.finalUrl);
+      } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        const rawRange = line.slice('#EXT-X-BYTERANGE:'.length).trim();
+        const [lenStr, offStr] = rawRange.split('@');
+        const len = Number(lenStr);
+        const start = offStr != null && offStr !== '' ? Number(offStr) : lastByteRangeEnd;
+        if (Number.isFinite(len) && len > 0 && Number.isFinite(start) && start >= 0) {
+          const end = start + len - 1;
+          nextByteRange = `bytes=${start}-${end}`;
+          lastByteRangeEnd = end + 1;
+        }
       } else if (!line.startsWith('#')) {
         segments.push({
           url: resolveRel(line, cur.finalUrl),
           seq: mediaSeq + segments.length,
           key: currentKey ? { ...currentKey } : null,
+          byteRange: nextByteRange,
         });
+        nextByteRange = null;
         if (segments.length >= maxSegments) break;
       }
     }
@@ -638,10 +652,15 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
       return { ok: false, error: 'm3u8 播放列表中未解析到任何分片' };
     }
 
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const hlsTimeoutMs = Math.max(5000, Number(opts && opts.timeoutMs) || 60000);
+    const hlsTimer = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, hlsTimeoutMs) : null;
+    let aborted = false;
+
     const cryptoKeyCache = new Map();
     async function getCryptoKey(uri) {
       if (cryptoKeyCache.has(uri)) return cryptoKeyCache.get(uri);
-      const r = await fetch(uri, { credentials: 'include' });
+      const r = await fetch(uri, { credentials: 'include', ...(ac ? { signal: ac.signal } : {}) });
       if (!r.ok) throw new Error(`HTTP ${r.status} fetching HLS key`);
       const keyBytes = await r.arrayBuffer();
       const imported = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-CBC' }, false, ['decrypt']);
@@ -651,37 +670,61 @@ export async function pageHlsAssembleDownloadFunc(m3u8Url, token, opts) {
 
     const parts = new Array(segments.length);
     let initBuf = null;
-    if (initMapUrl) {
-      const rInit = await fetch(initMapUrl, { credentials: 'include' });
-      if (rInit.ok) initBuf = new Uint8Array(await rInit.arrayBuffer());
-    }
-
-    let cursor = 0;
     let encrypted = false;
-    let totalBytes = initBuf ? initBuf.byteLength : 0;
-    async function worker() {
-      while (cursor < segments.length) {
-        const idx = cursor++;
-        const seg = segments[idx];
-        const r = await fetch(seg.url, { credentials: 'include' });
-        if (!r.ok) throw new Error(`HTTP ${r.status} fetching segment #${idx}`);
-        let buf = await r.arrayBuffer();
-        if (seg.key && seg.key.method === 'AES-128') {
-          encrypted = true;
-          const ck = await getCryptoKey(seg.key.uri);
-          const iv = seg.key.ivHex ? hexToBytes(seg.key.ivHex) : seqToIv(seg.seq);
-          buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf);
-        }
-        totalBytes += buf.byteLength;
-        if (totalBytes > maxTotalBytes) {
-          throw new Error(`HLS 拼装体积超过安全上限 (${Math.round(maxTotalBytes / (1024 * 1024))}MB)，已中止以防页面 OOM`);
-        }
-        parts[idx] = new Uint8Array(buf);
+    try {
+      if (initMapUrl) {
+        const rInit = await fetch(initMapUrl, { credentials: 'include', ...(ac ? { signal: ac.signal } : {}) });
+        if (!rInit.ok) throw new Error(`HTTP ${rInit.status} fetching HLS init map`);
+        initBuf = new Uint8Array(await rInit.arrayBuffer());
       }
+
+      let cursor = 0;
+      let totalBytes = initBuf ? initBuf.byteLength : 0;
+      async function worker() {
+        while (!aborted && cursor < segments.length) {
+          const idx = cursor++;
+          const seg = segments[idx];
+          try {
+            const headers = seg.byteRange ? { Range: seg.byteRange } : undefined;
+            const r = await fetch(seg.url, {
+              credentials: 'include',
+              ...(headers ? { headers } : {}),
+              ...(ac ? { signal: ac.signal } : {}),
+            });
+            if (aborted) return;
+            if (!r.ok) throw new Error(`HTTP ${r.status} fetching segment #${idx}`);
+            let buf = await r.arrayBuffer();
+            if (aborted) return;
+            if (seg.key && seg.key.method === 'AES-128') {
+              encrypted = true;
+              const ck = await getCryptoKey(seg.key.uri);
+              const iv = seg.key.ivHex ? hexToBytes(seg.key.ivHex) : seqToIv(seg.seq);
+              buf = await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, ck, buf);
+            }
+            totalBytes += buf.byteLength;
+            if (totalBytes > maxTotalBytes) {
+              throw new Error(`HLS 拼装体积超过安全上限 (${Math.round(maxTotalBytes / (1024 * 1024))}MB)，已中止以防页面 OOM`);
+            }
+            parts[idx] = new Uint8Array(buf);
+          } catch (workerErr) {
+            aborted = true;
+            if (ac) {
+              try {
+                ac.abort();
+              } catch {
+                /* ignore */
+              }
+            }
+            throw workerErr;
+          }
+        }
+      }
+      const workers = [];
+      for (let w = 0; w < Math.min(concurrency, segments.length); w++) workers.push(worker());
+      await Promise.all(workers);
+    } finally {
+      if (hlsTimer) clearTimeout(hlsTimer);
     }
-    const workers = [];
-    for (let w = 0; w < Math.min(concurrency, segments.length); w++) workers.push(worker());
-    await Promise.all(workers);
 
     const allParts = initBuf ? [initBuf, ...parts] : parts;
     const firstUrl = segments[0].url;
@@ -909,16 +952,19 @@ async function downloadViaHlsAssembly(tabId, candidate, filenameHint, timeoutMs,
   const initialTarget = buildTargetAudioFilename(filenameHint, 'video/mp2t', candidate.url, 'ts');
 
   let resolveDownloadId;
+  let rejectDownloadId;
+  let dlStartTimer = null;
   const downloadIdPromise = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pendingAudioRenames.delete(token);
-      reject(new Error(`等待 HLS 分片拼装下载开始超时 (${timeoutMs}ms)`));
-    }, timeoutMs);
     resolveDownloadId = (id) => {
-      clearTimeout(timer);
+      if (dlStartTimer) {
+        clearTimeout(dlStartTimer);
+        dlStartTimer = null;
+      }
       resolve(id);
     };
+    rejectDownloadId = reject;
   });
+  downloadIdPromise.catch(() => {});
 
   const renameEntry = { targetFilename: initialTarget, resolveDownloadId };
   pendingAudioRenames.set(token, renameEntry);
@@ -927,7 +973,7 @@ async function downloadViaHlsAssembly(tabId, candidate, filenameHint, timeoutMs,
       target: { tabId, frameIds: [candidate.frameId ?? 0] },
       world: 'MAIN',
       func: pageHlsAssembleDownloadFunc,
-      args: [candidate.url, token, { maxSegments: params.maxSegments || 300, concurrency: params.concurrency || 4 }],
+      args: [candidate.url, token, { maxSegments: params.maxSegments || 300, concurrency: params.concurrency || 4, timeoutMs }],
     });
     const r = res && res[0] ? res[0].result : null;
     if (!r || !r.ok) {
@@ -936,6 +982,10 @@ async function downloadViaHlsAssembly(tabId, candidate, filenameHint, timeoutMs,
     if (r.ext) {
       renameEntry.targetFilename = buildTargetAudioFilename(filenameHint, r.mime, candidate.url, r.ext);
     }
+    dlStartTimer = setTimeout(() => {
+      pendingAudioRenames.delete(token);
+      rejectDownloadId(new Error(`等待 HLS 分片拼装下载开始超时 (${timeoutMs}ms)`));
+    }, Math.min(timeoutMs, 15000));
     const downloadId = await downloadIdPromise;
     const item = await waitForDownloadCompletion(downloadId, timeoutMs);
     return {
@@ -948,6 +998,7 @@ async function downloadViaHlsAssembly(tabId, candidate, filenameHint, timeoutMs,
       targetFilename: renameEntry.targetFilename,
     };
   } finally {
+    if (dlStartTimer) clearTimeout(dlStartTimer);
     pendingAudioRenames.delete(token);
     chrome.scripting
       .executeScript({
@@ -1289,16 +1340,19 @@ export async function startGeneralDownload(params) {
     const extMatch = targetFilename.match(/\.([a-z0-9]{1,8})$/i);
     const extHint = extMatch ? extMatch[1].toLowerCase() : 'bin';
     let resolveDownloadId;
+    let rejectDownloadId;
+    let dlTimer = null;
     const dlIdPromise = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pendingDownloadRenames.delete(token);
-        reject(new Error(`等待帧内回退下载开始超时 (${timeoutMs}ms)`));
-      }, timeoutMs);
       resolveDownloadId = (id) => {
-        clearTimeout(timer);
+        if (dlTimer) {
+          clearTimeout(dlTimer);
+          dlTimer = null;
+        }
         resolve(id);
       };
+      rejectDownloadId = reject;
     });
+    dlIdPromise.catch(() => {});
     pendingDownloadRenames.set(token, { targetFilename, subdir: 'agent_edge_downloads', resolveDownloadId });
     try {
       const res = await chrome.scripting.executeScript({
@@ -1311,9 +1365,14 @@ export async function startGeneralDownload(params) {
       if (!r || !r.ok) throw new Error((r && r.error) || '帧内回退下载失败');
       fallbackSize = r.size || 0;
       resolvedMime = r.mime || '';
+      dlTimer = setTimeout(() => {
+        pendingDownloadRenames.delete(token);
+        rejectDownloadId(new Error(`等待帧内回退下载开始超时 (${timeoutMs}ms)`));
+      }, Math.min(timeoutMs, 15000));
       const dlId = await dlIdPromise;
       item = await waitForDownloadCompletion(dlId, timeoutMs);
     } finally {
+      if (dlTimer) clearTimeout(dlTimer);
       pendingDownloadRenames.delete(token);
       chrome.scripting
         .executeScript({

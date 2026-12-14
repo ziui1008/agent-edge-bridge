@@ -41,7 +41,11 @@ export async function execLightFrame(tabId, frameId, func, args, world = 'ISOLAT
   return res && res[0] ? res[0].result : null;
 }
 
-export async function execLightFrames(tabId, func, args, { world = 'MAIN', frameId = null, allFrames = true, singlePass = false } = {}) {
+export async function execLightFrames(tabId, func, args, { world = 'MAIN', frameId = null, allFrames = true, singlePass = false, matchPredicate = null } = {}) {
+  const isHit =
+    typeof matchPredicate === 'function'
+      ? matchPredicate
+      : (r) => r && r.found !== false && r.notFound !== true;
   if (frameId != null) {
     const fid = Number(frameId);
     const res = await chrome.scripting.executeScript({
@@ -51,7 +55,7 @@ export async function execLightFrames(tabId, func, args, { world = 'MAIN', frame
       args,
     });
     const out = res && res[0] ? res[0].result : null;
-    if (out && fid !== 0 && out.found !== false && out.notFound !== true) {
+    if (out && fid !== 0 && isHit(out)) {
       return { ...out, frameId: fid, inFrame: true };
     }
     return out;
@@ -71,13 +75,13 @@ export async function execLightFrames(tabId, func, args, { world = 'MAIN', frame
       if (!entry || !entry.result) continue;
       if (entry.frameId === 0) {
         mainRes = entry.result;
-        if (mainRes.found !== false && mainRes.notFound !== true) return mainRes;
+        if (isHit(mainRes)) return mainRes;
       }
     }
     for (const entry of allRes) {
       if (!entry || entry.frameId === 0 || !entry.result) continue;
       const r = entry.result;
-      if (r.found !== false && r.notFound !== true) {
+      if (isHit(r)) {
         return { ...r, frameId: entry.frameId, inFrame: true };
       }
     }
@@ -85,7 +89,7 @@ export async function execLightFrames(tabId, func, args, { world = 'MAIN', frame
   }
 
   const mainRes = await execLight(tabId, func, args, world);
-  if (mainRes && mainRes.found !== false && mainRes.notFound !== true) {
+  if (isHit(mainRes)) {
     return mainRes;
   }
   if (allFrames === false) return mainRes;
@@ -101,7 +105,7 @@ export async function execLightFrames(tabId, func, args, { world = 'MAIN', frame
   for (const entry of allRes) {
     if (!entry || entry.frameId === 0 || !entry.result) continue;
     const r = entry.result;
-    if (r.found !== false && r.notFound !== true) {
+    if (isHit(r)) {
       return { ...r, frameId: entry.frameId, inFrame: true };
     }
   }

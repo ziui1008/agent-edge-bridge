@@ -21,7 +21,9 @@ function pageLightNetInstallFunc(opts) {
   if (!st) {
     st = {
       enabled: false,
-      installed: false,
+      fetchInstalled: false,
+      xhrOpenInstalled: false,
+      xhrSendInstalled: false,
       seq: 0,
       items: [],
       max,
@@ -30,11 +32,10 @@ function pageLightNetInstallFunc(opts) {
       urlPattern,
       urlRegex: null,
       urlPatternLower: '',
-      origFetch: window.fetch ? window.fetch.bind(window) : null,
-      origFetchRaw: window.fetch || null,
+      origFetchRaw: null,
       wrappedFetch: null,
-      origXhrOpen: XMLHttpRequest.prototype.open,
-      origXhrSend: XMLHttpRequest.prototype.send,
+      origXhrOpen: null,
+      origXhrSend: null,
       wrappedXhrOpen: null,
       wrappedXhrSend: null,
     };
@@ -108,97 +109,101 @@ function pageLightNetInstallFunc(opts) {
     }
   };
 
-  if (!st.installed) {
-    st.installed = true;
+  if (!st.fetchInstalled && typeof window.fetch === 'function' && window.fetch !== st.wrappedFetch) {
+    const origFetchRaw = window.fetch;
+    st.origFetchRaw = origFetchRaw;
+    st.fetchInstalled = true;
+    const wrappedFetch = function agentEdgeLightFetch(input, init) {
+      if (!st.enabled) return origFetchRaw.apply(this, arguments);
+      const rawUrl = typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : String(input || '');
+      const url = resolveUrl(rawUrl);
+      if (!shouldCapture(url)) return origFetchRaw.apply(this, arguments);
 
-    if (typeof st.origFetchRaw === 'function') {
-      const wrappedFetch = function agentEdgeLightFetch(input, init) {
-        if (!st.enabled) return st.origFetchRaw.apply(this, arguments);
-        const rawUrl = typeof input === 'string' ? input : input && typeof input.url === 'string' ? input.url : String(input || '');
-        const url = resolveUrl(rawUrl);
-        if (!shouldCapture(url)) return st.origFetchRaw.apply(this, arguments);
-
-        const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-        const t0 = Date.now();
-        const entry = {
-          id: ++st.seq,
-          kind: 'fetch',
-          method,
-          url,
-          status: null,
-          ok: null,
-          durationMs: null,
-          ts: t0,
-          contentType: '',
-          reqBody: init && init.body !== undefined ? previewBody(init.body) : null,
-          resBody: null,
-          error: null,
-        };
-        pushItem(entry);
-
-        const p = st.origFetchRaw.apply(this, arguments);
-        Promise.resolve(p).then(
-          (res) => {
-            entry.durationMs = Date.now() - t0;
-            try {
-              entry.status = res.status;
-              entry.ok = res.ok;
-              const ct = res.headers ? res.headers.get('content-type') || '' : '';
-              entry.contentType = ct.slice(0, 120);
-              const cl = Number(res.headers ? res.headers.get('content-length') || '' : '');
-              const isSse = /text\/event-stream/i.test(ct);
-              const tooLarge = Number.isFinite(cl) && cl > 2 * 1024 * 1024;
-              if (!isSse && !tooLarge && (/json|text|xml|javascript|form-urlencoded/i.test(ct) || !ct)) {
-                const cloned = res.clone();
-                if (cloned.body && typeof cloned.body.getReader === 'function') {
-                  const reader = cloned.body.getReader();
-                  const decoder = new TextDecoder('utf-8', { fatal: false });
-                  const maxBytes = st.maxBodyChars * 4;
-                  let gotBytes = 0;
-                  let acc = '';
-                  (async () => {
-                    try {
-                      while (acc.length < st.maxBodyChars && gotBytes < maxBytes) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        if (value) {
-                          gotBytes += value.byteLength;
-                          acc += decoder.decode(value, { stream: true });
-                        }
-                      }
-                      acc += decoder.decode();
-                      entry.resBody = acc.slice(0, st.maxBodyChars);
-                    } catch {
-                      /* ignore stream read error */
-                    } finally {
-                      reader.cancel().catch(() => {});
-                    }
-                  })();
-                } else {
-                  cloned
-                    .text()
-                    .then((txt) => {
-                      entry.resBody = String(txt || '').slice(0, st.maxBodyChars);
-                    })
-                    .catch(() => {});
-                }
-              }
-            } catch {
-              /* opaque or cors response */
-            }
-          },
-          (err) => {
-            entry.durationMs = Date.now() - t0;
-            entry.ok = false;
-            entry.error = String((err && err.message) || err || 'fetch failed').slice(0, 240);
-          },
-        );
-        return p;
+      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      const t0 = Date.now();
+      const entry = {
+        id: ++st.seq,
+        kind: 'fetch',
+        method,
+        url,
+        status: null,
+        ok: null,
+        durationMs: null,
+        ts: t0,
+        contentType: '',
+        reqBody: init && init.body !== undefined ? previewBody(init.body) : null,
+        resBody: null,
+        error: null,
       };
-      st.wrappedFetch = wrappedFetch;
-      window.fetch = wrappedFetch;
-    }
+      pushItem(entry);
 
+      const p = origFetchRaw.apply(this, arguments);
+      Promise.resolve(p).then(
+        (res) => {
+          entry.durationMs = Date.now() - t0;
+          try {
+            entry.status = res.status;
+            entry.ok = res.ok;
+            const ct = res.headers ? res.headers.get('content-type') || '' : '';
+            entry.contentType = ct.slice(0, 120);
+            const cl = Number(res.headers ? res.headers.get('content-length') || '' : '');
+            const isSse = /text\/event-stream/i.test(ct);
+            const tooLarge = Number.isFinite(cl) && cl > 2 * 1024 * 1024;
+            if (!isSse && !tooLarge && (/json|text|xml|javascript|form-urlencoded/i.test(ct) || !ct)) {
+              const cloned = res.clone();
+              if (cloned.body && typeof cloned.body.getReader === 'function') {
+                const reader = cloned.body.getReader();
+                const decoder = new TextDecoder('utf-8', { fatal: false });
+                const maxBytes = st.maxBodyChars * 4;
+                let gotBytes = 0;
+                let acc = '';
+                (async () => {
+                  try {
+                    while (acc.length < st.maxBodyChars && gotBytes < maxBytes) {
+                      const { done, value } = await reader.read();
+                      if (done) break;
+                      if (value) {
+                        gotBytes += value.byteLength;
+                        acc += decoder.decode(value, { stream: true });
+                      }
+                    }
+                    acc += decoder.decode();
+                    entry.resBody = acc.slice(0, st.maxBodyChars);
+                  } catch {
+                    /* ignore stream read error */
+                  } finally {
+                    reader.cancel().catch(() => {});
+                  }
+                })();
+              } else {
+                cloned
+                  .text()
+                  .then((txt) => {
+                    entry.resBody = String(txt || '').slice(0, st.maxBodyChars);
+                  })
+                  .catch(() => {});
+              }
+            }
+          } catch {
+            /* opaque or cors response */
+          }
+        },
+        (err) => {
+          entry.durationMs = Date.now() - t0;
+          entry.ok = false;
+          entry.error = String((err && err.message) || err || 'fetch failed').slice(0, 240);
+        },
+      );
+      return p;
+    };
+    st.wrappedFetch = wrappedFetch;
+    window.fetch = wrappedFetch;
+  }
+
+  if (!st.xhrOpenInstalled && XMLHttpRequest.prototype.open !== st.wrappedXhrOpen) {
+    const origXhrOpen = XMLHttpRequest.prototype.open;
+    st.origXhrOpen = origXhrOpen;
+    st.xhrOpenInstalled = true;
     const wrappedXhrOpen = function agentEdgeLightXhrOpen(method, url) {
       try {
         this.__aeLightMeta = {
@@ -208,11 +213,16 @@ function pageLightNetInstallFunc(opts) {
       } catch {
         /* ignore */
       }
-      return st.origXhrOpen.apply(this, arguments);
+      return origXhrOpen.apply(this, arguments);
     };
     st.wrappedXhrOpen = wrappedXhrOpen;
     XMLHttpRequest.prototype.open = wrappedXhrOpen;
+  }
 
+  if (!st.xhrSendInstalled && XMLHttpRequest.prototype.send !== st.wrappedXhrSend) {
+    const origXhrSend = XMLHttpRequest.prototype.send;
+    st.origXhrSend = origXhrSend;
+    st.xhrSendInstalled = true;
     const wrappedXhrSend = function agentEdgeLightXhrSend(body) {
       if (st.enabled && this.__aeLightMeta && shouldCapture(this.__aeLightMeta.url)) {
         const meta = this.__aeLightMeta;
@@ -256,7 +266,7 @@ function pageLightNetInstallFunc(opts) {
         this.addEventListener('timeout', () => onDone('xhr timeout'), { once: true });
         this.addEventListener('abort', () => onDone('xhr abort'), { once: true });
       }
-      return st.origXhrSend.apply(this, arguments);
+      return origXhrSend.apply(this, arguments);
     };
     st.wrappedXhrSend = wrappedXhrSend;
     XMLHttpRequest.prototype.send = wrappedXhrSend;
@@ -270,19 +280,27 @@ function pageLightNetStopFunc(opts) {
   const st = window.__agentEdgeLightNet;
   if (!st) return { capturing: false, zeroYellowBar: true, count: 0 };
   st.enabled = false;
-  if (st.installed) {
-    let allRestored = true;
-    try {
-      if (st.origFetchRaw && window.fetch === st.wrappedFetch) window.fetch = st.origFetchRaw;
-      else if (st.origFetchRaw && window.fetch !== st.origFetchRaw) allRestored = false;
-      if (st.origXhrOpen && XMLHttpRequest.prototype.open === st.wrappedXhrOpen) XMLHttpRequest.prototype.open = st.origXhrOpen;
-      else if (st.origXhrOpen && XMLHttpRequest.prototype.open !== st.origXhrOpen) allRestored = false;
-      if (st.origXhrSend && XMLHttpRequest.prototype.send === st.wrappedXhrSend) XMLHttpRequest.prototype.send = st.origXhrSend;
-      else if (st.origXhrSend && XMLHttpRequest.prototype.send !== st.origXhrSend) allRestored = false;
-    } catch {
-      allRestored = false;
+  try {
+    if (st.fetchInstalled && st.origFetchRaw && window.fetch === st.wrappedFetch) {
+      window.fetch = st.origFetchRaw;
+      st.fetchInstalled = false;
+      st.wrappedFetch = null;
+      st.origFetchRaw = null;
     }
-    if (allRestored) st.installed = false;
+    if (st.xhrOpenInstalled && st.origXhrOpen && XMLHttpRequest.prototype.open === st.wrappedXhrOpen) {
+      XMLHttpRequest.prototype.open = st.origXhrOpen;
+      st.xhrOpenInstalled = false;
+      st.wrappedXhrOpen = null;
+      st.origXhrOpen = null;
+    }
+    if (st.xhrSendInstalled && st.origXhrSend && XMLHttpRequest.prototype.send === st.wrappedXhrSend) {
+      XMLHttpRequest.prototype.send = st.origXhrSend;
+      st.xhrSendInstalled = false;
+      st.wrappedXhrSend = null;
+      st.origXhrSend = null;
+    }
+  } catch {
+    /* keep individual flags accurate */
   }
   const count = Array.isArray(st.items) ? st.items.length : 0;
   if (opts && opts.clear === true) st.items = [];

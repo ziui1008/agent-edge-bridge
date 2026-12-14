@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.0.2）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -71,7 +71,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.0.2';
+const VERSION = '2.2.0';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -901,14 +901,15 @@ async function tryRemuxCapturedAudio(res) {
   const dir = dirname(srcPath);
   const dotIdx = basename(srcPath).lastIndexOf('.');
   const stem = dotIdx > 0 ? basename(srcPath).slice(0, dotIdx) : basename(srcPath);
+  const normSrc = normalizePathForCompare(srcPath);
   let outPath = resolve(dir, `${stem}.${fmt}`);
+  if (normalizePathForCompare(outPath) === normSrc) {
+    outPath = resolve(dir, `${stem}-remux.${fmt}`);
+  }
   let n = 1;
-  while (existsSync(outPath) && normalizePathForCompare(outPath) !== normalizePathForCompare(srcPath)) {
+  while (existsSync(outPath) || normalizePathForCompare(outPath) === normSrc) {
     outPath = resolve(dir, `${stem}-remux-${n}.${fmt}`);
     n++;
-  }
-  if (normalizePathForCompare(outPath) === normalizePathForCompare(srcPath)) {
-    outPath = resolve(dir, `${stem}-remux.${fmt}`);
   }
   const args =
     fmt === 'mp3'
@@ -916,6 +917,11 @@ async function tryRemuxCapturedAudio(res) {
       : ['-y', '-i', srcPath, '-c', 'copy', ...(fmt === 'mp4' ? ['-movflags', '+faststart'] : []), outPath];
   const run = await runChildAsync('ffmpeg', args, 60_000);
   if (!run.ok || !existsSync(outPath)) {
+    try {
+      if (existsSync(outPath) && normalizePathForCompare(outPath) !== normSrc) unlinkSync(outPath);
+    } catch {
+      /* ignore partial cleanup error */
+    }
     res.remuxed = false;
     res.remuxNote = run.timedOut ? 'ffmpeg 转封超时，已保留原生拼装流文件' : 'ffmpeg 转封失败，已保留原生拼装流文件';
     return;
@@ -1049,13 +1055,15 @@ function validateDownloadPath(rawPath) {
     throw new HttpError(403, `拒绝访问：目标路径不在 agent_edge_downloads 目录内 (${rawPath})`);
   }
 
-  if (existsSync(candidate)) {
-    let st;
-    try {
-      st = lstatSync(candidate);
-    } catch {
+  let st = null;
+  try {
+    st = lstatSync(candidate);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
       throw new HttpError(403, `拒绝访问：无法校验目标文件 (${rawPath})`);
     }
+  }
+  if (st) {
     if (st.isSymbolicLink()) {
       throw new HttpError(403, `拒绝访问：禁止清理符号链接 (${rawPath})`);
     }
@@ -1206,7 +1214,7 @@ function annotateAndSyncTabs(tabs, clientIdForSync = '') {
   const liveIds = new Set(tabs.map((t) => Number(t.id)));
   const scopeCid = String(clientIdForSync || '').trim();
   for (const [key, lease] of tabLeases) {
-    const matchesClient = !scopeCid || !lease.clientId || lease.clientId === scopeCid;
+    const matchesClient = scopeCid ? !lease.clientId || lease.clientId === scopeCid : !lease.clientId;
     if (matchesClient && !liveIds.has(lease.tabId)) {
       tabLeases.delete(key);
     }
@@ -1391,7 +1399,14 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     const now = Date.now();
     pruneExpiredLeases(now);
     const owner = String(params.agentId || agentId || '').trim();
-    const tabId = Number(params.tabId);
+    let rawTabId = params.tabId;
+    if (rawTabId === 'active' || rawTabId === '--active') {
+      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
+      const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+      if (!hit) throw new HttpError(404, '浏览器当前没有任何标签页');
+      rawTabId = Number(hit.id);
+    }
+    const tabId = Number(rawTabId);
     const effCid = resolveLeaseClientId(targetSpec);
     const lease = params.leaseKey
       ? tabLeases.get(String(params.leaseKey))
@@ -1438,7 +1453,14 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
         recordReleased(lease);
       }
     } else if (params.tabId != null && !params.all) {
-      const tabId = Number(params.tabId);
+      let rawTabId = params.tabId;
+      if (rawTabId === 'active' || rawTabId === '--active') {
+        const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
+        const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+        if (!hit) throw new HttpError(404, '浏览器当前没有任何标签页');
+        rawTabId = Number(hit.id);
+      }
+      const tabId = Number(rawTabId);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
       const lease = findLeaseEntry(tabId, effCid);
       if (lease) {
@@ -1763,12 +1785,21 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
 
     for (const [norm, filePath] of diskTargets.entries()) {
       if (deletedSet.has(norm)) continue;
-      if (!existsSync(filePath)) {
-        capturedDownloadFiles.delete(norm);
-        notFound.push(filePath);
-        continue;
-      }
       validateDownloadPath(filePath);
+      let fileStat = null;
+      try {
+        fileStat = lstatSync(filePath);
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          capturedDownloadFiles.delete(norm);
+          notFound.push(filePath);
+          continue;
+        }
+        throw err;
+      }
+      if (fileStat.isSymbolicLink()) {
+        throw new HttpError(403, `拒绝访问：禁止清理符号链接 (${filePath})`);
+      }
       unlinkSync(filePath);
       deletedSet.set(norm, filePath);
     }
@@ -1793,6 +1824,9 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
   }
 
   const effAgent = String(agentId || '').trim();
+  if (!resolveTargetClient(targetSpec) && waitConnectMs > 0) {
+    await waitForExtension(waitConnectMs, targetSpec);
+  }
   const effLeaseCid = resolveLeaseClientId(targetSpec);
   if (method === 'tab.close') {
     const ids = Array.isArray(params.tabIds)
@@ -1802,10 +1836,11 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
         : [];
     for (const id of ids) assertTabAccess(id, effAgent, method, params, effLeaseCid);
     const runClose = async () => {
-      for (const id of ids) assertTabAccess(id, effAgent, method, params, effLeaseCid);
+      const curCid = resolveLeaseClientId(targetSpec);
+      for (const id of ids) assertTabAccess(id, effAgent, method, params, curCid);
       const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
       for (const id of ids) {
-        const lease = findLeaseEntry(id, effLeaseCid);
+        const lease = findLeaseEntry(id, curCid);
         if (lease) tabLeases.delete(lease.leaseKey || makeLeaseKey(lease.clientId, id));
       }
       return res;
@@ -1839,10 +1874,21 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     if (needsTabSerialization(method, effectiveParams)) {
       res = await enqueueTabOp(
         effectiveTabId,
-        () => {
-          // 排队轮到本请求时二次校验租约，防止等待期间被其他 agent 接管
-          assertTabAccess(effectiveTabId, effAgent, method, effectiveParams, effLeaseCid);
-          return rpc(method, effectiveParams, timeoutMs, waitConnectMs, clientId, browser);
+        async () => {
+          // 排队轮到本请求时二次校验租约（含 active 态 TOCTOU 重解析），防止等待期间被其他 agent 接管
+          const curCid = resolveLeaseClientId(targetSpec);
+          let runTabId = effectiveTabId;
+          let runParams = effectiveParams;
+          if ((runTabId === 'active' || runTabId === '--active') && hasForeignActiveLeaseForClient(effAgent, curCid)) {
+            const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
+            const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+            if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) {
+              runTabId = Number(hit.id);
+              runParams = { ...effectiveParams, tabId: runTabId };
+            }
+          }
+          assertTabAccess(runTabId, effAgent, method, runParams, curCid);
+          return rpc(method, runParams, timeoutMs, waitConnectMs, clientId, browser);
         },
         effLeaseCid,
       );
@@ -1855,9 +1901,15 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
 
   if ((method === 'audio.capture' || method === 'capture_page_audio') && res && typeof res.filePath === 'string') {
     relocateCapturedAudioIfNeeded(res);
-    await tryRemuxCapturedAudio(res);
+    const origNorm = normalizePathForCompare(res.filePath);
     if (!recordCapturedAudioFile(res)) {
       throw new Error(`下载文件路径异常（不在 agent_edge_audio 目录内）: ${res.filePath}`);
+    }
+    await tryRemuxCapturedAudio(res);
+    if (res.remuxed && typeof res.filePath === 'string') {
+      const newNorm = normalizePathForCompare(res.filePath);
+      if (newNorm !== origNorm) capturedAudioFiles.delete(origNorm);
+      recordCapturedAudioFile(res);
     }
   }
   if ((method === 'download.start' || method === 'download.waitClick') && res && typeof res.filePath === 'string') {
@@ -2024,6 +2076,15 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       if (isV2 && !checkTokenFromReq(req, url, 'v2')) {
         return v2Err(res, 401, requestId, 'unauthorized: Bearer token required for /v2/*', 'UNAUTHORIZED');
       }
+      if (!isV2 && AUTH_MODE === 'strict' && !checkTokenFromReq(req, url, 'v2')) {
+        return json(
+          res,
+          200,
+          { ok: true, name: 'agent-edge-bridge', version: VERSION, authMode: 'strict', authRequired: true },
+          true,
+          v1Headers,
+        );
+      }
       const payload = buildHealthPayload();
       return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
     }
@@ -2057,21 +2118,14 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const tabIdParam = url.searchParams.get('tabId');
-      let tabId = tabIdParam === 'active' ? 'active' : Number(tabIdParam);
-      if (!tabId) {
-        return isV2 ? v2Err(res, 400, requestId, 'tabId required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'tabId required' });
+      let tabId = tabIdParam === 'active' || tabIdParam === '--active' ? 'active' : Number(tabIdParam);
+      if (tabId !== 'active' && (!Number.isInteger(tabId) || tabId <= 0)) {
+        return isV2 ? v2Err(res, 400, requestId, 'valid tabId required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'valid tabId required' });
       }
       const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
       const browser = url.searchParams.get('browser') || String(req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(url.searchParams.get('agentId') || req.headers['x-agent-id'] || '').trim();
       const effCid = resolveLeaseClientId({ clientId, browser });
-      if (tabId === 'active' && hasForeignActiveLeaseForClient(agentId, effCid)) {
-        const tabs = await rpc('tabs.list', {}, 10_000, 0, clientId, browser);
-        const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-        if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) tabId = Number(hit.id);
-      }
-      assertTabAccess(tabId, agentId, 'screenshot', {}, effCid);
-
       const format = url.searchParams.get('format') === 'jpeg' || url.searchParams.get('format') === 'jpg' ? 'jpeg' : 'png';
       const qualityRaw = url.searchParams.get('quality');
       const quality = qualityRaw ? Number(qualityRaw) : undefined;
@@ -2080,32 +2134,62 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       const autoFocus = url.searchParams.get('autoFocus') !== '0';
       const restoreFocus = url.searchParams.get('restoreFocus') !== '0';
       const shotStart = Date.now();
+      let r;
+      try {
+        if (tabId === 'active' && hasForeignActiveLeaseForClient(agentId, effCid)) {
+          const tabs = await rpc('tabs.list', {}, 10_000, 0, clientId, browser);
+          const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+          if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) tabId = Number(hit.id);
+        }
+        assertTabAccess(tabId, agentId, 'screenshot', {}, effCid);
 
-      const r = await enqueueTabOp(
-        tabId,
-        () => {
-          assertTabAccess(tabId, agentId, 'screenshot', {}, effCid);
-          return rpc(
-            'screenshot',
-            {
-              tabId,
-              format,
-              quality,
-              fullPage,
-              ...(clip ? { clip } : {}),
-              autoFocus,
-              restoreFocus,
-            },
-            25_000,
-            0,
-            clientId,
-            browser,
-          );
-        },
-        effCid,
-      );
-      if (!r || typeof r.data !== 'string') {
-        throw new Error('screenshot returned empty image data');
+        r = await enqueueTabOp(
+          tabId,
+          async () => {
+            const curCid = resolveLeaseClientId({ clientId, browser });
+            let runTabId = tabId;
+            if (runTabId === 'active' && hasForeignActiveLeaseForClient(agentId, curCid)) {
+              const tabs = await rpc('tabs.list', {}, 10_000, 0, clientId, browser);
+              const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
+              if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) runTabId = Number(hit.id);
+            }
+            assertTabAccess(runTabId, agentId, 'screenshot', {}, curCid);
+            return rpc(
+              'screenshot',
+              {
+                tabId: runTabId,
+                format,
+                quality,
+                fullPage,
+                ...(clip ? { clip } : {}),
+                autoFocus,
+                restoreFocus,
+              },
+              25_000,
+              0,
+              clientId,
+              browser,
+            );
+          },
+          effCid,
+        );
+        if (!r || typeof r.data !== 'string') {
+          throw new Error('screenshot returned empty image data');
+        }
+      } catch (err) {
+        const resolvedTarget = resolveTargetClient({ clientId, browser });
+        recordRpcTrace({
+          method: 'screenshot',
+          tabId,
+          clientId: resolvedTarget?.clientId || clientId || '',
+          browser: resolvedTarget?.browser || normalizeBrowser(browser) || '',
+          agentId,
+          durationMs: Date.now() - shotStart,
+          ok: false,
+          error: String(err?.message || err),
+          code: err?.code || (err instanceof HttpError ? `HTTP_${err.status}` : ''),
+        });
+        throw err;
       }
       const resolvedTarget = resolveTargetClient({ clientId, browser });
       recordRpcTrace({
@@ -2151,11 +2235,13 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           if (isV2) v2Err(res, e.status, requestId, e);
           else json(res, e.status, { ok: false, error: e.message }, false, v1Headers);
           if (e.status === 413 || e.status === 408) {
-            try {
-              req.destroy();
-            } catch {
-              /* ignore */
-            }
+            res.once('finish', () => {
+              try {
+                req.destroy();
+              } catch {
+                /* ignore */
+              }
+            });
           }
           return;
         }

@@ -1,4 +1,4 @@
-// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.0.2）
+// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.2.0）
 //
 // 统一支持：
 //   - Windows: 计划任务 Agent-Edge-Bridge（wscript.exe + bridge-hidden.vbs，免管理员无黑框）
@@ -125,16 +125,22 @@ export function getServiceDescriptor({
   // Default: win32
   const vbsPath = join(absBridgeDir, 'bridge-hidden.vbs');
   const ps1Path = join(absBridgeDir, 'install-autostart.ps1');
+  const vbsArgs = [`"${vbsPath}"`, '--port', String(wsPort), '--http', String(httpPort)];
+  if (preferBrowser) vbsArgs.push('--prefer-browser', String(preferBrowser));
+  if (authMode === 'strict') vbsArgs.push('--strict-auth');
+  else if (authMode === 'none') vbsArgs.push('--compat-v1-no-auth');
   const content = JSON.stringify(
     {
       taskName: WIN_TASK_NAME,
       execute: 'wscript.exe',
-      argument: `"${vbsPath}"`,
+      argument: vbsArgs.join(' '),
       workingDirectory: absBridgeDir,
       installerScript: ps1Path,
       trigger: 'AtLogOn (Current User, Limited)',
       wsPort,
       httpPort,
+      preferBrowser,
+      authMode,
     },
     null,
     2,
@@ -214,11 +220,20 @@ export function installService(opts = {}) {
     if (!existsSync(desc.path)) {
       throw new Error(`找不到 Windows 自启安装脚本: ${desc.path}`);
     }
-    const r = spawnSync(
-      'powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', desc.path, '-Port', String(opts.wsPort || 9223), '-Http', String(opts.httpPort || 9224)],
-      { encoding: 'utf8', timeout: 25000, windowsHide: true },
-    );
+    const psArgs = [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      desc.path,
+      '-Port',
+      String(opts.wsPort || 9223),
+      '-Http',
+      String(opts.httpPort || 9224),
+    ];
+    if (opts.preferBrowser) psArgs.push('-PreferBrowser', String(opts.preferBrowser));
+    if (opts.authMode) psArgs.push('-AuthMode', String(opts.authMode));
+    const r = spawnSync('powershell', psArgs, { encoding: 'utf8', timeout: 25000, windowsHide: true });
     if (r.status !== 0) {
       throw new Error(`Windows 计划任务注册失败: ${(r.stderr || r.stdout || '').trim()}`);
     }

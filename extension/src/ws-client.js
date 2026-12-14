@@ -87,6 +87,7 @@ export async function loadConfig({ force = false } = {}) {
         chrome.storage.local.set({ clientId: wsState.clientId }).catch(() => {});
       }
     } catch {
+      if (configPromise === p) configPromise = null;
       if (!wsState.clientId) wsState.clientId = Math.random().toString(36).slice(2, 10);
     }
   })();
@@ -104,7 +105,7 @@ export function buildWsConnectUrl(baseWsUrl, token) {
   if (!tok) return raw;
   try {
     const u = new URL(raw);
-    if (!u.searchParams.has('token')) u.searchParams.set('token', tok);
+    u.searchParams.set('token', tok);
     return u.toString();
   } catch {
     return raw;
@@ -283,6 +284,7 @@ export function getStatusSnapshot() {
 }
 
 export async function setWsUrlAndReconnect(url) {
+  await ensureConfigLoaded();
   wsState.wsUrl = url;
   try {
     await chrome.storage.local.set({ wsUrl: url });
@@ -293,6 +295,7 @@ export async function setWsUrlAndReconnect(url) {
 }
 
 export async function setTokenAndReconnect(token) {
+  await ensureConfigLoaded();
   wsState.token = String(token || '').trim();
   try {
     await chrome.storage.local.set({ bridgeToken: wsState.token });
