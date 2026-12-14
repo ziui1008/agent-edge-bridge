@@ -678,6 +678,14 @@ function hasDotDotSegment(rawPath) {
     .some((seg) => seg === '..');
 }
 
+function isDirSelfSymlinkRedirected(dirPath) {
+  const st = lstatSync(dirPath);
+  if (st.isSymbolicLink() || !st.isDirectory()) return true;
+  const realDir = normalizePathForCompare(realpathSync(dirPath));
+  const expectedViaRealParent = normalizePathForCompare(resolve(realpathSync(dirname(dirPath)), basename(dirPath)));
+  return realDir !== expectedViaRealParent;
+}
+
 function relocateCapturedAudioIfNeeded(res) {
   if (!res || typeof res.filePath !== 'string' || res.needsRelocate !== true) return;
   const rawPath = res.filePath;
@@ -693,8 +701,7 @@ function relocateCapturedAudioIfNeeded(res) {
     ? dirname(src)
     : resolve(dirname(src), 'agent_edge_audio');
   mkdirSync(destDir, { recursive: true });
-  const dirStat = lstatSync(destDir);
-  if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(destDir)) !== normalizePathForCompare(destDir)) {
+  if (isDirSelfSymlinkRedirected(destDir)) {
     throw new HttpError(403, `拒绝写入非法的 agent_edge_audio 目录: ${destDir}`);
   }
   let rawName = basename(String(res.targetFilename || basename(src)));
@@ -802,8 +809,7 @@ function relocateCapturedDownloadIfNeeded(res) {
     ? dirname(src)
     : resolve(dirname(src), 'agent_edge_downloads');
   mkdirSync(destDir, { recursive: true });
-  const dirStat = lstatSync(destDir);
-  if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(destDir)) !== normalizePathForCompare(destDir)) {
+  if (isDirSelfSymlinkRedirected(destDir)) {
     throw new HttpError(403, `拒绝写入非法的 agent_edge_downloads 目录: ${destDir}`);
   }
   let rawName = basename(String(res.targetFilename || basename(src)));
@@ -871,35 +877,29 @@ function validateDownloadPath(rawPath) {
       throw new HttpError(403, `拒绝访问：仅允许清理 agent_edge_downloads 根目录下的文件 (${rawPath})`);
     }
     if (existsSync(DOWNLOAD_DIR)) {
-      let dirStat;
       try {
-        dirStat = lstatSync(DOWNLOAD_DIR);
-      } catch {
+        if (isDirSelfSymlinkRedirected(DOWNLOAD_DIR)) {
+          throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录不能为符号链接');
+        }
+        const realDlDir = normalizePathForCompare(realpathSync(DOWNLOAD_DIR));
+        const realParent = normalizePathForCompare(realpathSync(parentDir));
+        if (realParent !== realDlDir) {
+          throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录存在符号链接重定向');
+        }
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
         throw new HttpError(403, `拒绝访问：无法校验下载目录 (${rawPath})`);
-      }
-      if (dirStat.isSymbolicLink()) {
-        throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录不能为符号链接');
-      }
-      let realDlDir;
-      try {
-        realDlDir = normalizePathForCompare(realpathSync(DOWNLOAD_DIR));
-      } catch {
-        throw new HttpError(403, `拒绝访问：无法解析下载目录真实路径 (${rawPath})`);
-      }
-      if (realDlDir !== normDlDir) {
-        throw new HttpError(403, '拒绝访问：agent_edge_downloads 目录存在符号链接重定向');
       }
     }
   } else if (inCapturedRegistry) {
     if (existsSync(parentDir)) {
-      let dirStat;
       try {
-        dirStat = lstatSync(parentDir);
-      } catch {
+        if (isDirSelfSymlinkRedirected(parentDir)) {
+          throw new HttpError(403, '拒绝访问：自定义 agent_edge_downloads 目录存在符号链接重定向');
+        }
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
         throw new HttpError(403, `拒绝访问：无法校验下载目录 (${rawPath})`);
-      }
-      if (dirStat.isSymbolicLink() || normalizePathForCompare(realpathSync(parentDir)) !== normParent) {
-        throw new HttpError(403, '拒绝访问：自定义 agent_edge_downloads 目录存在符号链接重定向');
       }
     }
   } else {
@@ -968,12 +968,8 @@ function validateAudioPath(rawPath) {
     }
   } else if (inCapturedRegistry) {
     try {
-      const parentStat = lstatSync(parentDir);
-      if (parentStat.isSymbolicLink()) {
+      if (isDirSelfSymlinkRedirected(parentDir)) {
         throw new HttpError(403, `拒绝访问：音频目录不能为符号链接 (${rawPath})`);
-      }
-      if (normalizePathForCompare(realpathSync(parentDir)) !== normParent) {
-        throw new HttpError(403, `拒绝访问：音频目录包含符号链接 (${rawPath})`);
       }
     } catch (err) {
       if (err instanceof HttpError) throw err;

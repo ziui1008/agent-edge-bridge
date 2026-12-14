@@ -2,6 +2,8 @@
 *.log.*
 *.pid
 *.zip
+dist/
+SHA256SUMS.txt
 node_modules/
 .DS_Store
 Thumbs.db

@@ -296,6 +296,7 @@ function attachFakeExtHandler(client, label = 'default') {
 
 const TEST_STATE_DIR = join(tmpdir(), `aeb-selftest-state-${process.pid}-${Date.now()}`);
 const TEST_TOKEN_FILE = join(TEST_STATE_DIR, 'token');
+process.env.BRIDGE_TOKEN_FILE = TEST_TOKEN_FILE;
 
 async function spawnBridge(wsPort, httpPort, extraArgs = [], extraEnv = {}) {
   const env = { ...process.env, ...extraEnv };
