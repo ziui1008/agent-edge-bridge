@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [18, 20, 22, 24]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check all ESM/JS files
+        shell: bash
+        run: |
+          for f in bridge/*.mjs extension/*.js extension/src/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run zero-dependency offline selftest suite
+        run: npm test
+
+      - name: Verify extension store packaging & icons
+        run: node ./bridge/pack-extension.mjs --check
+
+      - name: Privacy & residue guard
+        shell: bash
+        run: |
+          if find . -maxdepth 4 \( -name '*.log' -o -name '*.log.*' -o -name '*.pid' \) | grep -q .; then
+            echo "Found forbidden log/pid residue files!"
+            exit 1
+          fi
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const bad = /C:\\\\Users\\\\ziui1|E:\\\\Files|bterm\.mjs|ssh_run\.py|sjtus\.cn/i;
+            const hits = [];
+            function walk(dir) {
+              for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (d.name === '.git' || d.name === 'node_modules' || d.name === 'dist') continue;
+                const p = path.join(dir, d.name);
+                if (d.isDirectory()) walk(p);
+                else if (/\.(mjs|js|json|md|html|ps1|sh|vbs|yml|yaml)$/i.test(d.name)) {
+                  if (p.endsWith('ci.yml')) continue;
+                  const txt = fs.readFileSync(p, 'utf8');
+                  if (bad.test(txt)) hits.push(p);
+                }
+              }
+            }
+            walk('.');
+            if (hits.length) { console.error('Privacy guard failed:', hits); process.exit(1); }
+            console.log('Privacy guard passed: 0 hits');
+          "

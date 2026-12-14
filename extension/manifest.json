@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Agent Edge Bridge",
-  "version": "1.8.0",
+  "version": "2.0.0",
   "description": "Local-only bridge that lets local AI agents drive this browser over CDP (chrome.debugger) and lightweight scripting.",
   "minimum_chrome_version": "116",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": ["debugger", "tabs", "scripting", "storage", "alarms", "downloads", "activeTab"],
   "host_permissions": ["<all_urls>"],
   "background": {
@@ -12,6 +17,11 @@
   },
   "action": {
     "default_title": "Agent Edge Bridge",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   }
 }

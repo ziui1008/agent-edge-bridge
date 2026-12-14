@@ -5,7 +5,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -294,10 +294,17 @@ function attachFakeExtHandler(client, label = 'default') {
   });
 }
 
+const TEST_STATE_DIR = join(tmpdir(), `aeb-selftest-state-${process.pid}-${Date.now()}`);
+const TEST_TOKEN_FILE = join(TEST_STATE_DIR, 'token');
+
 async function spawnBridge(wsPort, httpPort, extraArgs = [], extraEnv = {}) {
+  const env = { ...process.env, ...extraEnv };
+  if (!('BRIDGE_TOKEN_FILE' in extraEnv) && !('BRIDGE_TOKEN' in extraEnv)) {
+    env.BRIDGE_TOKEN_FILE = TEST_TOKEN_FILE;
+  }
   const child = spawn(process.execPath, [join(HERE, 'bridge.mjs'), '--port', String(wsPort), '--http', String(httpPort), '--no-pid', ...extraArgs], {
     cwd: HERE,
-    env: { ...process.env, ...extraEnv },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = '';
@@ -370,7 +377,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '1.8.0', 'health 在线且版本为 1.8.0');
+  assert(h.extensionConnected === true && h.version === '2.0.0', 'health 在线且版本为 2.0.0');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -817,7 +824,9 @@ try {
       rpcCall('dom.fill', { tabId: 1, selector: '#b', text: 'two', delayMs: 130, tag: 'f2' }),
     ]);
     assert(
-      fill1.ok && fill2.ok && fill1.result.t1 <= fill2.result.t0 + 2,
+      fill1.ok &&
+        fill2.ok &&
+        (fill1.result.t1 <= fill2.result.t0 + 2 || fill2.result.t1 <= fill1.result.t0 + 2),
       'dom.fill 同 Tab 并发调用严格串行排队',
       `f1=[${fill1.result?.t0},${fill1.result?.t1}], f2=[${fill2.result?.t0},${fill2.result?.t1}]`,
     );
@@ -827,7 +836,9 @@ try {
       rpcCall('capture_page_audio', { tabId: 1, delayMs: 130, tag: 'ac2' }),
     ]);
     assert(
-      capSer1.ok && capSer2.ok && capSer1.result.t1 <= capSer2.result.t0 + 2,
+      capSer1.ok &&
+        capSer2.ok &&
+        (capSer1.result.t1 <= capSer2.result.t0 + 2 || capSer2.result.t1 <= capSer1.result.t0 + 2),
       'audio.capture / capture_page_audio 同 Tab 并发调用严格串行排队',
       `ac1=[${capSer1.result?.t0},${capSer1.result?.t1}], ac2=[${capSer2.result?.t0},${capSer2.result?.t1}]`,
     );
@@ -1081,7 +1092,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '1.8.0' }),
+        getManifest: () => ({ version: '2.0.0' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1194,7 +1205,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '1.8.0' &&
+        stateMod.VERSION === '2.0.0' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2418,7 +2429,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '1.8.0' &&
+        init.result?.serverInfo?.version === '2.0.0' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2434,7 +2445,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v1.8.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.0.0 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2450,7 +2461,7 @@ try {
       req.on('end', () => {
         if (req.url === '/health') {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '1.8.0', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.0.0', extensionConnected: true }));
           return;
         }
         if (req.url === '/rpc') {
@@ -2566,7 +2577,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '1.8.0' &&
+        trAll.version === '2.0.0' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2636,7 +2647,7 @@ try {
         v18Ext.sendJson({ id: msg.id, ok: true, result: { ok: true } });
       }
     });
-    v18Ext.sendJson({ type: 'hello', version: '1.8.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+    v18Ext.sendJson({ type: 'hello', version: '2.0.0', clientId: 'v18-ext', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
     await sleep(120);
 
     try {
@@ -2756,7 +2767,12 @@ try {
         new Promise((resolveRun) => {
           const ch = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...args], {
             cwd: HERE,
-            env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`, BRIDGE_WS_PORT: String(WS_PORT) },
+            env: {
+              ...process.env,
+              BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`,
+              BRIDGE_WS_PORT: String(WS_PORT),
+              BRIDGE_TOKEN_FILE: TEST_TOKEN_FILE,
+            },
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           let out = '';
@@ -2798,6 +2814,219 @@ try {
     }
   }
 
+  // [14] v2.0.0 双轨 /v2/* 协议、自动本机令牌、复合租约命名空间、三端守护、多客户端向导与商店打包回归
+  if (mainBridge) {
+    console.log('\n[14] v2.0.0 /v2 协议双轨兼容、复合租约、跨平台守护、多客户端向导与商店打包回归');
+
+    // 14.1 自动令牌文件与 dual 模式下 /v2 强制鉴权 vs v1 兼容头
+    const authMod = await import('./auth.mjs');
+    const tokInfo = authMod.inspectTokenFile(TEST_TOKEN_FILE);
+    const localTok = existsSync(TEST_TOKEN_FILE) ? readFileSync(TEST_TOKEN_FILE, 'utf8').trim() : '';
+    assert(
+      tokInfo.exists && tokInfo.modeOk && localTok.length === 64 && authMod.timingSafeTokenEqual(localTok, localTok) && !authMod.timingSafeTokenEqual(localTok, 'wrong'),
+      'bridge 首次启动自动生成 64 位本机令牌文件且权限合规',
+      `len=${localTok.length}`,
+    );
+
+    const v1H = await httpReq(HTTP_PORT, 'GET', '/health');
+    const v1HJson = JSON.parse(v1H.text);
+    assert(
+      v1H.status === 200 &&
+        v1H.headers['x-bridge-api-version'] === 'v1' &&
+        /v2/i.test(String(v1H.headers['x-bridge-deprecation'] || '')) &&
+        v1HJson.authMode === 'dual' &&
+        v1HJson.tokenEnabled === true &&
+        Array.isArray(v1HJson.apiVersions) &&
+        v1HJson.apiVersions.includes('v2'),
+      'v1 /health 保持向后兼容并附带 X-Bridge-API-Version / X-Bridge-Deprecation 与 dual 元数据',
+    );
+
+    const v2NoAuth = await httpReq(HTTP_PORT, 'GET', '/v2/health');
+    const v2NoAuthJ = JSON.parse(v2NoAuth.text);
+    const v2BadAuth = await httpReq(HTTP_PORT, 'GET', '/v2/health', { headers: { authorization: 'Bearer wrong-token' } });
+    const v1BadAuth = await httpReq(HTTP_PORT, 'GET', '/tabs', { headers: { authorization: 'Bearer wrong-token' } });
+    assert(
+      v2NoAuth.status === 401 &&
+        v2NoAuthJ.ok === false &&
+        v2NoAuthJ.apiVersion === 'v2' &&
+        v2NoAuthJ.error?.code === 'UNAUTHORIZED' &&
+        !!v2NoAuthJ.requestId &&
+        v2BadAuth.status === 401 &&
+        v1BadAuth.status === 401,
+      '/v2/* 强制 Bearer 令牌返回规范 401 信封，且 v1 亦拒绝伪造错误令牌',
+    );
+
+    const v2AuthedH = await httpReq(HTTP_PORT, 'GET', '/v2/health', { headers: { authorization: `Bearer ${localTok}` } });
+    const v2AuthedHJ = JSON.parse(v2AuthedH.text);
+    const v2TraceRes = await httpReq(HTTP_PORT, 'GET', '/v2/trace?limit=5', { headers: { authorization: `Bearer ${localTok}` } });
+    const v2TraceJ = JSON.parse(v2TraceRes.text);
+    assert(
+      v2AuthedH.status === 200 &&
+        v2AuthedH.headers['x-bridge-api-version'] === 'v2' &&
+        !!v2AuthedH.headers['x-request-id'] &&
+        v2AuthedHJ.ok === true &&
+        v2AuthedHJ.apiVersion === 'v2' &&
+        v2AuthedHJ.data?.version === '2.0.0' &&
+        v2TraceRes.status === 200 &&
+        v2TraceJ.ok === true &&
+        typeof v2TraceJ.data?.summary?.p95Ms === 'number',
+      '带本机令牌访问 /v2/health 与 /v2/trace 返回标准 v2 响应信封',
+    );
+
+    // 14.2 --compat-v1-no-auth 显式关闭令牌强制
+    const noAuthBridge = await spawnBridge(19235, 19236, ['--compat-v1-no-auth'], { BRIDGE_TOKEN_FILE: join(TEST_STATE_DIR, 'unused-tok') });
+    try {
+      const rNoAuthV2 = await httpReq(19236, 'GET', '/v2/health');
+      const rNoAuthJ = JSON.parse(rNoAuthV2.text);
+      assert(
+        rNoAuthV2.status === 200 && rNoAuthJ.ok === true && rNoAuthJ.data?.authMode === 'none' && rNoAuthJ.data?.tokenEnabled === false,
+        '--compat-v1-no-auth 开关正常关闭令牌校验 (authMode=none)',
+      );
+    } finally {
+      noAuthBridge.child.kill('SIGKILL');
+    }
+
+    // 14.3 双浏览器同号 tabId 复合 ${clientId}:${tabId} 租约命名空间隔离
+    const edgeV2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v2edge' });
+    attachFakeExtHandler(edgeV2, 'v2-edge');
+    const chromeV2 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://v2chrome' });
+    attachFakeExtHandler(chromeV2, 'v2-chrome');
+    try {
+      edgeV2.sendJson({ type: 'hello', version: '2.0.0', clientId: 'cid-v2-edge', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      chromeV2.sendJson({ type: 'hello', version: '2.0.0', clientId: 'cid-v2-chrome', ua: 'Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36' });
+      await sleep(100);
+
+      const authHeaders = { 'content-type': 'application/json', authorization: `Bearer ${localTok}` };
+      const claimEdge = await httpReq(HTTP_PORT, 'POST', '/v2/rpc', {
+        headers: authHeaders,
+        body: { method: 'tab.claim', params: { tabId: 777, label: 'edge-777' }, browser: 'edge', agentId: 'agent-edge' },
+      });
+      const claimChrome = await httpReq(HTTP_PORT, 'POST', '/v2/rpc', {
+        headers: authHeaders,
+        body: { method: 'tab.claim', params: { tabId: 777, label: 'chrome-777' }, browser: 'chrome', agentId: 'agent-chrome' },
+      });
+      const ceJ = JSON.parse(claimEdge.text);
+      const ccJ = JSON.parse(claimChrome.text);
+
+      const crossBlocked = await httpReq(HTTP_PORT, 'POST', '/v2/rpc', {
+        headers: authHeaders,
+        body: { method: 'dom.read', params: { tabId: 777 }, browser: 'edge', agentId: 'agent-chrome' },
+      });
+      const cbJ = JSON.parse(crossBlocked.text);
+
+      // Chrome 关闭 tab 777 不影响 Edge 的 cid-v2-edge:777 租约
+      chromeV2.sendJson({ type: 'tab.removed', tabId: 777 });
+      await sleep(80);
+      const leasesAfter = await httpReq(HTTP_PORT, 'POST', '/v2/rpc', {
+        headers: authHeaders,
+        body: { method: 'tab.leases', params: {} },
+      });
+      const laJ = JSON.parse(leasesAfter.text);
+
+      // 释放 Edge 租约（按 leaseKey）
+      const relEdge = await httpReq(HTTP_PORT, 'POST', '/v2/rpc', {
+        headers: authHeaders,
+        body: { method: 'tab.release', params: { leaseKey: 'cid-v2-edge:777' }, agentId: 'agent-edge' },
+      });
+      const reJ = JSON.parse(relEdge.text);
+
+      assert(
+        claimEdge.status === 200 &&
+          ceJ.data?.leaseKey === 'cid-v2-edge:777' &&
+          claimChrome.status === 200 &&
+          ccJ.data?.leaseKey === 'cid-v2-chrome:777' &&
+          crossBlocked.status === 409 &&
+          cbJ.error?.code === 'TAB_LOCKED' &&
+          laJ.data?.count === 1 &&
+          laJ.data?.leases?.[0]?.leaseKey === 'cid-v2-edge:777' &&
+          relEdge.status === 200 &&
+          reJ.data?.count === 1,
+        '双浏览器同号 tabId=777 复合 ${clientId}:${tabId} 租约并行隔离、跨 Agent 409 TAB_LOCKED、断页不误删',
+      );
+    } finally {
+      edgeV2.sock.destroy();
+      chromeV2.sock.destroy();
+      await sleep(60);
+    }
+
+    // 14.4 跨平台守护进程模板渲染（Windows / macOS launchd / Linux systemd --user）
+    const serviceMod = await import('./service.mjs');
+    const macSvc = serviceMod.getServiceDescriptor({ platform: 'darwin', home: '/Users/demo', nodePath: '/usr/local/bin/node', bridgeDir: '/opt/aeb/bridge' });
+    const linSvc = serviceMod.getServiceDescriptor({ platform: 'linux', home: '/home/demo', nodePath: '/usr/bin/node', bridgeDir: '/opt/aeb/bridge' });
+    const winSvc = serviceMod.getServiceDescriptor({ platform: 'win32', home: 'C:\\Users\\demo', bridgeDir: 'C:\\aeb\\bridge' });
+    assert(
+      macSvc.manager === 'launchd' &&
+        macSvc.content.includes('io.github.ziui1008.agent-edge-bridge') &&
+        macSvc.content.includes('<key>RunAtLoad</key>') &&
+        linSvc.manager === 'systemd-user' &&
+        linSvc.content.includes('[Unit]') &&
+        linSvc.content.includes('Restart=on-failure') &&
+        winSvc.manager === 'schtasks' &&
+        winSvc.content.includes('Agent-Edge-Bridge'),
+      'service.mjs 正确渲染 macOS launchd plist / Linux systemd unit / Windows schtasks 描述符',
+    );
+
+    // 14.5 多客户端 MCP 配置向导（Antigravity / Claude Code / Cursor / Codex TOML / Windsurf）+ 备份与幂等合并
+    const wizardMod = await import('./wizard.mjs');
+    const fakeHome = join(TEST_STATE_DIR, 'fake-home');
+    mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+    writeFileSync(join(fakeHome, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { existing: { command: 'echo' } } }, null, 2));
+    mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+    writeFileSync(join(fakeHome, '.codex', 'config.toml'), 'model = "o3"\n');
+
+    const wResults = wizardMod.SUPPORTED_CLIENTS.map((c) =>
+      wizardMod.applyClientConfig({ client: c, home: fakeHome, browsers: ['edge', 'chrome'], mode: 'npx' }),
+    );
+    // 再次幂等写入 codex 验证不重复节
+    wizardMod.applyClientConfig({ client: 'codex', home: fakeHome, browsers: ['edge', 'chrome'], mode: 'npx' });
+    const agCfg = JSON.parse(readFileSync(join(fakeHome, '.gemini', 'config', 'mcp_config.json'), 'utf8'));
+    const codexToml = readFileSync(join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    const edgeMatches = codexToml.match(/\[mcp_servers\.edge-bridge\]/g) || [];
+    assert(
+      wResults.every((r) => r.ok && existsSync(r.path)) &&
+        existsSync(join(fakeHome, '.gemini', 'config', 'mcp_config.json.bak')) &&
+        agCfg.mcpServers.existing?.command === 'echo' &&
+        agCfg.mcpServers['edge-bridge']?.env?.BRIDGE_BROWSER === 'edge' &&
+        agCfg.mcpServers['chrome-bridge']?.env?.BRIDGE_BROWSER === 'chrome' &&
+        codexToml.includes('model = "o3"') &&
+        edgeMatches.length === 1,
+      'wizard.mjs 全部 5 类客户端安全合并、保留已有配置、生成 .bak 备份且 TOML 幂等无重复',
+    );
+
+    // 14.6 cli.mjs init --yes --dry-run --json 与纯 Node 商店扩展 ZIP 打包校验
+    const cliDry = spawnSync(
+      process.execPath,
+      [join(HERE, 'cli.mjs'), 'init', '--yes', '--dry-run', '--json', '--home', fakeHome, '--client', 'antigravity,codex', '--browser', 'both', '--no-service'],
+      { cwd: HERE, encoding: 'utf8', timeout: 8000 },
+    );
+    const cliDryObj = JSON.parse(cliDry.stdout || '{}');
+    const packMod = await import('./pack-extension.mjs');
+    const packOutDir = join(TEST_STATE_DIR, 'dist');
+    const packRes = packMod.packExtension({ extensionDir: join(HERE, '..', 'extension'), outDir: packOutDir });
+    const zipBytes = readFileSync(packRes.outFile);
+    const sumsTxt = readFileSync(join(packOutDir, 'SHA256SUMS.txt'), 'utf8');
+    const wsClientMod = await import(new URL('../extension/src/ws-client.js', import.meta.url).href);
+    const wsWithTok = wsClientMod.buildWsConnectUrl('ws://127.0.0.1:9223', 'abc123');
+    assert(
+      cliDry.status === 0 &&
+        cliDryObj.ok === true &&
+        cliDryObj.dryRun === true &&
+        cliDryObj.clients?.length === 2 &&
+        packRes.ok === true &&
+        packRes.version === '2.0.0' &&
+        packRes.files.includes('manifest.json') &&
+        packRes.files.includes('icons/icon128.png') &&
+        zipBytes[0] === 0x50 &&
+        zipBytes[1] === 0x4b &&
+        zipBytes[2] === 0x03 &&
+        zipBytes[3] === 0x04 &&
+        sumsTxt.includes(packRes.sha256) &&
+        wsWithTok === 'ws://127.0.0.1:9223/?token=abc123',
+      'cli.mjs init --dry-run、纯 Node 扩展 ZIP+SHA256 打包（含 16/48/128 图标）与 ws-client token URL 全部通过',
+      `zip=${packRes.zipBytes}B files=${packRes.fileCount}`,
+    );
+  }
+
   if (mainBridge) {
     const sd = await httpReq(HTTP_PORT, 'POST', '/shutdown', {
       headers: { 'content-type': 'application/json' },
@@ -2808,6 +3037,9 @@ try {
 } finally {
   if (strictBridge) strictBridge.child.kill('SIGKILL');
   if (mainBridge) mainBridge.child.kill('SIGKILL');
+  try {
+    rmSync(TEST_STATE_DIR, { recursive: true, force: true });
+  } catch {}
 }
 
 console.log(fails ? `\n✗ 自检失败：${fails} 项` : '\n✓ 全部自检通过');

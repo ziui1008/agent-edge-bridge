@@ -39,7 +39,7 @@
     details { margin-top: 8px; font-size: 12px; }
     summary { cursor: pointer; opacity: .78; user-select: none; }
     .ws-edit { margin-top: 6px; display: flex; gap: 6px; }
-    input[type="text"] {
+    input[type="text"], input[type="password"] {
       flex: 1; padding: 4px 6px; border-radius: 5px; font: 12px Consolas, monospace;
       border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
       background: transparent; color: inherit;
@@ -68,13 +68,17 @@
     <button id="detachAll">断开调试条</button>
   </div>
   <details>
-    <summary>修改桥地址</summary>
+    <summary>桥地址与安全令牌（Strict 模式配对）</summary>
     <div class="ws-edit">
       <input id="wsInput" type="text" placeholder="ws://127.0.0.1:9223">
       <button id="saveWs">保存</button>
     </div>
+    <div class="ws-edit">
+      <input id="tokenInput" type="password" placeholder="可选：edge-ctl token show 获取本机令牌">
+      <button id="saveToken">配对</button>
+    </div>
   </details>
-  <div class="hint">CLI <code>edge-ctl doctor</code> 一键诊断；<code>edge-ctl trace</code> 查看近 200 条 RPC 延迟与错误。</div>
+  <div class="hint">CLI <code>edge-ctl doctor</code> 一键诊断；<code>edge-ctl token show</code> 查看本机令牌。</div>
   <script src="popup.js"></script>
 </body>
 </html>

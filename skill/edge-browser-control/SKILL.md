@@ -3,7 +3,7 @@ name: edge-browser-control
 description: Controls the user's real, already-open Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge (zero-bar read/snapshot across iframes/Shadow DOM, Vue/React fill, concurrent tab leases, silent audio capture, network/console, shot/PDF). Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v1.8.0）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.0.0）
 
 用于在**不重启浏览器**的前提下操作用户正在用的 Edge 或 Chrome（带真实登录态），支持**同窗口多标签页并发由不同 Agent 操控**。
 统一权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（全局命令 `edge-ctl` 已加入 PATH，计划任务 `Agent-Edge-Bridge` 后台守护）。
@@ -30,11 +30,11 @@ description: Controls the user's real, already-open Edge (edge-bridge) or Chrome
    - `edge_eval`：页面 JS 求值（无引号烦恼）
    - `edge_act`：单步或 `steps[]` 批处理（支持 `continueOnError`、`wake: true`、`autoWaitMs` [默认 `1000ms`，`0` 关闭]、`locator` 语义定位），包含 `nav` / `hover*` / `click*` / `dom_click` / `fill` / `fill_ref` / `select` / `upload` / `drag` / `type` / `press` / `scroll` / `wait` / `dialog_*` / `storage_set` / `detach`。**动作引擎自愈**：CDP 点击遇遮挡或超时自动回退 `dom-fallback`；`dom.fill` 遇复杂编辑器（`ProseMirror`/`CodeMirror`/`monaco`/`ql-editor` 等）或写入被框架拒收自动降级 CDP 键入，统一返回 `via` 与 `fallbackReason`。
    - `edge_shot`：窗口短时焦点锁 + `captureWithPrimer` 连截稳态截图（`pendingDrain` 排空 + 自适应 `primerMs`，消除后台 5 连截第 5 帧尖刺；`mark: true` 自动叠加 Set-of-Mark 编号框；支持 `ref` 精准截元素及 `wake: true`），或 `format: "pdf"` 导出 PDF
-   - `edge_net`：`net_start` / `net_stop` / `net_list` / `net_body`（CDP 抓包），`light_net_start` / `light_net_stop` / `light_net_list`（零黄条 Fetch/XHR 轻嗅探），`mock_add` / `mock_list` / `mock_clear`（CDP `Fetch` 请求拦截/Mock），`console_start` / `console_stop` / `console_list`
+   - `edge_net`：`net_start` / `net_stop` / `net_list` / `net_body`（CDP 抓包），**`light_net_start` / `light_net_stop` / `light_net_list`（零黄条页面级 Fetch/XHR 轻嗅探）**，**`mock_add` / `mock_list` / `mock_clear`（CDP `Fetch` 请求拦截、JSON Mock、屏蔽与改写请求头）**，`console_start` / `console_stop` / `console_list`
    - `edge_rpc`：底层 RPC / CDP 透传
-   - `capture_page_audio`：静默后台抓音与 HLS/`.m3u8` 原生分片拼装（可选 `remux: true` 调本机 `ffmpeg` 转封，保存至 `Downloads/agent_edge_audio/`，零 Base64）
+   - `capture_page_audio`：静默后台抓音与 **HLS / `.m3u8` 流媒体捕获**（支持 AES-128 Web Crypto 解密、分片拼装与可选本机 `ffmpeg` 无损转封 `remux: true`；保存至 `Downloads/agent_edge_audio/`，返回本地 `filePath` 而非 Base64）
    - `cleanup_downloaded_audio`：安全清理已下载音频（严格限定在 `Downloads/agent_edge_audio/`，支持按 `filePath` / `filePaths` / `downloadId` / `all: true` 删文件并擦除下载记录）
-   - `edge_download`：通用文件下载跟踪与清理（`download` / `wait_click` / `list` / `cleanup`，严格限定在 `Downloads/agent_edge_downloads/`）
+   - `edge_download`：通用文件下载跟踪与清理（`download` 直链下载 / `wait_click` 点击元素等待触发下载 / `list` / `cleanup`；统一收口至受限目录 `Downloads/agent_edge_downloads/`，沿用严格防遍历与防符号链接清理）
 
 2. **全局 CLI（`edge-ctl`）**：检测到 `9224` 离线时自动触发计划任务 `Agent-Edge-Bridge`：
 
@@ -56,15 +56,15 @@ edge-ctl detach --all                                       # 9. 摘掉所有黄
 
 | 场景 | 命令 |
 | --- | --- |
-| 生命周期 & 历史 | `health` · `start` · `stop` · `restart` · `tabs` · `claim` · `release` · `leases` · `open <url> [--bg]` · `close` · `back` · `forward` · `reload [--hard]` · `detach --all` |
+| 生命周期 & 诊断 & 守护 | `health` · `doctor [--json]` · `trace [--limit N] [--errors]` · `service install\|status\|uninstall\|render` · `token status\|show\|path\|rotate` · `start` · `stop` · `restart` · `tabs` · `claim` · `release` · `leases` · `open <url> [--bg]` · `close` · `back` · `forward` · `reload [--hard]` · `detach --all` |
 | 零黄条探测 & 存储 | `read <tab> [--sel] [--no-frames] [--wake]` · `snapshot <tab> [--viewport] [--root <css>] [--filter kw] [--diff] [--role <r> --name <n> --label <l> --exact] [--locator <json>] [--no-frames] [--wake]` · `fetch <tab> <url> [--method POST] [--wake]` · `storage get\|set <tab> [key] [val] [--session] [--values] [--wake]` · `cookies <tab> [--domain d]` |
 | 表单 & 弹窗 & 交互 | `hover*` · `click-ref` · `fill` / `fill-ref` · `click-sel` · `click-text [--exact\|--right\|--double]` · `dom-click`（均支持 `--role/--name/--label/--locator/--auto-wait/--wake`）· `select <tab> ["<css>"\|--target-label <l>] --value\|--label\|--index [--auto-wait ms] [--wake]` · `upload` · `drag` · `scroll <tab> <dy> [--wake]` · `dialog auto\|status\|accept\|dismiss <tab>` · `press` · `wait [--sel\|--hidden\|--text\|--url\|--role/--name] [--wake]` |
-| 音频抓取 & 清理 | `capture-audio <tab> [--no-frames] [--no-trigger] [--wait <ms>] [--timeout <ms>] [--sel <css>] [--pattern <re>] [--wake]` · `cleanup-audio [<filePath...>] [--file <path>] [--download-id <id>] [--all]` |
-| 抓包 & 控制台 | `net start\|stop\|list\|body <tab>` · `console start\|stop\|list <tab> [--level error]` |
+| 音频/HLS & 通用下载 | `capture-audio <tab> [--remux --remux-format mp4\|mp3] [--wake]` · `cleanup-audio [<path...>] [--download-id <id>] [--all]` · `download <start <url> \| wait-click <tab> [sel] \| list \| cleanup>` |
+| 抓包 / Mock / 控制台 | `net start\|stop\|list\|body\|light-start\|light-stop\|light-list <tab>` · `mock add\|list\|clear <tab> [<pattern>] [--json-body "..."] [--block]` · `console start\|stop\|list <tab> [--level error]` |
 | 截图 / PDF / 批量 | `shot <tab> [out] [--mark] [--ref e1\|--sel\|--clip\|--full\|--jpeg] [--wake]` · `pdf <tab> [out.pdf]` · `batch <steps.json \| --stdin>` |
 | 底层透传 | `edge-ctl rpc <method> key=val \| -f f.json \| --stdin` · `edge-ctl cdp <tab> <Method> key=val \| --stdin` |
 
-JS 代码可直接导入：`runtime/bridge/client.mjs`。
+JS 代码可直接导入：[client.mjs](../../bridge/client.mjs)。
 
 ## 听力题 / 音频题标准工作流
 
@@ -84,5 +84,5 @@ JS 代码可直接导入：`runtime/bridge/client.mjs`。
 
 - 刚升级扩展后，请在 Edge 的 `edge://extensions/`（以及 Chrome 的 `chrome://extensions/`）点一下 **Agent Edge Bridge** 刷新 🔄 以激活新版本。
 - `chrome.debugger` 无法访问 `edge://` 或 `chrome://` 页面。
-- 日志位置：`runtime\bridge\bridge.log`（超过 1 MB 自动轮转为 `.1`）；开机自启管理：`install-autostart.ps1 [-Status|-Uninstall]`；macOS/Linux 启动脚本：`start-bridge.sh [start|stop|restart|status]`。
-- 若启用鉴权，可设置环境变量 `BRIDGE_TOKEN`（WS/HTTP 全端点生效）；双浏览器或多 Profile 并存时可用 `--browser edge|chrome` / `BRIDGE_BROWSER` 或 `--client <id>` / `BRIDGE_CLIENT_ID` 路由指定实例（`BRIDGE_PREFER_BROWSER=edge|chrome|none` 可配置默认主浏览器偏好）。
+- 日志位置：`runtime\bridge\bridge.log`（超过 1 MB 自动轮转为 `.1`）；跨平台开机自启统一管理：`edge-ctl service install|status|uninstall|render`（Windows 计划任务 / macOS `launchd` / Linux `systemd --user`）。
+- 安全令牌与双轨协议（`v2.0.0`）：首次启动自动在 `~/.agent-edge-bridge/token` 生成仅当前用户可读的 64 位本地令牌，默认 `dual` 模式对 `/v2/*` 规范接口强制 Bearer 鉴权，同时完整保留 `v1` 兼容层确保既有脚本平滑过渡（`--strict-auth` 或 `BRIDGE_TOKEN` 可开启全端点+WS 严格强制，`--compat-v1-no-auth` 可关闭令牌校验；`edge-ctl token show` 查看令牌以便扩展 Popup 配对）。双浏览器并存时可用 `--browser edge|chrome` / `BRIDGE_BROWSER` 或 `--client <id>` / `BRIDGE_CLIENT_ID` 路由，租约按 `${clientId}:${tabId}` 命名空间严格隔离。

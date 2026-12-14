@@ -56,8 +56,9 @@ export function scheduleReconnect() {
 
 export async function loadConfig() {
   try {
-    const data = await chrome.storage.local.get(['wsUrl', 'clientId']);
+    const data = await chrome.storage.local.get(['wsUrl', 'clientId', 'bridgeToken']);
     if (data.wsUrl) wsState.wsUrl = data.wsUrl;
+    if (typeof data.bridgeToken === 'string') wsState.token = data.bridgeToken.trim();
     if (data.clientId) {
       wsState.clientId = data.clientId;
     } else {
@@ -66,6 +67,19 @@ export async function loadConfig() {
     }
   } catch {
     if (!wsState.clientId) wsState.clientId = Math.random().toString(36).slice(2, 10);
+  }
+}
+
+export function buildWsConnectUrl(baseWsUrl, token) {
+  const raw = String(baseWsUrl || '').trim();
+  const tok = String(token || '').trim();
+  if (!tok) return raw;
+  try {
+    const u = new URL(raw);
+    if (!u.searchParams.has('token')) u.searchParams.set('token', tok);
+    return u.toString();
+  } catch {
+    return raw;
   }
 }
 
@@ -93,7 +107,7 @@ export function connect() {
   wsState.connecting = true;
   let sock;
   try {
-    sock = new WebSocket(wsState.wsUrl);
+    sock = new WebSocket(buildWsConnectUrl(wsState.wsUrl, wsState.token));
     wsState.socket = sock;
   } catch (e) {
     wsState.connecting = false;
@@ -212,6 +226,7 @@ export function getStatusSnapshot() {
     version: manifestVer,
     clientId: wsState.clientId || 'ext',
     wsUrl: wsState.wsUrl,
+    hasToken: !!wsState.token,
     connected: !!(wsState.socket && wsState.socket.readyState === WebSocket.OPEN),
     lastError: wsState.lastError,
     lastConnectedAt: wsState.lastConnectedAt,
@@ -224,6 +239,23 @@ export function setWsUrlAndReconnect(url) {
   wsState.wsUrl = url;
   try {
     chrome.storage.local.set({ wsUrl: url });
+  } catch {
+    /* ignore */
+  }
+  try {
+    wsState.socket && wsState.socket.close();
+  } catch {
+    /* ignore */
+  }
+  wsState.connecting = false;
+  wsState.reconnectAttempt = 0;
+  setTimeout(connect, 300);
+}
+
+export function setTokenAndReconnect(token) {
+  wsState.token = String(token || '').trim();
+  try {
+    chrome.storage.local.set({ bridgeToken: wsState.token });
   } catch {
     /* ignore */
   }

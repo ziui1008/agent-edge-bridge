@@ -1,4 +1,4 @@
-// popup.js — v1.8.0 扩展实时状态看板（主备/租约/近况错误/一键摘除调试条）
+// popup.js — v2.0.0 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
 const $ = (id) => document.getElementById(id);
 
 let wsInputInitialized = false;
@@ -77,7 +77,8 @@ async function refresh() {
     const isPrimary = selfExt ? !!selfExt.isPrimary : health.extension?.clientId === st.clientId;
     $('roleBadge').textContent = isPrimary ? 'Primary' : 'Standby';
     $('roleBadge').className = 'badge ' + (isPrimary ? 'primary' : 'standby');
-    $('bridgeInfo').textContent = `v${health.version || '?'} · ${health.memoryRssMB ?? '?'} MB · RPC ${health.rpcCount ?? 0}`;
+    const authTag = health.authMode ? ` · ${health.authMode}` : '';
+    $('bridgeInfo').textContent = `v${health.version || '?'}${authTag} · ${health.memoryRssMB ?? '?'} MB · RPC ${health.rpcCount ?? 0}`;
     $('leases').textContent = `${health.activeLeases ?? 0} 租约 / ${health.extensionCount ?? 1} 端`;
   } else {
     $('roleBadge').textContent = '已连接';
@@ -142,6 +143,18 @@ $('saveWs').addEventListener('click', async () => {
   if (!/^wss?:\/\//i.test(val)) return;
   try {
     await chrome.runtime.sendMessage({ type: 'setWsUrl', wsUrl: val });
+  } catch {
+    /* ignore */
+  }
+  setTimeout(refresh, 700);
+});
+
+$('saveToken').addEventListener('click', async () => {
+  const val = $('tokenInput').value.trim();
+  try {
+    await chrome.runtime.sendMessage({ type: 'setToken', token: val });
+    $('tokenInput').value = '';
+    $('tokenInput').placeholder = val ? '已保存并重新配对' : '已清除令牌';
   } catch {
     /* ignore */
   }

@@ -1,18 +1,22 @@
 {
   "mcpServers": {
     "edge-bridge": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "<PATH_TO_AGENT_EDGE_BRIDGE>/bridge/mcp-server.mjs"
+        "-y",
+        "agent-edge-bridge",
+        "mcp"
       ],
       "env": {
         "BRIDGE_BROWSER": "edge"
       }
     },
     "chrome-bridge": {
-      "command": "node",
+      "command": "npx",
       "args": [
-        "<PATH_TO_AGENT_EDGE_BRIDGE>/bridge/mcp-server.mjs"
+        "-y",
+        "agent-edge-bridge",
+        "mcp"
       ],
       "env": {
         "BRIDGE_BROWSER": "chrome"

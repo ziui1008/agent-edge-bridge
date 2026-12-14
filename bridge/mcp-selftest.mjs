@@ -70,9 +70,9 @@ try {
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
   assert(
     init.result?.serverInfo?.name === 'edge-bridge' &&
-      init.result?.serverInfo?.version === '1.8.0' &&
-      /^1\.8\./.test(init.result?.serverInfo?.version || ''),
-    'initialize 返回 edge-bridge v1.8.0',
+      init.result?.serverInfo?.version === '2.0.0' &&
+      /^2\./.test(init.result?.serverInfo?.version || ''),
+    'initialize 返回 edge-bridge v2.0.0',
     init.result?.serverInfo?.version || '',
   );
   notify('notifications/initialized', {});
@@ -115,7 +115,7 @@ try {
       edgeNetTool?.inputSchema?.properties?.action?.enum?.includes('light_net_start') &&
       edgeNetTool?.inputSchema?.properties?.action?.enum?.includes('mock_add') &&
       edgeDlTool?.inputSchema?.properties?.action?.enum?.includes('wait_click'),
-    'tools schema 严格 additionalProperties:false 且包含 v1.8.0 (light_net/mock/download/trace) 参数',
+    'tools schema 严格 additionalProperties:false 且包含 v1.8/v2.0 (light_net/mock/download/trace) 参数',
   );
 
   await request('tools/call', { name: 'edge_tabs', arguments: { action: 'detach_all' } });
@@ -123,7 +123,7 @@ try {
   const healthRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'health' } });
   const healthObj = JSON.parse(healthRes.result?.content?.[0]?.text || '{}');
   const extVer = String(healthObj.extension?.version || '');
-  const extIsV17 = /^1\.[78]\./.test(extVer);
+  const extIsV17 = /^(1\.[7-9]|2\.)\./.test(extVer);
 
   const traceRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'trace', limit: 10 } });
   const traceObj = JSON.parse(traceRes.result?.content?.[0]?.text || '{}');
@@ -155,7 +155,7 @@ try {
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
   if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v1.8.0）`);
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.0.0）`);
   } else {
     let snap = {};
     try {

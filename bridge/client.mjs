@@ -1,19 +1,22 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v1.8.0）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.0.0）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
 //   2) click 单次 RPC + 内建按压抖动（不发 mouseMoved，避开 hidden 5s 卡顿）；scroll 后台自动降级 DOM 滚动
-//   3) node:http Keep-Alive 连接池 + Tab 独占租约 (claimTab / releaseTab / agentId)
+//   3) node:http Keep-Alive 连接池 + 复合 ${clientId}:${tabId} 独占租约 + 本机令牌自动鉴权 + /v2/* 协议支持
 
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { openSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readLocalToken } from './auth.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BRIDGE = (process.env.BRIDGE_HTTP || 'http://127.0.0.1:9224').replace(/\/$/, '');
-const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
+function resolveAuthToken() {
+  return readLocalToken().token;
+}
 function normalizeBrowserName(v) {
   if (v == null) return '';
   const s = String(v).trim().toLowerCase();
@@ -88,8 +91,9 @@ function request(method, path, { body, timeoutMs = 30000, headers: extraHeaders 
     headers['content-type'] = 'application/json';
     headers['content-length'] = payload.length;
   }
-  if (AUTH_TOKEN) {
-    headers.authorization = `Bearer ${AUTH_TOKEN}`;
+  const authToken = resolveAuthToken();
+  if (authToken) {
+    headers.authorization = `Bearer ${authToken}`;
   }
   if (extraHeaders) {
     for (const [k, v] of Object.entries(extraHeaders)) {
@@ -189,6 +193,89 @@ export async function rpc(
 export async function health() {
   const { buf } = await request('GET', '/health', { timeoutMs: 4000 });
   return JSON.parse(buf.toString('utf8'));
+}
+
+export async function v2Health() {
+  const { status, buf } = await request('GET', '/v2/health', { timeoutMs: 4000 });
+  const j = JSON.parse(buf.toString('utf8'));
+  if (!j.ok) {
+    const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
+    if (j.error?.code) err.code = j.error.code;
+    throw err;
+  }
+  return j;
+}
+
+export async function v2ListTabs({ waitConnectMs = 0, clientId = defaultClientId, browser = defaultBrowser } = {}) {
+  const qs = new URLSearchParams();
+  if (waitConnectMs > 0) qs.set('waitConnectMs', String(waitConnectMs));
+  if (clientId) qs.set('clientId', String(clientId).trim());
+  if (browser) qs.set('browser', normalizeBrowserName(browser));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { status, buf } = await request('GET', `/v2/tabs${suffix}`, { timeoutMs: 12000 });
+  const j = JSON.parse(buf.toString('utf8'));
+  if (!j.ok) {
+    const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
+    if (j.error?.code) err.code = j.error.code;
+    throw err;
+  }
+  return j;
+}
+
+export async function v2Rpc(
+  method,
+  params = {},
+  timeoutMs = 30000,
+  waitConnectMs = 0,
+  clientId = defaultClientId,
+  agentId = defaultAgentId,
+  browser = defaultBrowser,
+) {
+  const effClientId = clientId ? String(clientId).trim() : '';
+  const effBrowser = normalizeBrowserName(browser);
+  const effAgent = agentId ? String(agentId).trim() : '';
+  const effTimeoutMs = params?.wake === true ? Math.max(Number(timeoutMs) || 30000, 30000) : timeoutMs;
+  const bodyObj = {
+    method,
+    params,
+    timeoutMs: effTimeoutMs,
+    ...(waitConnectMs > 0 ? { waitConnectMs } : {}),
+    ...(effClientId ? { clientId: effClientId } : {}),
+    ...(effBrowser ? { browser: effBrowser } : {}),
+    ...(effAgent ? { agentId: effAgent } : {}),
+  };
+  const { status, buf } = await request('POST', '/v2/rpc', {
+    body: bodyObj,
+    timeoutMs: effTimeoutMs + waitConnectMs + 2000,
+    headers: effAgent ? { 'x-agent-id': effAgent } : null,
+  });
+  const j = JSON.parse(buf.toString('utf8'));
+  if (!j.ok) {
+    const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
+    if (j.error?.code) err.code = j.error.code;
+    if (j.error?.details !== undefined) err.details = j.error.details;
+    throw err;
+  }
+  return j;
+}
+
+export async function v2Trace({ limit = 50, onlyErrors = false, method = '', browser = '', clientId = '', clear = false } = {}) {
+  const qs = new URLSearchParams();
+  if (limit != null) qs.set('limit', String(limit));
+  if (onlyErrors) qs.set('onlyErrors', '1');
+  if (method) qs.set('method', String(method));
+  if (browser) qs.set('browser', normalizeBrowserName(browser));
+  if (clientId) qs.set('clientId', String(clientId).trim());
+  if (clear) qs.set('clear', '1');
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const { status, buf } = await request('GET', `/v2/trace${suffix}`, { timeoutMs: 5000 });
+  const j = JSON.parse(buf.toString('utf8'));
+  if (!j.ok) {
+    const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
+    if (j.error?.code) err.code = j.error.code;
+    throw err;
+  }
+  return j;
 }
 
 export async function trace({ limit = 50, onlyErrors = false, method = '', browser = '', clientId = '', clear = false } = {}) {

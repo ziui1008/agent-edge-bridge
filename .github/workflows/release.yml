@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify tag matches package.json & extension/manifest.json
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          EXT_VER="$(node -p "require('./extension/manifest.json').version")"
+          echo "tag=$TAG_VER pkg=$PKG_VER ext=$EXT_VER"
+          if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$EXT_VER" ]; then
+            echo "Version mismatch!"
+            exit 1
+          fi
+
+      - name: Run full selftest suite
+        run: npm test
+
+      - name: Pack store-ready extension ZIP & SHA256SUMS
+        run: npm run pack:extension
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/agent-edge-bridge-extension-*.zip \
+            dist/SHA256SUMS.txt \
+            --title "Agent Edge Bridge ${GITHUB_REF_NAME}" \
+            --generate-notes

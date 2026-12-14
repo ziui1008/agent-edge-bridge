@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v1.8.0)
+# Agent Edge Bridge (v2.0.0)
 
 [English](#english) | [中文](#中文)
 
@@ -12,6 +12,11 @@
 
 ### Highlights
 
+- **Zero-Clone `npx` Distribution, Cross-Platform Daemons & `/v2/*` Dual-Track Security (v2.0.0)**:
+  - **`npx agent-edge-bridge init` & `npx -y agent-edge-bridge mcp`**: One-command onboarding that exports the unpacked MV3 extension to `~/.agent-edge-bridge/extension`, generates a per-user local token, registers MCP configs for **Antigravity, Claude Code, Cursor, Codex CLI, and Windsurf** (with automatic `.bak` backup & idempotent JSON/TOML merging), and installs background autostart.
+  - **Cross-Platform User Daemon Parity (`edge-ctl service install|status|uninstall|render`)**: Unified zero-dep management for Windows Task Scheduler (`wscript` hidden), macOS `launchd` (`~/Library/LaunchAgents/*.plist`), and Linux `systemd --user` (`~/.config/systemd/user/*.service`).
+  - **Auto Local Auth Token + `/v2/*` Dual-Track Protocol**: Generates `~/.agent-edge-bridge/token` (`0600`) on first launch; `/v2/health`, `/v2/tabs`, `/v2/rpc`, `/v2/trace`, `/v2/shot`, `/v2/shutdown` enforce Bearer auth with normalized `{ ok, apiVersion, requestId, data, meta }` / `{ error: { code, message } }` envelopes and `${clientId}:${tabId}` composite multi-browser leases, while keeping full `v1` compatibility (`dual` default, `--strict-auth` full lockdown, `--compat-v1-no-auth` opt-out).
+  - **CI/Release Automation & Store-Ready Packaging**: Built-in zero-dep ZIP/SHA256 packager (`npm run pack:extension`), `16/48/128` icons, cross-OS GitHub Actions matrix (`win/mac/linux × Node 18/20/22/24`), and Chrome Web Store / Edge Add-ons compliance docs (`docs/PRIVACY.md`, `docs/STORE_LISTING.md`).
 - **Zero External Dependencies & Zero Build**: Pure Node.js standard library (`node >= 18`, no `npm install`) and native MV3 ESM extension (`manifest.json` `"type": "module"`, `minimum_chrome_version: "116"`, split across `extension/background.js` + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`).
 - **Zero-Bar Network Sniffer, CDP Fetch Mock, General Downloads & Observability (v1.8.0)**:
   - **Zero-Yellow-Bar Light Network Sniffer (`edge_net`: `light_net_*`)**: Main-world Fetch/XHR hook capturing method, URL, status, duration, and body previews (auto-filtering static assets) with zero `chrome.debugger` attach.
@@ -44,38 +49,49 @@
 
 ```text
 agent-edge-bridge/
+├── .github/workflows/            # Cross-OS CI matrix & tag-triggered GitHub Release
+├── docs/
+│   ├── PRIVACY.md                # Bilingual Privacy Policy (zero telemetry, 127.0.0.1 only)
+│   └── STORE_LISTING.md          # Chrome Web Store & Edge Add-ons submission guide
 ├── LICENSE                       # MIT License
 ├── README.md                     # Bilingual documentation
-├── package.json                  # Zero-dependency ESM package & bin entries (v1.7.0)
+├── package.json                  # Zero-dependency ESM package & bin entries (v2.0.0)
 ├── install.ps1                   # Windows one-click installer / uninstaller (UTF-8 BOM)
-├── mcp-config.example.json       # MCP client configuration template
+├── mcp-config.example.json       # MCP client configuration template (npx & local)
 ├── bridge/
-│   ├── bridge.mjs                # Local WS(:9223) + HTTP(:9224) daemon
+│   ├── cli.mjs                   # Unified `npx agent-edge-bridge` entrypoint (init/mcp/wizard/pack-extension)
+│   ├── bridge.mjs                # Local WS(:9223) + HTTP(:9224) daemon (/v2/* + v1 dual-track)
+│   ├── auth.mjs                  # Local token file generator (~/.agent-edge-bridge/token) & timing-safe compare
+│   ├── service.mjs               # Cross-platform daemon manager (Windows schtasks / macOS launchd / Linux systemd)
+│   ├── wizard.mjs                # Multi-client MCP wizard (Antigravity / Claude Code / Cursor / Codex / Windsurf)
+│   ├── pack-extension.mjs        # Zero-dep deterministic ZIP + SHA256 store packager
 │   ├── ws-lite.mjs               # Minimal RFC 6455 WebSocket server
-│   ├── client.mjs                # Zero-dependency Node.js client library
+│   ├── client.mjs                # Zero-dependency Node.js client library (v1 + v2 helpers)
 │   ├── ctl.mjs                   # CLI entrypoint (edge-ctl)
-│   ├── mcp-server.mjs            # Stdio MCP Server (9 cohesive tools)
+│   ├── mcp-server.mjs            # Stdio MCP Server (10 cohesive tools)
 │   ├── start-bridge.ps1          # Windows daemon manager
 │   ├── start-bridge.sh           # macOS / Linux daemon manager
 │   ├── install-autostart.ps1     # Windows user-level Task Scheduler setup
 │   ├── bridge-hidden.vbs         # Windowless Windows launcher
-│   ├── selftest.mjs              # Isolated offline security, ESM & protocol suite (85 assertions)
+│   ├── selftest.mjs              # Isolated offline security, ESM, v1.8 & v2.0 suite (102 assertions)
 │   ├── mcp-selftest.mjs          # Live MCP stdio end-to-end test
 │   └── smoke.mjs                 # Live browser smoke test
 ├── extension/
-│   ├── manifest.json             # MV3 ESM manifest ("type": "module", min Chrome 116)
+│   ├── manifest.json             # MV3 ESM manifest v2.0.0 ("type": "module", min Chrome 116)
+│   ├── icons/                    # Store-compliant 16 / 48 / 128 PNG icons
 │   ├── background.js             # Synchronous top-level MV3 SW entrypoint
 │   ├── popup.html
 │   ├── popup.js
 │   └── src/                      # Acyclic native ESM modules (zero build)
 │       ├── state.js              # Shared state Maps, LRU caches & constants
-│       ├── utils.js              # Logging, sleep & chrome.scripting helpers
-│       ├── ws-client.js          # WebSocket reconnect, heartbeat & 3-hop error metadata
-│       ├── cdp.js                # chrome.debugger & net/console/dialog/eval/nav/pdf
-│       ├── tabs.js               # listTabs, withWindowFocusLock & ensureTabAwake (R3)
-│       ├── snapshot.js           # dom.read, Snapshot 3.0, diff & locator (R4)
-│       ├── actions.js            # autoWaitMs, self-healing click/fill & captureWithPrimer (R5)
-│       └── media.js              # Silent audio capture & confined cleanup
+│       ├── utils.js              # Logging, sleep, UTF-8 Base64 & chrome.scripting helpers
+│       ├── ws-client.js          # WebSocket reconnect, token pairing & 3-hop error metadata
+│       ├── cdp.js                # chrome.debugger, Fetch Mock & net/console/dialog/eval/nav/pdf
+│       ├── tabs.js               # listTabs, withWindowFocusLock & ensureTabAwake
+│       ├── snapshot.js           # dom.read, Snapshot 3.0, diff & locator
+│       ├── actions.js            # autoWaitMs, self-healing click/fill & captureWithPrimer
+│       ├── media.js              # Silent audio/HLS capture & confined general downloads
+│       └── network.js            # Zero-yellow-bar MAIN-world Fetch/XHR light sniffer
 └── skill/
     └── edge-browser-control/
         └── SKILL.md              # Antigravity / Agent skill definition
@@ -83,7 +99,24 @@ agent-edge-bridge/
 
 ### Quick Start
 
-#### Option A: Windows One-Click (Antigravity / CLI)
+#### Option A: Zero-Clone `npx` Quick Start (Windows / macOS / Linux — Recommended)
+
+```bash
+# 1. Interactive setup: exports extension to ~/.agent-edge-bridge/extension,
+#    creates local token, configures your MCP client(s), and installs autostart
+npx agent-edge-bridge init
+
+# Non-interactive example:
+npx agent-edge-bridge init --yes --client antigravity,claude-code,cursor --browser both
+```
+
+2. Load the exported extension (`~/.agent-edge-bridge/extension`) in Edge (`edge://extensions/`) or Chrome (`chrome://extensions/`) with **Developer mode** -> **Load unpacked**.
+3. Verify end-to-end health:
+   ```bash
+   npx agent-edge-bridge doctor
+   ```
+
+#### Option B: Windows Local Clone One-Click (Antigravity / CLI)
 
 1. Download and unzip the release (or clone this repo).
 2. Run the installer in PowerShell:
@@ -122,19 +155,20 @@ agent-edge-bridge/
    }
    ```
 
-### MCP Tools (9 Cohesive Tools)
+### MCP Tools (10 Cohesive Tools)
 
 | Tool | Purpose |
 | --- | --- |
-| `edge_tabs` | `list` (includes `discarded`, `frozen`, `autoDiscardable`), `health`, `open`, `close`, `close_blanks`, `activate`, `focus`, `back`, `forward`, `reload`, `detach`, `detach_all`, `claim`, `release`, `leases` |
+| `edge_tabs` | `list` (includes `discarded`, `frozen`, `autoDiscardable`), `health`, `trace` (ring buffer + p50/p95), `open`, `close`, `close_blanks`, `activate`, `focus`, `back`, `forward`, `reload`, `detach`, `detach_all`, `claim`, `release`, `leases` |
 | `edge_read` | Zero-yellow-bar `read` (`includeFrames`, `wake`), `snapshot` (Snapshot 3.0: `diff`, `locator`, nested Shadow DOM, `scrollContainers`, `aria-*`, `wake`), `fetch`, `storage`, `cookies` |
 | `edge_eval` | Evaluate JavaScript in the active/target tab with live cookies |
 | `edge_act` | Single action or `steps[]` batch (`continueOnError`, `wake`, `autoWaitMs`, `locator`): `nav`, `hover*`, `click*`, `dom_click`, `fill*`, `select`, `upload`, `drag`, `type`, `press`, `scroll`, `wait`, `dialog_*`, `storage_set`, `detach` |
 | `edge_shot` | Primer-stabilized screenshot (`png`/`jpeg`, `autoFocus`/`restoreFocus`, `mark: true` Set-of-Mark, `ref`/`selector`/`clip`, `wake`) or `format: "pdf"` |
-| `edge_net` | Bounded `net_start`/`net_stop`/`net_list`/`net_body` & `console_start`/`console_stop`/`console_list` |
+| `edge_net` | CDP `net_start`/`net_stop`/`net_list`/`net_body`, zero-bar `light_net_start`/`light_net_stop`/`light_net_list`, CDP Fetch `mock_add`/`mock_list`/`mock_clear`, and `console_*` |
 | `edge_rpc` | Direct bridge RPC or raw CDP command escape hatch |
-| `capture_page_audio` | Silent cross-frame audio sniffing & Edge native download to `Downloads/agent_edge_audio/` returning local `filePath` (zero Base64) |
-| `cleanup_downloaded_audio` | Strictly confined cleanup for `Downloads/agent_edge_audio/` temp files & Edge download records (`filePath`/`filePaths`/`downloadId`/`all`) |
+| `capture_page_audio` | Silent cross-frame audio & HLS/m3u8 (AES-128 + optional `ffmpeg` remux) extraction to `Downloads/agent_edge_audio/` returning local `filePath` (zero Base64) |
+| `cleanup_downloaded_audio` | Strictly confined cleanup for `Downloads/agent_edge_audio/` temp files & download records (`filePath`/`filePaths`/`downloadId`/`all`) |
+| `edge_download` | Confined general file download tracking (`download`, `wait_click`, `list`, `cleanup`) isolated to `Downloads/agent_edge_downloads/` |
 
 ### CLI Quick Reference (`edge-ctl`)
 
@@ -172,7 +206,9 @@ New `v1.7.0` flags: `--wake`, `--diff`, `--locator '<json>'`, `--role <r>`, `--n
 | `BRIDGE_WS_PORT` | `9223` | Extension WebSocket port |
 | `BRIDGE_HTTP_PORT` | `9224` | Local HTTP RPC port |
 | `BRIDGE_HTTP` | `http://127.0.0.1:9224` | Client/CLI target URL |
-| `BRIDGE_TOKEN` | *(empty)* | Optional Bearer/query auth token for all endpoints |
+| `BRIDGE_TOKEN` | *(auto file)* | Explicit Bearer/query token (forces `strict` auth mode; otherwise auto-reads `~/.agent-edge-bridge/token`) |
+| `BRIDGE_AUTH_MODE` | `dual` | `dual` (`/v2/*` requires token, `v1` compat track), `strict` (all HTTP + WS require token), or `none` (`--compat-v1-no-auth`) |
+| `BRIDGE_TOKEN_FILE` | `~/.agent-edge-bridge/token` | Override local per-user token file path |
 | `BRIDGE_CLIENT_ID` | *(empty)* | Route requests to a specific extension `clientId` (overrides `BRIDGE_BROWSER`) |
 | `BRIDGE_BROWSER` | *(empty)* | Route requests to a specific browser type (`edge`, `chrome`, etc.) |
 | `BRIDGE_PREFER_BROWSER` | `edge` | Preferred primary browser when multiple browsers connect (`edge`, `chrome`, or `none`) |
@@ -196,7 +232,12 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
 
 ### 核心特性
 
-- **零第三方依赖与原生 MV3 ESM 模块化（v1.8.0）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
+- **`npx` 零克隆分发、跨平台守护与 `/v2/*` 双轨安全协议（v2.0.0）**：
+  - **`npx agent-edge-bridge init` & `npx -y agent-edge-bridge mcp`**：一键导出解压缩扩展至 `~/.agent-edge-bridge/extension`、生成本机密钥、为 **Antigravity / Claude Code / Cursor / Codex CLI / Windsurf** 安全合并 MCP 配置（自动 `.bak` 备份 + JSON/TOML 幂等写入）并注册开机自启。
+  - **三端统一守护管理（`edge-ctl service install|status|uninstall|render`）**：零依赖统一驱动 Windows 计划任务（`wscript` 无黑框）、macOS `launchd`（`~/Library/LaunchAgents/*.plist`）与 Linux `systemd --user`（`~/.config/systemd/user/*.service`）。
+  - **本机自动令牌 + `/v2/*` 双轨兼容协议**：首次启动自动生成 `~/.agent-edge-bridge/token`（`0600`），`/v2/health`、`/v2/tabs`、`/v2/rpc`、`/v2/trace`、`/v2/shot`、`/v2/shutdown` 默认强制 Bearer 鉴权与标准化响应信封，双浏览器租约按 `${clientId}:${tabId}` 命名空间严格隔离；同时在 `v2.x` 全生命周期内完整保留 `v1` 兼容层（默认 `dual`，支持 `--strict-auth` 全端点强制与 `--compat-v1-no-auth` 兼容开关）。
+  - **CI/发版自动化与商店打包**：内置纯 Node 零依赖扩展 ZIP/SHA256 打包器（`npm run pack:extension`）、`16/48/128` 图标、GitHub Actions 三端矩阵 CI/Release，以及 Chrome Web Store / Edge Add-ons 隐私与审核文档（`docs/PRIVACY.md`、`docs/STORE_LISTING.md`）。
+- **零第三方依赖与原生 MV3 ESM 模块化（v2.0.0）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
 - **无黄条接口嗅探、CDP Mock、通用下载/HLS 与轻量可观测性（v1.8.0）**：
   - **零黄条页面级 Fetch/XHR 轻嗅探（`edge_net` `light_net_*`）**：不挂 `chrome.debugger`、不弹黄条捕获真实业务请求与响应预览（自动过滤静态资源）。
   - **CDP `Fetch` 请求拦截与 Mock（`edge_net` `mock_*`）**：支持按 URL 正则拦截并返回自定义 JSON/状态码、屏蔽广告/埋点请求或改写请求头，并统计命中次数。
@@ -220,7 +261,16 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
 
 ### 快速开始
 
-#### 方式一：Windows 一键安装（推荐用于 Antigravity / 命令行）
+#### 方式一：`npx` 零克隆一键初始化（Windows / macOS / Linux 推荐）
+
+```bash
+# 自动导出扩展、生成本机令牌、配置 MCP 客户端（支持 Antigravity/Claude Code/Cursor/Codex/Windsurf）并安装守护进程
+npx agent-edge-bridge init
+```
+
+然后在 Edge（`edge://extensions/`）或 Chrome（`chrome://extensions/`）加载 `~/.agent-edge-bridge/extension`，运行 `npx agent-edge-bridge doctor` 验证。
+
+#### 方式二：Windows 克隆仓库一键安装（Antigravity / 命令行）
 
 1. 下载并解压发布包（或 `git clone` 本仓库）。
 2. 在 PowerShell 运行一键安装脚本：

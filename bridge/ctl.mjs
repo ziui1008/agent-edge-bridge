@@ -1,19 +1,22 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v1.8.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.0.0）
 //
-// 支持 <tabId> | --active | --url <regex> 与同窗口多 Agent 独占租约 (--agent)
-// 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / trace & doctor 诊断
+// 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
+// 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
 
 import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureLocalTokenFile, getDefaultTokenPath, inspectTokenFile, readLocalToken, rotateLocalToken } from './auth.mjs';
+import { getServiceDescriptor, getServiceStatus, installService, uninstallService } from './service.mjs';
 import {
   sleep,
   die,
   rpc,
   health,
+  v2Health,
   trace,
   ensureReady,
   startBridgeDetached,
@@ -488,6 +491,61 @@ const cmds = {
     console.log(JSON.stringify(res, null, 2));
   },
 
+  async token() {
+    const sub = pos[0] || 'status';
+    const tokenPath = flags.file ? resolve(String(flags.file)) : getDefaultTokenPath();
+    if (sub === 'path') {
+      console.log(tokenPath);
+      return;
+    }
+    if (sub === 'show') {
+      const info = readLocalToken({ tokenFile: tokenPath });
+      if (!info.token) die(`未找到可用令牌（请先启动桥或运行 edge-ctl token rotate）`);
+      console.log(flags.json ? JSON.stringify(info, null, 2) : info.token);
+      return;
+    }
+    if (sub === 'ensure') {
+      const res = ensureLocalTokenFile(tokenPath);
+      console.log(JSON.stringify({ ok: true, path: res.path, created: res.created, length: res.token.length }, null, 2));
+      return;
+    }
+    if (sub === 'rotate') {
+      const res = rotateLocalToken(tokenPath);
+      console.log(JSON.stringify({ ok: true, rotated: true, path: res.path, length: res.token.length, note: '请运行 edge-ctl restart 使桥加载新令牌' }, null, 2));
+      return;
+    }
+    const st = inspectTokenFile(tokenPath);
+    console.log(JSON.stringify({ ok: st.exists && st.modeOk, ...st }, null, 2));
+  },
+
+  async service() {
+    const sub = pos[0] || 'status';
+    const platform = flags.platform ? String(flags.platform) : process.platform;
+    const opts = {
+      platform,
+      bridgeDir: CTL_HERE,
+      ...(flags.port ? { wsPort: Number(flags.port) } : {}),
+      ...(flags.http ? { httpPort: Number(flags.http) } : {}),
+      ...(flags['prefer-browser'] ? { preferBrowser: String(flags['prefer-browser']) } : {}),
+      ...(flags['auth-mode'] ? { authMode: String(flags['auth-mode']) } : {}),
+    };
+    if (sub === 'status') {
+      const res = getServiceStatus(opts);
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'install') {
+      const res = installService(opts);
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'uninstall') {
+      const res = uninstallService(opts);
+      console.log(JSON.stringify(res, null, 2));
+    } else if (sub === 'render') {
+      const desc = getServiceDescriptor(opts);
+      console.log(flags.json ? JSON.stringify(desc, null, 2) : desc.content);
+    } else {
+      die('用法: edge-ctl service <install|status|uninstall|render> [--platform win32|darwin|linux] [--json]');
+    }
+  },
+
   async doctor() {
     const checks = [];
     const push = (name, status, detail, fix = '') => checks.push({ name, status, detail, ...(fix ? { fix } : {}) });
@@ -508,16 +566,33 @@ const cmds = {
       push('extension_manifest', 'warn', `未找到同级扩展目录: ${manifestPath}`);
     }
 
+    const tokSt = inspectTokenFile();
+    if (tokSt.exists && tokSt.modeOk) {
+      push('local_auth_token', 'pass', `${tokSt.path} (${tokSt.length} chars${tokSt.modeOctal ? `, mode ${tokSt.modeOctal}` : ''})`);
+    } else if (tokSt.exists && !tokSt.modeOk) {
+      push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
+    } else {
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.0.0 首次启动时自动创建）`);
+    }
+
     let h = null;
     try {
       h = await health();
       push(
         'bridge_service',
         h && h.ok ? 'pass' : 'fail',
-        `v${h.version} pid=${h.pid} ws=${h.wsPort} http=${h.httpPort} rss=${h.memoryRssMB}MB uptime=${h.uptimeSec}s`,
+        `v${h.version} pid=${h.pid} ws=${h.wsPort} http=${h.httpPort} auth=${h.authMode || 'v1'} rss=${h.memoryRssMB}MB uptime=${h.uptimeSec}s`,
       );
+      if (h && Array.isArray(h.apiVersions) && h.apiVersions.includes('v2')) {
+        try {
+          const v2h = await v2Health();
+          push('api_v2_auth', v2h?.ok ? 'pass' : 'fail', `/v2/health 鉴权通道正常 (requestId=${v2h.requestId}, authMode=${v2h.meta?.authMode})`);
+        } catch (e) {
+          push('api_v2_auth', 'warn', `/v2/health 校验未通过: ${e.message}`, '确认桥接与客户端使用同一本机令牌文件或运行 edge-ctl restart');
+        }
+      }
     } catch {
-      push('bridge_service', 'fail', '本地桥未运行或不可达', '运行 edge-ctl start 或 start-bridge.ps1');
+      push('bridge_service', 'fail', '本地桥未运行或不可达', '运行 edge-ctl start 或 edge-ctl service install');
     }
 
     if (h && h.ok) {
@@ -540,14 +615,13 @@ const cmds = {
       }
     }
 
-    if (process.platform === 'win32') {
-      const st = spawnSync('schtasks.exe', ['/Query', '/TN', 'Agent-Edge-Bridge'], { windowsHide: true, encoding: 'utf8', timeout: 4000 });
-      if (st.status === 0) {
-        push('windows_autostart', 'pass', '计划任务 Agent-Edge-Bridge 已注册');
-      } else {
-        push('windows_autostart', 'warn', '未检测到计划任务 Agent-Edge-Bridge', '可运行 runtime/bridge/install-autostart.ps1 安装开机自启');
-      }
-    }
+    const svc = getServiceStatus({ bridgeDir: CTL_HERE });
+    push(
+      'autostart_service',
+      svc.installed ? 'pass' : 'warn',
+      svc.detail,
+      svc.installed ? '' : '可运行 edge-ctl service install 注册当前平台开机自启',
+    );
 
     for (const sub of ['agent_edge_audio', 'agent_edge_downloads']) {
       const dir = resolve(homedir(), 'Downloads', sub);
@@ -601,7 +675,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v1.8.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.0.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -1494,12 +1568,14 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v1.8.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.0.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
-生命周期、诊断、租约与历史:
+生命周期、诊断、守护、令牌与历史:
   health [--ensure] | doctor [--json] | trace [--limit N] [--errors] [--method <m>] [--clear]
+  service <install|status|uninstall|render> [--platform win32|darwin|linux] [--json]
+  token [status|show|path|ensure|rotate] [--json]
   start | stop | restart | tabs [--json] | open <url> [--bg] | close <id...> | --blanks
   claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] | release [tabId] --agent <id> [--close] | leases
   activate <tab> | focus <tab> | detach <tab> | --all

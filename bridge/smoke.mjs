@@ -1,4 +1,4 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v1.8.0）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v2.0.0）
 //
 //   node smoke.mjs [tabId | --tab <tabId>] [--require-audio]
 
@@ -66,10 +66,18 @@ const main = async () => {
 
   const h = await ensureReady({ autoStart: true, waitSec: 6 });
   const extVer = h.extension?.version || '?';
-  const extModern = /^1\.[3-9]\./.test(extVer);
-  const extV16Plus = /^1\.[6-9]\./.test(extVer);
-  const extV17 = /^1\.[7-9]\./.test(extVer);
-  check('桥在线', h.ok === true && h.version === '1.8.0' && /^1\.8\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
+  const verAtLeast = (v, maj, min) => {
+    const m = String(v || '').match(/^(\d+)\.(\d+)/);
+    if (!m) return false;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    return a > maj || (a === maj && b >= min);
+  };
+  const extModern = verAtLeast(extVer, 1, 3);
+  const extV16Plus = verAtLeast(extVer, 1, 6);
+  const extV17 = verAtLeast(extVer, 1, 7);
+  const extV18Plus = verAtLeast(extVer, 1, 8);
+  check('桥在线', h.ok === true && h.version === '2.0.0' && /^2\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
   check('扩展已连接', h.extensionConnected === true, `ext v${extVer}${h.extensionCount > 1 ? ` (共${h.extensionCount}实例)` : ''}`);
 
   const tabs = await listTabs();
@@ -112,7 +120,7 @@ const main = async () => {
   } catch (e) {
     if (!extV17 && /超时|timeout/i.test(String(e?.message || e))) {
       preReloadScriptingFrozen = true;
-      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 1.8.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
+      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 2.0.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
     } else {
       throw e;
     }
@@ -129,8 +137,8 @@ const main = async () => {
     const stBeforeAttach = await rpc('status.get', {});
     check('只读全链路零黄条验证', Array.isArray(stBeforeAttach.attachedTabs) && stBeforeAttach.attachedTabs.length === 0);
 
-    // v1.8.0 零黄条 light_net 轻嗅探验证（若扩展已刷新为 v1.8.0）
-    if (/^1\.8\./.test(extVer)) {
+    // v1.8+ 零黄条 light_net 轻嗅探验证
+    if (extV18Plus) {
       const lnStart = await lightNetStart(tabId, { max: 50 });
       await pageFetch(tabId, '/', { maxChars: 120 });
       const lnList = await lightNetList(tabId, { limit: 10 });
@@ -282,7 +290,7 @@ const main = async () => {
       }
       check('cleanupDownloadedAudio 越界路径拦截', badCleanRejected);
 
-      if (/^1\.8\./.test(extVer)) {
+      if (extV18Plus) {
         const mAdd = await mockAdd(tabId, { urlPattern: '/__agent_smoke_mock__', json: { mocked: true, v: 18 }, status: 200 });
         const mHit = await ev(tabId, "fetch('/__agent_smoke_mock__').then(r => r.json()).catch(e => ({ err: String(e) }))");
         const mList = await mockList(tabId);
@@ -305,10 +313,10 @@ const main = async () => {
         check('downloadCleanup 越界路径拦截', badDlRejected);
       }
     } else {
-      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.8.0 全部新特性。`);
+      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.0.0 全部新特性。`);
     }
   } else {
-    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v1.8.0 全部新特性。');
+    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.0.0 全部新特性。');
   }
 
   await detach(tabId).catch(() => {});

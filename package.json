@@ -1,6 +1,6 @@
 {
   "name": "agent-edge-bridge",
-  "version": "1.8.0",
+  "version": "2.0.0",
   "description": "Zero-dependency local browser bridge (WebSocket + HTTP RPC + Stdio MCP Server + MV3 Extension) for controlling a real, already-logged-in Chromium/Edge browser.",
   "type": "module",
   "license": "MIT",
@@ -17,14 +17,26 @@
     "node": ">=18.0.0"
   },
   "bin": {
+    "agent-edge-bridge": "./bridge/cli.mjs",
     "edge-ctl": "./bridge/ctl.mjs",
     "edge-bridge-mcp": "./bridge/mcp-server.mjs"
   },
+  "files": [
+    "bridge/",
+    "extension/",
+    "docs/",
+    "skill/",
+    "mcp-config.example.json",
+    "install.ps1",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node ./bridge/bridge.mjs",
     "test": "node ./bridge/selftest.mjs",
     "mcp-test": "node ./bridge/mcp-selftest.mjs",
-    "smoke": "node ./bridge/smoke.mjs"
+    "smoke": "node ./bridge/smoke.mjs",
+    "pack:extension": "node ./bridge/pack-extension.mjs"
   },
   "dependencies": {},
   "keywords": [

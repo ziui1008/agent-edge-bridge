@@ -1,15 +1,16 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v1.8.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.0.0）
 //
 // 特性：
-//   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223
-//   - 安全防线：Host 校验 + 跨站 Origin 拦截 + POST /rpc 强制 application/json + Token 可选鉴权
-//   - 同窗口多 Agent 支持：Tab 独占租约 (tab.claim/renew/release/leases) + 按 tabId 隔离的写操作串行队列
-//   - 多 Edge Profile 主备连接注册表（零震荡不互踢，主连接断开秒级切备）
+//   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
+//   - 安全防线：Host 校验 + 跨站 Origin 拦截 + POST /rpc 强制 application/json + 本机自动令牌 (~/.agent-edge-bridge/token)
+//   - 同窗口/双浏览器多 Agent 支持：复合 ${clientId}:${tabId} 租约命名空间 + 按实例/Tab 隔离串行队列
+//   - 多浏览器 Profile 主备连接注册表（零震荡不互踢，主连接断开秒级切备）
 //   - 45s 服务端主动心跳看门狗（加速清理休眠/半开连接）
 //   - 1 MB 日志自动轮转（bridge.log -> bridge.log.1）
 
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   appendFileSync,
@@ -26,6 +27,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ensureLocalTokenFile, getDefaultTokenPath, timingSafeTokenEqual } from './auth.mjs';
 import { createWsServer } from './ws-lite.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -43,8 +45,34 @@ const LOG_FILE = argOf('--log', '');
 const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG_BYTES || 1024 * 1024));
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
-const AUTH_TOKEN = process.env.BRIDGE_TOKEN || '';
-const VERSION = '1.8.0';
+const COMPAT_V1_NO_AUTH =
+  hasFlag('--compat-v1-no-auth') ||
+  process.env.BRIDGE_COMPAT_V1_NO_AUTH === '1' ||
+  String(process.env.BRIDGE_AUTH_MODE || '').trim().toLowerCase() === 'none';
+const EXPLICIT_ENV_TOKEN = String(process.env.BRIDGE_TOKEN || '').trim();
+const STRICT_AUTH_REQUESTED =
+  hasFlag('--strict-auth') ||
+  hasFlag('--require-token') ||
+  String(process.env.BRIDGE_AUTH_MODE || '').trim().toLowerCase() === 'strict' ||
+  !!EXPLICIT_ENV_TOKEN;
+const AUTH_MODE = COMPAT_V1_NO_AUTH ? 'none' : STRICT_AUTH_REQUESTED ? 'strict' : 'dual';
+const TOKEN_FILE_ARG = argOf('--token-file', getDefaultTokenPath());
+let AUTH_TOKEN = '';
+let TOKEN_SOURCE = 'none';
+let TOKEN_FILE_PATH = null;
+if (AUTH_MODE !== 'none') {
+  if (EXPLICIT_ENV_TOKEN) {
+    AUTH_TOKEN = EXPLICIT_ENV_TOKEN;
+    TOKEN_SOURCE = 'env';
+  } else if (!hasFlag('--no-token-file') && process.env.BRIDGE_NO_TOKEN_FILE !== '1') {
+    const ensured = ensureLocalTokenFile(TOKEN_FILE_ARG);
+    AUTH_TOKEN = ensured.token;
+    TOKEN_SOURCE = 'file';
+    TOKEN_FILE_PATH = ensured.path;
+  }
+}
+const VERSION = '2.0.0';
+const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
   if (!raw || raw === 'edge' || raw === 'msedge' || raw === 'microsoft-edge') return 'edge';
@@ -128,12 +156,25 @@ function isAllowedExtensionOrigin(origin) {
   return typeof origin === 'string' && /^(chrome-extension|extension):\/\//i.test(origin);
 }
 
-function checkTokenFromReq(req, reqUrl) {
-  if (!AUTH_TOKEN) return true;
-  const auth = String(req.headers.authorization || '');
-  if (auth === `Bearer ${AUTH_TOKEN}`) return true;
-  if (reqUrl && reqUrl.searchParams.get('token') === AUTH_TOKEN) return true;
-  return false;
+function extractTokenFromReq(req, reqUrl) {
+  const auth = String(req.headers.authorization || '').trim();
+  if (/^bearer\s+/i.test(auth)) return auth.replace(/^bearer\s+/i, '').trim();
+  if (reqUrl) {
+    const q = reqUrl.searchParams.get('token');
+    if (q != null && q !== '') return String(q).trim();
+  }
+  return '';
+}
+
+function checkTokenFromReq(req, reqUrl, apiVersion = 'v1') {
+  if (AUTH_MODE === 'none' || !AUTH_TOKEN) return true;
+  const provided = extractTokenFromReq(req, reqUrl);
+  if (apiVersion === 'v2' || AUTH_MODE === 'strict') {
+    return timingSafeTokenEqual(provided, AUTH_TOKEN);
+  }
+  // dual 模式下 v1 端点默认放行无令牌旧脚本以保障平滑过渡；若携带了错误令牌仍严格拒绝
+  if (provided) return timingSafeTokenEqual(provided, AUTH_TOKEN);
+  return true;
 }
 
 /* ------------------------------------------------------- 多端注册与状态 */
@@ -146,8 +187,8 @@ let nextId = 1;
 let rpcCount = 0;
 let rpcErrorCount = 0;
 
-const tabLeases = new Map(); // tabId -> { tabId, agentId, clientId, label, acquiredAt, ttlMs, expiresAt }
-const tabQueues = new Map(); // tabId -> Promise
+const tabLeases = new Map(); // `${clientId}:${tabId}` -> { leaseKey, tabId, agentId, clientId, browser, label, acquiredAt, ttlMs, expiresAt }
+const tabQueues = new Map(); // `${clientId}:${tabId}` -> Promise
 const capturedAudioFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, audioUrl, mime, fileSize, capturedAt }
 const capturedDownloadFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, url, mime, fileSize, capturedAt }
 const rpcTrace = []; // ring buffer (max MAX_TRACE_ENTRIES)
@@ -388,11 +429,17 @@ const ws = createWsServer({
   port: WS_PORT,
   maxPayload: MAX_BODY_BYTES,
   allowOrigin(origin, req) {
-    if (AUTH_TOKEN) {
+    if (AUTH_MODE !== 'none' && AUTH_TOKEN) {
+      let provided = '';
       try {
         const reqUrl = new URL(req.url || '/', `http://${HOST}:${WS_PORT}`);
-        if (reqUrl.searchParams.get('token') !== AUTH_TOKEN) return false;
+        provided = String(reqUrl.searchParams.get('token') || '').trim();
       } catch {
+        return false;
+      }
+      if (AUTH_MODE === 'strict') {
+        if (!timingSafeTokenEqual(provided, AUTH_TOKEN)) return false;
+      } else if (provided && !timingSafeTokenEqual(provided, AUTH_TOKEN)) {
         return false;
       }
     }
@@ -487,12 +534,15 @@ const ws = createWsServer({
       if (msg.type === 'tab.removed') {
         const tid = Number(msg.tabId);
         if (Number.isFinite(tid) && tid > 0) {
-          const lease = tabLeases.get(tid);
-          if (lease && (!lease.clientId || !entry.clientId || lease.clientId === entry.clientId)) {
-            tabLeases.delete(tid);
-          }
-          if (!lease || !lease.clientId || !entry.clientId || lease.clientId === entry.clientId) {
-            tabQueues.delete(tid);
+          const cid = entry.clientId || 'default';
+          const key = makeLeaseKey(cid, tid);
+          const lease = tabLeases.get(key);
+          if (lease) tabLeases.delete(key);
+          tabQueues.delete(key);
+          if (cid === 'default') {
+            for (const [k, l] of [...tabLeases.entries()]) {
+              if (l.tabId === tid && !l.clientId) tabLeases.delete(k);
+            }
           }
         }
         return;
@@ -541,16 +591,72 @@ ws.server.on('error', (e) => {
 let httpConnectionCount = 0;
 let httpRequestCount = 0;
 
-const json = (res, code, body, pretty = false) => {
+const json = (res, code, body, pretty = false, extraHeaders = null) => {
   const buf = Buffer.from(pretty ? JSON.stringify(body, null, 2) : JSON.stringify(body), 'utf8');
   res.writeHead(code, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': buf.length,
     'cache-control': 'no-store',
     'keep-alive': 'timeout=65',
+    ...(extraHeaders || {}),
   });
   res.end(buf);
 };
+
+function makeRequestId() {
+  return `req_${randomUUID().slice(0, 12)}`;
+}
+
+function mapV2ErrorCode(status, err) {
+  if (err && typeof err.code === 'string' && err.code) return err.code;
+  if (status === 400) return 'BAD_REQUEST';
+  if (status === 401) return 'UNAUTHORIZED';
+  if (status === 403) return 'FORBIDDEN';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 409) return 'TAB_LOCKED';
+  if (status === 413) return 'PAYLOAD_TOO_LARGE';
+  if (status === 415) return 'UNSUPPORTED_MEDIA_TYPE';
+  if (status === 503) return 'EXTENSION_OFFLINE';
+  return 'RPC_ERROR';
+}
+
+function v2Ok(res, requestId, data, meta = {}, pretty = false) {
+  return json(
+    res,
+    200,
+    {
+      ok: true,
+      apiVersion: 'v2',
+      requestId,
+      data,
+      meta: { version: VERSION, authMode: AUTH_MODE, ...meta },
+    },
+    pretty,
+    { 'x-bridge-api-version': 'v2', 'x-request-id': requestId },
+  );
+}
+
+function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
+  const message = typeof errOrMsg === 'string' ? errOrMsg : String((errOrMsg && errOrMsg.message) || errOrMsg);
+  const code = codeOverride || mapV2ErrorCode(status, typeof errOrMsg === 'object' ? errOrMsg : null);
+  const details = typeof errOrMsg === 'object' && errOrMsg && errOrMsg.details !== undefined ? errOrMsg.details : undefined;
+  return json(
+    res,
+    status,
+    {
+      ok: false,
+      apiVersion: 'v2',
+      requestId,
+      error: {
+        code,
+        message,
+        ...(details !== undefined ? { details } : {}),
+      },
+    },
+    false,
+    { 'x-bridge-api-version': 'v2', 'x-request-id': requestId },
+  );
+}
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -901,17 +1007,52 @@ function validateAudioPath(rawPath) {
 
 /* ------------------------------------------------- 多 Agent 租约与同 Tab 串行队列 */
 
+function makeLeaseKey(clientId, tabId) {
+  const cid = String(clientId || '').trim() || 'default';
+  return `${cid}:${Number(tabId)}`;
+}
+
+function resolveLeaseClientId(targetSpec = {}) {
+  const entry = resolveTargetClient(targetSpec);
+  if (entry && entry.clientId) return entry.clientId;
+  if (targetSpec && targetSpec.clientId) return String(targetSpec.clientId).trim();
+  return 'default';
+}
+
+function findLeaseEntry(tabId, clientId = '') {
+  const id = Number(tabId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (clientId) {
+    const exact = tabLeases.get(makeLeaseKey(clientId, id));
+    if (exact) return exact;
+    const def = tabLeases.get(makeLeaseKey('default', id));
+    if (def) return def;
+    return null;
+  }
+  const primaryCid = pickPrimary()?.clientId || 'default';
+  const fromPrimary = tabLeases.get(makeLeaseKey(primaryCid, id));
+  if (fromPrimary) return fromPrimary;
+  const fromDefault = tabLeases.get(makeLeaseKey('default', id));
+  if (fromDefault) return fromDefault;
+  for (const lease of tabLeases.values()) {
+    if (lease.tabId === id) return lease;
+  }
+  return null;
+}
+
 function pruneExpiredLeases(now = Date.now()) {
-  for (const [id, lease] of tabLeases) {
-    if (lease.expiresAt <= now) tabLeases.delete(id);
+  for (const [key, lease] of tabLeases) {
+    if (lease.expiresAt <= now) tabLeases.delete(key);
   }
 }
 
 function formatLease(lease, now = Date.now()) {
   return {
+    leaseKey: lease.leaseKey || makeLeaseKey(lease.clientId, lease.tabId),
     tabId: lease.tabId,
     agentId: lease.agentId,
     clientId: lease.clientId || null,
+    browser: lease.browser || null,
     ...(lease.label ? { label: lease.label } : {}),
     acquiredAt: lease.acquiredAt,
     ttlMs: lease.ttlMs,
@@ -924,16 +1065,19 @@ function annotateAndSyncTabs(tabs, clientIdForSync = '') {
   pruneExpiredLeases(now);
   if (!Array.isArray(tabs)) return tabs;
   const liveIds = new Set(tabs.map((t) => Number(t.id)));
-  for (const [id, lease] of tabLeases) {
-    if ((!lease.clientId || !clientIdForSync || lease.clientId === clientIdForSync) && !liveIds.has(id)) {
-      tabLeases.delete(id);
+  const scopeCid = String(clientIdForSync || '').trim();
+  for (const [key, lease] of tabLeases) {
+    const matchesClient = !scopeCid || !lease.clientId || lease.clientId === scopeCid;
+    if (matchesClient && !liveIds.has(lease.tabId)) {
+      tabLeases.delete(key);
     }
   }
   return tabs.map((t) => {
-    const lease = tabLeases.get(Number(t.id));
+    const lease = findLeaseEntry(Number(t.id), scopeCid);
     if (!lease) return t;
     return {
       ...t,
+      leaseKey: lease.leaseKey || makeLeaseKey(lease.clientId, lease.tabId),
       leasedBy: lease.agentId,
       ...(lease.label ? { leaseLabel: lease.label } : {}),
       leaseExpiresInSec: Math.max(0, Math.round((lease.expiresAt - now) / 1000)),
@@ -951,32 +1095,33 @@ function needsTabSerialization(method, params) {
   return false;
 }
 
-function enqueueTabOp(tabId, fn) {
+function enqueueTabOp(tabId, fn, clientId = '') {
   const id = Number(tabId);
   if (!Number.isFinite(id) || id <= 0) return fn();
-  const prev = tabQueues.get(id) || Promise.resolve();
+  const qKey = makeLeaseKey(clientId || 'default', id);
+  const prev = tabQueues.get(qKey) || Promise.resolve();
   const run = () => fn();
   const cur = prev.then(run, run);
   const cleanup = cur.then(
     () => {
-      if (tabQueues.get(id) === cleanup) tabQueues.delete(id);
+      if (tabQueues.get(qKey) === cleanup) tabQueues.delete(qKey);
     },
     () => {
-      if (tabQueues.get(id) === cleanup) tabQueues.delete(id);
+      if (tabQueues.get(qKey) === cleanup) tabQueues.delete(qKey);
     },
   );
-  tabQueues.set(id, cleanup);
+  tabQueues.set(qKey, cleanup);
   return cur;
 }
 
-function assertTabAccess(tabId, agentId, method, params) {
+function assertTabAccess(tabId, agentId, method, params, clientId = '') {
   const id = Number(tabId);
   if (!Number.isFinite(id) || id <= 0) return;
-  const lease = tabLeases.get(id);
+  const lease = findLeaseEntry(id, clientId);
   if (!lease) return;
   const now = Date.now();
   if (lease.expiresAt <= now) {
-    tabLeases.delete(id);
+    tabLeases.delete(lease.leaseKey || makeLeaseKey(lease.clientId, id));
     return;
   }
   if (agentId && lease.agentId === agentId) {
@@ -1022,6 +1167,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     }
     const targetEntry = resolveTargetClient(targetSpec);
     const effClientId = targetEntry ? targetEntry.clientId || '' : clientId || '';
+    const effBrowser = targetEntry ? targetEntry.browser || '' : normalizeBrowser(browser) || '';
 
     let tabId = null;
     let created = false;
@@ -1042,7 +1188,8 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       tabId = Number(hit.id);
     }
 
-    const existing = tabLeases.get(tabId);
+    const leaseKey = makeLeaseKey(effClientId, tabId);
+    const existing = findLeaseEntry(tabId, effClientId);
     if (existing && existing.agentId !== owner && !params.force) {
       if (created) {
         await rpc('tab.close', { tabIds: [tabId] }, 5000, 0, clientId, browser).catch(() => {});
@@ -1052,20 +1199,23 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     }
 
     const lease = {
+      leaseKey,
       tabId,
       agentId: owner,
       clientId: effClientId,
+      browser: effBrowser,
       label: String(params.label || '').slice(0, 80),
       acquiredAt: now,
       ttlMs,
       expiresAt: now + ttlMs,
     };
-    tabLeases.set(tabId, lease);
+    tabLeases.set(leaseKey, lease);
     rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId, browser).catch(() => {});
     return {
       claimed: true,
       created,
       tabId,
+      leaseKey,
       ...(createdUrl ? { url: createdUrl } : {}),
       lease: formatLease(lease, now),
     };
@@ -1076,11 +1226,18 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     pruneExpiredLeases(now);
     const owner = String(params.agentId || agentId || '').trim();
     const tabId = Number(params.tabId);
-    if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, 'tab.renew 需要有效 tabId');
-    const lease = tabLeases.get(tabId);
-    if (!lease) throw new HttpError(404, `Tab ${tabId} 当前无活跃租约`);
+    const effCid = resolveLeaseClientId(targetSpec);
+    const lease = params.leaseKey
+      ? tabLeases.get(String(params.leaseKey))
+      : Number.isFinite(tabId) && tabId > 0
+        ? findLeaseEntry(tabId, effCid)
+        : null;
+    if (!params.leaseKey && (!Number.isFinite(tabId) || tabId <= 0)) {
+      throw new HttpError(400, 'tab.renew 需要有效 tabId 或 leaseKey');
+    }
+    if (!lease) throw new HttpError(404, `Tab ${params.leaseKey || tabId} 当前无活跃租约`);
     if (!params.force && lease.agentId !== owner) {
-      throw new HttpError(409, `Tab ${tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 续租`);
+      throw new HttpError(409, `Tab ${lease.tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 续租`);
     }
     if (params.ttlMs != null) {
       lease.ttlMs = Math.max(1000, Math.min(MAX_LEASE_TTL_MS, Number(params.ttlMs) || lease.ttlMs));
@@ -1094,33 +1251,56 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     pruneExpiredLeases(now);
     const owner = String(params.agentId || agentId || '').trim();
     const force = !!params.force;
+    const effCid = resolveLeaseClientId(targetSpec);
     const released = [];
-    if (params.tabId != null && !params.all) {
+    const releasedByClient = new Map(); // clientId -> tabId[]
+    const recordReleased = (lease) => {
+      released.push(lease.tabId);
+      const cid = lease.clientId || '';
+      if (!releasedByClient.has(cid)) releasedByClient.set(cid, []);
+      releasedByClient.get(cid).push(lease.tabId);
+    };
+
+    if (params.leaseKey && !params.all) {
+      const k = String(params.leaseKey);
+      const lease = tabLeases.get(k);
+      if (lease) {
+        if (!force && lease.agentId !== owner) {
+          throw new HttpError(409, `Tab ${lease.tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 释放`);
+        }
+        tabLeases.delete(k);
+        recordReleased(lease);
+      }
+    } else if (params.tabId != null && !params.all) {
       const tabId = Number(params.tabId);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
-      const lease = tabLeases.get(tabId);
+      const lease = findLeaseEntry(tabId, effCid);
       if (lease) {
         if (!force && lease.agentId !== owner) {
           throw new HttpError(409, `Tab ${tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 释放`);
         }
-        tabLeases.delete(tabId);
-        released.push(tabId);
+        tabLeases.delete(lease.leaseKey || makeLeaseKey(lease.clientId, tabId));
+        recordReleased(lease);
       }
     } else {
-      if (!owner && !force) throw new HttpError(400, 'tab.release 需要 agentId 或 tabId');
-      for (const [id, lease] of [...tabLeases.entries()]) {
+      if (!owner && !force) throw new HttpError(400, 'tab.release 需要 agentId、tabId 或 leaseKey');
+      for (const [key, lease] of [...tabLeases.entries()]) {
         if ((force && !owner) || lease.agentId === owner) {
-          tabLeases.delete(id);
-          released.push(id);
+          tabLeases.delete(key);
+          recordReleased(lease);
         }
       }
     }
 
     if (params.close === true && released.length > 0) {
-      await rpc('tab.close', { tabIds: released }, 15_000, waitConnectMs, clientId, browser).catch(() => {});
+      for (const [cid, ids] of releasedByClient.entries()) {
+        await rpc('tab.close', { tabIds: ids }, 15_000, waitConnectMs, cid || clientId, cid ? '' : browser).catch(() => {});
+      }
     } else {
-      for (const id of released) {
-        rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, clientId, browser).catch(() => {});
+      for (const [cid, ids] of releasedByClient.entries()) {
+        for (const id of ids) {
+          rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, cid || clientId, cid ? '' : browser).catch(() => {});
+        }
       }
     }
     return { released, count: released.length, closed: !!params.close && released.length > 0 };
@@ -1446,26 +1626,30 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
   }
 
   const effAgent = String(agentId || '').trim();
+  const effLeaseCid = resolveLeaseClientId(targetSpec);
   if (method === 'tab.close') {
     const ids = Array.isArray(params.tabIds)
       ? params.tabIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)
       : params.tabId != null
         ? [Number(params.tabId)].filter((n) => Number.isFinite(n) && n > 0)
         : [];
-    for (const id of ids) assertTabAccess(id, effAgent, method, params);
+    for (const id of ids) assertTabAccess(id, effAgent, method, params, effLeaseCid);
     const runClose = async () => {
       const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
-      for (const id of ids) tabLeases.delete(id);
+      for (const id of ids) {
+        const lease = findLeaseEntry(id, effLeaseCid);
+        if (lease) tabLeases.delete(lease.leaseKey || makeLeaseKey(lease.clientId, id));
+      }
       return res;
     };
-    return ids.length === 1 ? await enqueueTabOp(ids[0], runClose) : await runClose();
+    return ids.length === 1 ? await enqueueTabOp(ids[0], runClose, effLeaseCid) : await runClose();
   }
 
   let res;
   if (params && params.tabId !== undefined) {
-    assertTabAccess(params.tabId, effAgent, method, params);
+    assertTabAccess(params.tabId, effAgent, method, params, effLeaseCid);
     if (needsTabSerialization(method, params)) {
-      res = await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId, browser));
+      res = await enqueueTabOp(params.tabId, () => rpc(method, params, timeoutMs, waitConnectMs, clientId, browser), effLeaseCid);
     } else {
       res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
     }
@@ -1519,6 +1703,75 @@ function parseClipParam(raw) {
   return clip;
 }
 
+function buildHealthPayload() {
+  const activePrimary = pickPrimary();
+  const alive = getAliveEntries();
+  const now = Date.now();
+  return {
+    ok: true,
+    name: 'agent-edge-bridge',
+    version: VERSION,
+    apiVersions: ['v1', 'v2'],
+    authMode: AUTH_MODE,
+    tokenEnabled: !!AUTH_TOKEN,
+    tokenSource: TOKEN_SOURCE,
+    wsPort: WS_PORT,
+    httpPort: HTTP_PORT,
+    extensionConnected: !!activePrimary,
+    extensionCount: alive.length,
+    multiProfileDetected: alive.length > 1,
+    preferredBrowser: PREFER_BROWSER,
+    extension: activePrimary ? activePrimary.info : null,
+    extensions: alive.map((e) => ({
+      clientId: e.clientId || null,
+      browser: e.browser || 'unknown',
+      version: e.info?.version || null,
+      isPrimary: !!activePrimary && e === activePrimary,
+      lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
+      ua: e.info?.ua || null,
+    })),
+    lastSeenAgoSec: activePrimary ? Math.round((now - activePrimary.lastSeen) / 1000) : null,
+    node: process.version,
+    uptimeSec: Math.round(process.uptime()),
+    pid: process.pid,
+    httpConnections: httpConnectionCount,
+    httpRequests: httpRequestCount,
+    pendingRpcs: pending.size,
+    rpcCount,
+    rpcErrors: rpcErrorCount,
+    activeLeases: tabLeases.size,
+    queuedTabs: tabQueues.size,
+    memoryRssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
+  };
+}
+
+function buildTracePayload(url) {
+  const limit = Math.max(1, Math.min(MAX_TRACE_ENTRIES, Number(url.searchParams.get('limit') || 50)));
+  const onlyErrors = url.searchParams.get('onlyErrors') === '1' || url.searchParams.get('onlyErrors') === 'true';
+  const methodFilter = String(url.searchParams.get('method') || '').trim().toLowerCase();
+  const browserFilter = normalizeBrowser(url.searchParams.get('browser') || '');
+  const clientFilter = String(url.searchParams.get('clientId') || '').trim();
+  const shouldClear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true';
+
+  let items = rpcTrace.slice();
+  if (onlyErrors) items = items.filter((it) => !it.ok);
+  if (methodFilter) items = items.filter((it) => it.method.toLowerCase().includes(methodFilter));
+  if (browserFilter) items = items.filter((it) => normalizeBrowser(it.browser) === browserFilter);
+  if (clientFilter) items = items.filter((it) => it.clientId === clientFilter);
+
+  const summary = computeTraceSummary(items);
+  const sliced = items.slice(-limit);
+  if (shouldClear) rpcTrace.length = 0;
+
+  return {
+    ok: true,
+    version: VERSION,
+    totalBuffered: rpcTrace.length,
+    summary,
+    items: sliced,
+  };
+}
+
 const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, noDelay: true }, async (req, res) => {
   httpRequestCount++;
   let url;
@@ -1527,115 +1780,71 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
   } catch {
     return json(res, 400, { ok: false, error: 'bad url' });
   }
+  const isV2 = url.pathname === '/v2' || url.pathname.startsWith('/v2/');
+  const requestId = isV2 ? makeRequestId() : '';
+  const apiVer = isV2 ? 'v2' : 'v1';
+  const v1Headers = { 'x-bridge-api-version': 'v1', 'x-bridge-deprecation': V1_DEPRECATION_HEADER };
+  const routePath = isV2 ? url.pathname.slice(3) || '/' : url.pathname;
+
   try {
     if ((HOST === '127.0.0.1' || HOST === 'localhost') && !isLocalHostHeader(req.headers.host)) {
-      return json(res, 403, { ok: false, error: 'forbidden host' });
+      return isV2 ? v2Err(res, 403, requestId, 'forbidden host', 'FORBIDDEN_HOST') : json(res, 403, { ok: false, error: 'forbidden host' });
     }
 
     const origin = req.headers.origin;
     if (origin && !isAllowedExtensionOrigin(origin)) {
-      return json(res, 403, { ok: false, error: 'forbidden origin' });
+      return isV2 ? v2Err(res, 403, requestId, 'forbidden origin', 'FORBIDDEN_ORIGIN') : json(res, 403, { ok: false, error: 'forbidden origin' });
     }
     if (req.method === 'OPTIONS') {
-      return json(res, 403, { ok: false, error: 'CORS preflight disabled' });
+      return isV2 ? v2Err(res, 403, requestId, 'CORS preflight disabled', 'FORBIDDEN') : json(res, 403, { ok: false, error: 'CORS preflight disabled' });
     }
 
-    if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) {
-      const activePrimary = pickPrimary();
-      const alive = getAliveEntries();
-      const now = Date.now();
-      return json(res, 200, {
-        ok: true,
-        name: 'agent-edge-bridge',
-        version: VERSION,
-        wsPort: WS_PORT,
-        httpPort: HTTP_PORT,
-        extensionConnected: !!activePrimary,
-        extensionCount: alive.length,
-        multiProfileDetected: alive.length > 1,
-        preferredBrowser: PREFER_BROWSER,
-        extension: activePrimary ? activePrimary.info : null,
-        extensions: alive.map((e) => ({
-          clientId: e.clientId || null,
-          browser: e.browser || 'unknown',
-          version: e.info?.version || null,
-          isPrimary: !!activePrimary && e === activePrimary,
-          lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
-          ua: e.info?.ua || null,
-        })),
-        lastSeenAgoSec: activePrimary ? Math.round((now - activePrimary.lastSeen) / 1000) : null,
-        node: process.version,
-        uptimeSec: Math.round(process.uptime()),
-        pid: process.pid,
-        httpConnections: httpConnectionCount,
-        httpRequests: httpRequestCount,
-        pendingRpcs: pending.size,
-        rpcCount,
-        rpcErrors: rpcErrorCount,
-        activeLeases: tabLeases.size,
-        queuedTabs: tabQueues.size,
-        memoryRssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
-      }, true);
-    }
-
-    if (req.method === 'GET' && url.pathname === '/trace') {
-      if (!checkTokenFromReq(req, url)) {
-        return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (req.method === 'GET' && (routePath === '/health' || routePath === '/')) {
+      if (isV2 && !checkTokenFromReq(req, url, 'v2')) {
+        return v2Err(res, 401, requestId, 'unauthorized: Bearer token required for /v2/*', 'UNAUTHORIZED');
       }
-      const limit = Math.max(1, Math.min(MAX_TRACE_ENTRIES, Number(url.searchParams.get('limit') || 50)));
-      const onlyErrors = url.searchParams.get('onlyErrors') === '1' || url.searchParams.get('onlyErrors') === 'true';
-      const methodFilter = String(url.searchParams.get('method') || '').trim().toLowerCase();
-      const browserFilter = normalizeBrowser(url.searchParams.get('browser') || '');
-      const clientFilter = String(url.searchParams.get('clientId') || '').trim();
-      const shouldClear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true';
-
-      let items = rpcTrace.slice();
-      if (onlyErrors) items = items.filter((it) => !it.ok);
-      if (methodFilter) items = items.filter((it) => it.method.toLowerCase().includes(methodFilter));
-      if (browserFilter) items = items.filter((it) => normalizeBrowser(it.browser) === browserFilter);
-      if (clientFilter) items = items.filter((it) => it.clientId === clientFilter);
-
-      const summary = computeTraceSummary(items);
-      const sliced = items.slice(-limit);
-      if (shouldClear) rpcTrace.length = 0;
-
-      return json(
-        res,
-        200,
-        {
-          ok: true,
-          version: VERSION,
-          totalBuffered: rpcTrace.length,
-          summary,
-          items: sliced,
-        },
-        true,
-      );
+      const payload = buildHealthPayload();
+      return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
     }
 
-    if (req.method === 'GET' && url.pathname === '/tabs') {
-      if (!checkTokenFromReq(req, url)) {
-        return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (req.method === 'GET' && routePath === '/trace') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const payload = buildTracePayload(url);
+      return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
+    }
+
+    if (req.method === 'GET' && routePath === '/tabs') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const waitConnectMs = Number(url.searchParams.get('waitConnectMs') || 0);
       const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
       const browser = url.searchParams.get('browser') || String(req.headers['x-bridge-browser'] || '').trim();
       const rawTabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-      const tabs = annotateAndSyncTabs(rawTabs, resolveTargetClient({ clientId, browser })?.clientId || clientId || '');
-      return json(res, 200, { ok: true, tabs });
+      const target = resolveTargetClient({ clientId, browser });
+      const tabs = annotateAndSyncTabs(rawTabs, target?.clientId || clientId || '');
+      if (isV2) {
+        return v2Ok(res, requestId, { tabs, clientId: target?.clientId || clientId || null, browser: target?.browser || normalizeBrowser(browser) || null });
+      }
+      return json(res, 200, { ok: true, tabs }, false, v1Headers);
     }
 
-    if (req.method === 'GET' && url.pathname === '/shot') {
-      if (!checkTokenFromReq(req, url)) {
-        return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (req.method === 'GET' && routePath === '/shot') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const tabIdParam = url.searchParams.get('tabId');
       const tabId = tabIdParam === 'active' ? 'active' : Number(tabIdParam);
-      if (!tabId) return json(res, 400, { ok: false, error: 'tabId required' });
+      if (!tabId) {
+        return isV2 ? v2Err(res, 400, requestId, 'tabId required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'tabId required' });
+      }
       const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
       const browser = url.searchParams.get('browser') || String(req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(url.searchParams.get('agentId') || req.headers['x-agent-id'] || '').trim();
-      assertTabAccess(tabId, agentId, 'screenshot', {});
+      const effCid = resolveLeaseClientId({ clientId, browser });
+      assertTabAccess(tabId, agentId, 'screenshot', {}, effCid);
 
       const format = url.searchParams.get('format') === 'jpeg' || url.searchParams.get('format') === 'jpg' ? 'jpeg' : 'png';
       const qualityRaw = url.searchParams.get('quality');
@@ -1645,50 +1854,62 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       const autoFocus = url.searchParams.get('autoFocus') !== '0';
       const restoreFocus = url.searchParams.get('restoreFocus') !== '0';
 
-      const r = await enqueueTabOp(tabId, () =>
-        rpc(
-          'screenshot',
-          {
-            tabId,
-            format,
-            quality,
-            fullPage,
-            ...(clip ? { clip } : {}),
-            autoFocus,
-            restoreFocus,
-          },
-          25_000,
-          0,
-          clientId,
-          browser,
-        ),
+      const r = await enqueueTabOp(
+        tabId,
+        () =>
+          rpc(
+            'screenshot',
+            {
+              tabId,
+              format,
+              quality,
+              fullPage,
+              ...(clip ? { clip } : {}),
+              autoFocus,
+              restoreFocus,
+            },
+            25_000,
+            0,
+            clientId,
+            browser,
+          ),
+        effCid,
       );
       const buf = Buffer.from(r.data, 'base64');
       const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-      res.writeHead(200, { 'content-type': mime, 'content-length': buf.length, 'cache-control': 'no-store' });
+      res.writeHead(200, {
+        'content-type': mime,
+        'content-length': buf.length,
+        'cache-control': 'no-store',
+        ...(isV2 ? { 'x-bridge-api-version': 'v2', 'x-request-id': requestId } : v1Headers),
+      });
       return res.end(buf);
     }
 
-    if (req.method === 'POST' && url.pathname === '/rpc') {
-      if (!checkTokenFromReq(req, url)) {
-        return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (req.method === 'POST' && routePath === '/rpc') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (!ct.startsWith('application/json')) {
-        return json(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+        return isV2
+          ? v2Err(res, 415, requestId, 'Content-Type must be application/json', 'UNSUPPORTED_MEDIA_TYPE')
+          : json(res, 415, { ok: false, error: 'Content-Type must be application/json' });
       }
       let body;
       try {
         body = JSON.parse((await readBody(req)) || '{}');
       } catch (e) {
-        if (e instanceof HttpError) return json(res, e.status, { ok: false, error: e.message });
-        return json(res, 400, { ok: false, error: 'bad json' });
+        if (e instanceof HttpError) return isV2 ? v2Err(res, e.status, requestId, e) : json(res, e.status, { ok: false, error: e.message });
+        return isV2 ? v2Err(res, 400, requestId, 'bad json', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'bad json' });
       }
       const { method, params, timeoutMs, waitConnectMs } = body;
       const clientId = String(body.clientId || req.headers['x-bridge-client-id'] || '').trim();
       const browser = String(body.browser || req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(body.agentId || req.headers['x-agent-id'] || '').trim();
-      if (!method) return json(res, 400, { ok: false, error: 'method required' });
+      if (!method) {
+        return isV2 ? v2Err(res, 400, requestId, 'method required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'method required' });
+      }
       const traceStart = Date.now();
       const resolvedTarget = resolveTargetClient({ clientId, browser });
       const traceTabId = params && params.tabId !== undefined ? params.tabId : null;
@@ -1700,16 +1921,25 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           browser,
           agentId,
         });
+        const durationMs = Date.now() - traceStart;
         recordRpcTrace({
           method,
           tabId: traceTabId,
           clientId: resolvedTarget?.clientId || clientId || '',
           browser: resolvedTarget?.browser || normalizeBrowser(browser) || '',
           agentId,
-          durationMs: Date.now() - traceStart,
+          durationMs,
           ok: true,
         });
-        return json(res, 200, { ok: true, result });
+        if (isV2) {
+          return v2Ok(res, requestId, result, {
+            method,
+            durationMs,
+            clientId: resolvedTarget?.clientId || clientId || null,
+            browser: resolvedTarget?.browser || normalizeBrowser(browser) || null,
+          });
+        }
+        return json(res, 200, { ok: true, result }, false, v1Headers);
       } catch (rpcErr) {
         recordRpcTrace({
           method,
@@ -1725,28 +1955,41 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       }
     }
 
-    if (req.method === 'POST' && url.pathname === '/shutdown') {
-      if (!checkTokenFromReq(req, url)) {
-        return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (req.method === 'POST' && routePath === '/shutdown') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (!ct.startsWith('application/json') && req.headers['x-edge-bridge-shutdown'] !== '1') {
-        return json(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+        return isV2
+          ? v2Err(res, 415, requestId, 'Content-Type must be application/json', 'UNSUPPORTED_MEDIA_TYPE')
+          : json(res, 415, { ok: false, error: 'Content-Type must be application/json' });
       }
-      json(res, 200, { ok: true, shuttingDown: true, pid: process.pid });
-      setTimeout(() => shutdown('HTTP /shutdown'), 20);
+      if (isV2) {
+        v2Ok(res, requestId, { shuttingDown: true, pid: process.pid });
+      } else {
+        json(res, 200, { ok: true, shuttingDown: true, pid: process.pid }, false, v1Headers);
+      }
+      setTimeout(() => shutdown(`HTTP ${url.pathname}`), 20);
       return;
     }
 
-    return json(res, 404, { ok: false, error: 'not found' });
+    return isV2 ? v2Err(res, 404, requestId, 'not found', 'NOT_FOUND') : json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     const code = e instanceof HttpError ? e.status : 500;
-    return json(res, code, {
-      ok: false,
-      error: String((e && e.message) || e),
-      ...(e?.code ? { code: e.code } : {}),
-      ...(e?.details ? { details: e.details } : {}),
-    });
+    if (isV2) return v2Err(res, code, requestId, e);
+    return json(
+      res,
+      code,
+      {
+        ok: false,
+        error: String((e && e.message) || e),
+        ...(e?.code ? { code: e.code } : {}),
+        ...(e?.details ? { details: e.details } : {}),
+      },
+      false,
+      v1Headers,
+    );
   }
 });
 

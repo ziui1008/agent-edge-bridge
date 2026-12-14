@@ -1,4 +1,4 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v1.8.0）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.0.0）
 //
 // 两条通道：
 //   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history，不弹黄条）
@@ -12,6 +12,7 @@ import {
   send,
   getStatusSnapshot,
   setWsUrlAndReconnect,
+  setTokenAndReconnect,
 } from './src/ws-client.js';
 import { CDP_METHODS, detachAllTabs, registerDebuggerListeners, handleCdpRpc } from './src/cdp.js';
 import { TAB_METHODS, resolveTabId, registerTabListeners, handleTabRpc } from './src/tabs.js';
@@ -20,7 +21,7 @@ import { ACTION_METHODS, handleActionRpc } from './src/actions.js';
 import { MEDIA_METHODS, registerMediaListeners, handleMediaRpc } from './src/media.js';
 import { LIGHT_NET_METHODS, handleLightNetRpc } from './src/network.js';
 
-export const VERSION = STATE_VERSION || '1.8.0';
+export const VERSION = STATE_VERSION || '2.0.0';
 
 async function handle(msg) {
   const { method } = msg;
@@ -101,6 +102,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg && msg.type === 'setWsUrl' && msg.wsUrl) {
     setWsUrlAndReconnect(msg.wsUrl);
     reply({ ok: true, wsUrl: wsState.wsUrl });
+    return true;
+  }
+  if (msg && msg.type === 'setToken') {
+    setTokenAndReconnect(msg.token || '');
+    reply({ ok: true, hasToken: !!wsState.token });
     return true;
   }
   return false;
