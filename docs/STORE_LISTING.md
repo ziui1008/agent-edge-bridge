@@ -1,6 +1,6 @@
 # Browser Extension Store Submission Guide (Chrome Web Store & Microsoft Edge Add-ons)
 
-This document provides the complete compliance checklist, store listing copy (`en-US` & `zh-CN`), permission justifications, asset specifications, and reviewer verification steps for publishing **Agent Edge Bridge (v2.0.1)** to the **Chrome Web Store** and **Microsoft Edge Add-ons**.
+This document provides the complete compliance checklist, store listing copy (`en-US` & `zh-CN`), permission justifications, asset specifications, and reviewer verification steps for publishing **Agent Edge Bridge (v2.0.2)** to the **Chrome Web Store** and **Microsoft Edge Add-ons**.
 
 ---
 
@@ -15,12 +15,12 @@ npx -y agent-edge-bridge pack-extension
 ```
 
 Outputs:
-- `dist/agent-edge-bridge-extension-v2.0.1.zip` (16 clean MV3 files, 75,951 bytes)
+- `dist/agent-edge-bridge-extension-v2.0.2.zip` (16 clean MV3 files, 75,953 bytes)
 - `dist/SHA256SUMS.txt`
 
 Metadata read from `extension/manifest.json`:
 - **Name**: `Agent Edge Bridge` (17 chars; limit 75)
-- **Version**: `2.0.1` (Manifest V3)
+- **Version**: `2.0.2` (Manifest V3)
 - **Short Summary**: `Local-only bridge that lets local AI agents drive this browser over CDP (chrome.debugger) and lightweight scripting.` (116 chars; limit 132)
 - **Category**: `Developer Tools`
 - **Privacy Policy URL**: `https://github.com/ziui1008/agent-edge-bridge/blob/main/docs/PRIVACY.md`
@@ -87,13 +87,13 @@ Recommended 5-screenshot storyboard:
 
 1. Install Node.js `>=18` and start the open-source companion local bridge (no login or remote server required):
    ```bash
-   npx -y agent-edge-bridge@2.0.1 start
+   npx -y agent-edge-bridge@2.0.2 start
    ```
-2. Install/load the extension and click the toolbar icon to verify the popup dashboard shows **Connected (`Primary`)** on `ws://127.0.0.1:9223`, bridge version `v2.0.1`, and zero attached debugger tabs.
+2. Install/load the extension and click the toolbar icon to verify the popup dashboard shows **Connected (`Primary`)** on `ws://127.0.0.1:9223`, bridge version `v2.0.2`, and zero attached debugger tabs.
 3. Open any normal page (e.g. `https://example.com`) and run:
    ```bash
-   npx -y agent-edge-bridge@2.0.1 doctor
-   npx -y agent-edge-bridge@2.0.1 tabs
+   npx -y agent-edge-bridge@2.0.2 doctor
+   npx -y agent-edge-bridge@2.0.2 tabs
    ```
    Observe local-only 11/11 health checks and tab listing with zero external network traffic.
 4. Optional CDP test: invoke a screenshot command via CLI or MCP to verify `chrome.debugger` attaches strictly on demand, then click **Detach Debugger** in the popup to confirm immediate cleanup.

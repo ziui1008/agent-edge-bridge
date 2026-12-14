@@ -1,4 +1,4 @@
-// popup.js — v2.0.1 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
+// popup.js — v2.0.2 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
 const $ = (id) => document.getElementById(id);
 
 let wsInputInitialized = false;

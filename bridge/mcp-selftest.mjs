@@ -70,9 +70,9 @@ try {
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
   assert(
     init.result?.serverInfo?.name === 'edge-bridge' &&
-      init.result?.serverInfo?.version === '2.0.1' &&
+      init.result?.serverInfo?.version === '2.0.2' &&
       /^2\./.test(init.result?.serverInfo?.version || ''),
-    'initialize 返回 edge-bridge v2.0.1',
+    'initialize 返回 edge-bridge v2.0.2',
     init.result?.serverInfo?.version || '',
   );
   notify('notifications/initialized', {});
@@ -155,7 +155,7 @@ try {
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
   if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.0.1）`);
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.0.2）`);
   } else {
     let snap = {};
     try {

@@ -1,4 +1,4 @@
-# Agent Edge Bridge (v2.0.1)
+# Agent Edge Bridge (v2.0.2)
 
 [English](#english) | [中文](#中文)
 
@@ -12,6 +12,8 @@
 
 ### Highlights
 
+- **Upgraded AI Agent Skill Playbook & Spotless npm Packaging (v2.0.2)**:
+  - Rewrote `skill/edge-browser-control/SKILL.md` into a high-signal tactical playbook (L1 zero-yellow-bar fast path vs L2 on-demand CDP, `light_net` → logged-in `fetch` API shortcut, Snapshot 3.0 `diff` + batched `steps[]` loop, Set-of-Mark visual loop, HLS/download/Mock workflows, and concurrent tab lease discipline) with progressive on-demand [cli-and-mcp-reference.md](skill/edge-browser-control/references/cli-and-mcp-reference.md), updated `install.ps1` to copy `references/`, and normalized `package.json` for zero-warning `npm` distribution.
 - **Full-Stack Performance & Stability Hardening (v2.0.1)**:
   - **18.5× Faster WebSocket Unmasking & RFC 6455 Hardening (`ws-lite.mjs`)**: Word-aligned `Uint32Array` XOR unmasking (~11 GB/s, 8 MB frame in `0.71 ms`), pipelined `upgrade` `head` Buffer forwarding, strict RFC 6455 control-frame/RSV checks, `terminate()` + fallback `socket.destroy()`, and zero-leak closure cleanup.
   - **Non-Blocking Bridge & Sub-Millisecond Hot Path (`bridge.mjs`, `client.mjs`, `auth.mjs`, `mcp-server.mjs`)**: Async `spawn` `ffmpeg` remux (eliminating event-loop stalls), 5 s Pong dead-peer failover, `tabId: "active"` exclusive lease enforcement, atomic `flag: 'wx'` token generation, in-memory token cache with 401 auto-reload (`0.38 ms/req` on `/v2/health`), binary `/shot` fast path, single-flight daemon startup coalescing, O(N) MCP stdio framing, and non-idempotent retry guard.
@@ -59,7 +61,7 @@ agent-edge-bridge/
 │   └── STORE_LISTING.md          # Chrome Web Store & Edge Add-ons submission guide
 ├── LICENSE                       # MIT License
 ├── README.md                     # Bilingual documentation
-├── package.json                  # Zero-dependency ESM package & bin entries (v2.0.1)
+├── package.json                  # Zero-dependency ESM package & bin entries (v2.0.2)
 ├── install.ps1                   # Windows one-click installer / uninstaller (UTF-8 BOM)
 ├── mcp-config.example.json       # MCP client configuration template (npx & local)
 ├── bridge/
@@ -81,7 +83,7 @@ agent-edge-bridge/
 │   ├── mcp-selftest.mjs          # Live MCP stdio end-to-end test
 │   └── smoke.mjs                 # Live browser smoke test
 ├── extension/
-│   ├── manifest.json             # MV3 ESM manifest v2.0.1 ("type": "module", min Chrome 116)
+│   ├── manifest.json             # MV3 ESM manifest v2.0.2 ("type": "module", min Chrome 116)
 │   ├── icons/                    # Store-compliant 16 / 48 / 128 PNG icons
 │   ├── background.js             # Synchronous top-level MV3 SW entrypoint
 │   ├── popup.html
@@ -238,6 +240,8 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
 
 ### 核心特性
 
+- **AI Agent 实战技能手册全面升级与 npm 零告警打包（v2.0.2）**：
+  - 将 `skill/edge-browser-control/SKILL.md` 重构为高杠杆实战手册（L1 零黄条优先分级升级、`light_net` → 登录态 `fetch` 接口捷径流、Snapshot 3.0 `diff` + `steps[]` 批处理、Set-of-Mark 闭环、HLS/下载/Mock 工作流与并发租约铁律），拆出按需扩展参考 `references/cli-and-mcp-reference.md`，`install.ps1` 同步拷贝 `references/`，并规范化 `package.json` 实现零告警、零残留的 npm 发行。
 - **全栈性能与稳定性极限加固（v2.0.1）**：
   - **WebSocket 18.5× 极速解掩码与协议加固（`ws-lite.mjs`）**：4 字节对齐 `Uint32Array` 就地 XOR 解掩码（~11 GB/s，8 MB 帧仅 `0.71 ms`）、粘包 `upgrade` `head` 透传、严格 RFC 6455 控制帧与 RSV 校验、`terminate()` 兜底销毁套接字与回调防泄漏。
   - **零阻塞桥接与亚毫秒热路径（`bridge.mjs`、`client.mjs`、`auth.mjs`、`mcp-server.mjs`）**：异步 `spawn` 执行 `ffmpeg` 转封（彻底消除事件循环卡顿）、5 秒 Pong 死连接秒切备、`tabId: "active"` 租约拦截、原子 `flag: 'wx'` 令牌创建、内存令牌缓存 + 401 自动热重载（`/v2/health` 仅 `0.38 ms/req`）、二进制 `/shot` 直传、启动并发合并、O(N) MCP stdin 拆帧及非幂等动作防重发。
@@ -247,7 +251,7 @@ npm run smoke      # Live browser smoke test (reload extension in browser first)
   - **三端统一守护管理（`edge-ctl service install|status|uninstall|render`）**：零依赖统一驱动 Windows 计划任务（`wscript` 无黑框）、macOS `launchd`（`~/Library/LaunchAgents/*.plist`）与 Linux `systemd --user`（`~/.config/systemd/user/*.service`）。
   - **本机自动令牌 + `/v2/*` 双轨兼容协议**：首次启动自动生成 `~/.agent-edge-bridge/token`（`0600`），`/v2/health`、`/v2/tabs`、`/v2/rpc`、`/v2/trace`、`/v2/shot`、`/v2/shutdown` 默认强制 Bearer 鉴权与标准化响应信封，双浏览器租约按 `${clientId}:${tabId}` 命名空间严格隔离；同时在 `v2.x` 全生命周期内完整保留 `v1` 兼容层（默认 `dual`，支持 `--strict-auth` 全端点强制与 `--compat-v1-no-auth` 兼容开关）。
   - **CI/发版自动化与商店打包**：内置纯 Node 零依赖扩展 ZIP/SHA256 打包器（`npm run pack:extension`）、`16/48/128` 图标、GitHub Actions 三端矩阵 CI/Release，以及 Chrome Web Store / Edge Add-ons 隐私与审核文档（`docs/PRIVACY.md`、`docs/STORE_LISTING.md`）。
-- **零第三方依赖与原生 MV3 ESM 模块化（v2.0.1）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
+- **零第三方依赖与原生 MV3 ESM 模块化（v2.0.2）**：纯 Node.js 标准库实现（`node >= 18`，无需 `npm install`）；扩展拆分为零构建原生 MV3 ESM 无环模块（`extension/background.js` 入口 + `extension/src/{state,utils,ws-client,cdp,tabs,snapshot,actions,media,network}.js`，`minimum_chrome_version: "116"`）。
 - **无黄条接口嗅探、CDP Mock、通用下载/HLS 与轻量可观测性（v1.8.0）**：
   - **零黄条页面级 Fetch/XHR 轻嗅探（`edge_net` `light_net_*`）**：不挂 `chrome.debugger`、不弹黄条捕获真实业务请求与响应预览（自动过滤静态资源）。
   - **CDP `Fetch` 请求拦截与 Mock（`edge_net` `mock_*`）**：支持按 URL 正则拦截并返回自定义 JSON/状态码、屏蔽广告/埋点请求或改写请求头，并统计命中次数。

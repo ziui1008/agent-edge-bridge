@@ -1,4 +1,4 @@
-# Agent Edge Bridge v2.0.1 — CLI、MCP 批处理与编程参考
+# Agent Edge Bridge v2.0.2 — CLI、MCP 批处理与编程参考
 
 本文件为 [SKILL.md](../SKILL.md) 的按需扩展参考，仅在需要精确 CLI 标志、`edge_act` `steps[]` 模板、HTTP `/v2/*` 端点或 `client.mjs` JS 导入时查阅。
 

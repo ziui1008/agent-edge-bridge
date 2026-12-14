@@ -1,4 +1,4 @@
-// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.0.1）
+// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.0.2）
 //
 // 优化：
 //   - O(N) 分块队列 + neededBytes 门槛：大帧到达中途零 Buffer.concat 拷贝

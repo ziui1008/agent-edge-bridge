@@ -1,4 +1,4 @@
-// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.0.1）
+// service.mjs — 跨平台用户级守护进程管理（零依赖 v2.0.2）
 //
 // 统一支持：
 //   - Windows: 计划任务 Agent-Edge-Bridge（wscript.exe + bridge-hidden.vbs，免管理员无黑框）

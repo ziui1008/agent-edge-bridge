@@ -1,13 +1,13 @@
 {
   "name": "agent-edge-bridge",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Zero-dependency local browser bridge (WebSocket + HTTP RPC + Stdio MCP Server + MV3 Extension) for controlling a real, already-logged-in Chromium/Edge browser.",
   "type": "module",
   "license": "MIT",
   "author": "ziui1008",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ziui1008/agent-edge-bridge.git"
+    "url": "git+https://github.com/ziui1008/agent-edge-bridge.git"
   },
   "homepage": "https://github.com/ziui1008/agent-edge-bridge#readme",
   "bugs": {
@@ -17,9 +17,9 @@
     "node": ">=18.0.0"
   },
   "bin": {
-    "agent-edge-bridge": "./bridge/cli.mjs",
-    "edge-ctl": "./bridge/ctl.mjs",
-    "edge-bridge-mcp": "./bridge/mcp-server.mjs"
+    "agent-edge-bridge": "bridge/cli.mjs",
+    "edge-ctl": "bridge/ctl.mjs",
+    "edge-bridge-mcp": "bridge/mcp-server.mjs"
   },
   "files": [
     "bridge/",
