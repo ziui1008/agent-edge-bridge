@@ -141,9 +141,16 @@ try {
     );
   }
 
+  const activeTab = tabs.find((t) => t.active);
+  const targetTabObj =
+    (activeTab && /^https?:\/\//i.test(activeTab.url || '') && !activeTab.discarded ? activeTab : null) ||
+    tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded && !t.frozen) ||
+    tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded);
+  const targetTab = targetTabObj ? targetTabObj.id : 'active';
+
   const snapRes = await request(
     'tools/call',
-    { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, includeFrames: true } },
+    { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 5, includeFrames: true } },
     22000,
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
@@ -161,12 +168,12 @@ try {
     if (extIsV17) {
       const diffRes1 = await request(
         'tools/call',
-        { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, diff: true } },
+        { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 5, diff: true } },
         22000,
       );
       const diffRes2 = await request(
         'tools/call',
-        { name: 'edge_read', arguments: { tab: 'active', mode: 'snapshot', maxItems: 5, diff: true } },
+        { name: 'edge_read', arguments: { tab: targetTab, mode: 'snapshot', maxItems: 5, diff: true } },
         22000,
       );
       let d1 = {};
@@ -212,6 +219,19 @@ try {
       badCleanTrav.result?.isError === true &&
       badCleanEmpty.result?.isError === true,
     'cleanup_downloaded_audio 越界路径/目录遍历/空参数均返回 isError: true',
+  );
+
+  const badDlHost = await request('tools/call', {
+    name: 'edge_download',
+    arguments: { action: 'cleanup', filePath: 'C:\\Windows\\System32\\drivers\\etc\\hosts' },
+  });
+  const badDlTrav = await request('tools/call', {
+    name: 'edge_download',
+    arguments: { action: 'cleanup', filePath: '../secret.pdf' },
+  });
+  assert(
+    badDlHost.result?.isError === true && badDlTrav.result?.isError === true,
+    'edge_download(cleanup) 越界路径/目录遍历均返回 isError: true',
   );
 
   const claimRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'claim', tab: 'active', label: 'mcp-selftest' } });
