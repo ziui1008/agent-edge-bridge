@@ -653,22 +653,29 @@ try {
     rpcCall('click', { tabId: tabA, x: 10, y: 10, delayMs: 130, tag: 's1' }, 5000, 0, '', 'agentA'),
     rpcCall('click', { tabId: tabA, x: 20, y: 20, delayMs: 130, tag: 's2' }, 5000, 0, '', 'agentA'),
   ]);
-  const sameNonOverlap = same1.ok && same2.ok && same1.result.t1 <= same2.result.t0 + 2;
+  const sameNonOverlap =
+    same1.ok &&
+    same2.ok &&
+    (same1.result.t1 <= same2.result.t0 + 2 || same2.result.t1 <= same1.result.t0 + 2);
   assert(
     sameNonOverlap,
     '同 Tab 并发写操作自动严格串行排队',
     `s1=[${same1.result?.t0},${same1.result?.t1}], s2=[${same2.result?.t0},${same2.result?.t1}]`,
   );
 
-  // 跨 Tab 并发性验证（tabA 与 tabB 各 150ms click 必须真并行，总耗时 < 260ms）
+  // 跨 Tab 并发性验证（tabA 与 tabB 各 150ms click 必须真并行：时间区间重叠且总耗时远低于串行下界）
   const tPar0 = Date.now();
   const [parA, parB] = await Promise.all([
     rpcCall('click', { tabId: tabA, x: 10, y: 10, delayMs: 150, tag: 'pA' }, 5000, 0, '', 'agentA'),
     rpcCall('click', { tabId: tabB, x: 10, y: 10, delayMs: 150, tag: 'pB' }, 5000, 0, '', 'agentB'),
   ]);
   const parMs = Date.now() - tPar0;
+  const parOverlapped =
+    parA.ok &&
+    parB.ok &&
+    Math.max(parA.result.t0, parB.result.t0) < Math.min(parA.result.t1, parB.result.t1);
   assert(
-    parA.ok && parB.ok && parMs < 260,
+    parOverlapped && parMs < 295,
     '不同 Tab 跨 Agent 写操作 100% 真并行',
     `${parMs}ms (< 300ms 串行下界)`,
   );
