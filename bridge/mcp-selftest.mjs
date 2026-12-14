@@ -123,7 +123,7 @@ try {
   const healthRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'health' } });
   const healthObj = JSON.parse(healthRes.result?.content?.[0]?.text || '{}');
   const extVer = String(healthObj.extension?.version || '');
-  const extIsV17 = /^(1\.[7-9]|2\.)\./.test(extVer);
+  const extIsV17 = /^(1\.[7-9]\.|[2-9]\.)/.test(extVer);
 
   const traceRes = await request('tools/call', { name: 'edge_tabs', arguments: { action: 'trace', limit: 10 } });
   const traceObj = JSON.parse(traceRes.result?.content?.[0]?.text || '{}');
