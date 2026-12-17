@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.1-beta）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.2）
 //
 // 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
 // 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
@@ -9,13 +9,24 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ensureLocalTokenFile, getDefaultTokenPath, inspectTokenFile, readLocalToken, rotateLocalToken } from './auth.mjs';
+import {
+  ensureLocalTokenFile,
+  getDefaultAllowedExtensionsPath,
+  getDefaultTokenPath,
+  inspectTokenFile,
+  mutateAllowedExtensions,
+  readAllowedExtensionsFile,
+  readLocalToken,
+  rotateLocalToken,
+} from './auth.mjs';
 import { getServiceDescriptor, getServiceStatus, installService, uninstallService } from './service.mjs';
 import {
   sleep,
   die,
   rpc,
   health,
+  getAllowExt,
+  updateAllowExt,
   v2Health,
   trace,
   ensureReady,
@@ -129,6 +140,7 @@ const VALUE_FLAGS = new Set([
   'locator', 'role', 'name', 'auto-wait', 'status', 'json-body', 'error-reason', 'rule-id', 'kind', 'max-body', 'remux-format', 'max-segments',
   'platform', 'port', 'http', 'prefer-browser', 'auth-mode', 'click-count',
   'pattern-type', 'mock-action', 'action', 'request-headers', 'override-url', 'override-method', 'rich-mode',
+  'from-sel', 'to-sel', 'from-ref', 'to-ref', 'any-of', 'shadow-path',
 ]);
 
 function parseArgs(args) {
@@ -257,11 +269,12 @@ function buildLocatorFromFlags(flags, { allowLabel = true } = {}) {
   return loc;
 }
 
-async function waitStep(tabId, { sel, selector, hidden, text, url, js, locator, shadowPath, wake, timeout, timeoutMs: rawTimeoutMs }) {
+async function waitStep(tabId, { sel, selector, hidden, text, url, js, locator, shadowPath, anyOf, wake, timeout, timeoutMs: rawTimeoutMs }) {
   const effectiveSel = sel || selector || null;
   const timeoutMs = Number(rawTimeoutMs ?? timeout ?? 15000);
+  const effAnyOf = Array.isArray(anyOf) && anyOf.length ? anyOf : null;
   let w;
-  if (!js && (effectiveSel || text || url || locator)) {
+  if (!js && (effectiveSel || text || url || locator || effAnyOf)) {
     w = await waitDom(tabId, {
       selector: effectiveSel,
       hidden: !!hidden,
@@ -269,6 +282,7 @@ async function waitStep(tabId, { sel, selector, hidden, text, url, js, locator, 
       url: url || null,
       locator: locator || null,
       shadowPath: shadowPath || null,
+      anyOf: effAnyOf,
       wake: !!wake,
       timeoutMs,
     });
@@ -367,9 +381,36 @@ async function runStep(step) {
         ...(wake ? { wake: true } : {}),
       });
     case 'upload':
-      return await uploadFiles(tabId, step.sel || step.selector, step.files);
-    case 'drag':
-      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { steps: step.steps, durationMs: step.durationMs });
+      return await uploadFiles(tabId, step.sel || step.selector || null, step.files, {
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(locator ? { locator } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
+    case 'drag': {
+      const hasElemDrag = !!(step.fromSelector || step.toSelector || step.fromRef || step.toRef || step.fromLocator || step.toLocator);
+      if (hasElemDrag) {
+        return await drag(tabId, {
+          ...(step.fromX != null ? { fromX: step.fromX } : {}),
+          ...(step.fromY != null ? { fromY: step.fromY } : {}),
+          ...(step.toX != null ? { toX: step.toX } : {}),
+          ...(step.toY != null ? { toY: step.toY } : {}),
+          ...(step.fromSelector ? { fromSelector: step.fromSelector } : {}),
+          ...(step.toSelector ? { toSelector: step.toSelector } : {}),
+          ...(step.fromRef ? { fromRef: step.fromRef } : {}),
+          ...(step.toRef ? { toRef: step.toRef } : {}),
+          ...(step.fromLocator ? { fromLocator: step.fromLocator } : {}),
+          ...(step.toLocator ? { toLocator: step.toLocator } : {}),
+          ...(Array.isArray(step.fromShadowPath) ? { fromShadowPath: step.fromShadowPath } : {}),
+          ...(Array.isArray(step.toShadowPath) ? { toShadowPath: step.toShadowPath } : {}),
+          ...(step.steps != null ? { steps: step.steps } : {}),
+          ...(step.durationMs != null ? { durationMs: step.durationMs } : {}),
+          ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+          ...(wake ? { wake: true } : {}),
+        });
+      }
+      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { steps: step.steps, durationMs: step.durationMs, ...(wake ? { wake: true } : {}) });
+    }
     case 'type':
       return await typeText(tabId, String(step.text ?? ''), {
         ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
@@ -535,6 +576,78 @@ const cmds = {
     console.log(JSON.stringify({ ok: st.exists && st.modeOk, ...st }, null, 2));
   },
 
+  async 'allow-ext'() {
+    const sub = pos[0] || 'list';
+    const customFile = flags.file ? resolve(String(flags.file)) : null;
+    const allowFilePath = customFile || getDefaultAllowedExtensionsPath();
+    const useLiveBridge = !customFile;
+
+    if (sub === 'path') {
+      console.log(allowFilePath);
+      return;
+    }
+
+    if (sub === 'list' || sub === 'status') {
+      if (useLiveBridge) {
+        try {
+          const live = await getAllowExt();
+          console.log(JSON.stringify({ ...live, live: true }, null, 2));
+          return;
+        } catch {
+          /* bridge offline -> read file directly */
+        }
+      }
+      const local = readAllowedExtensionsFile(allowFilePath);
+      console.log(JSON.stringify({ ok: !local.error, live: false, ...local }, null, 2));
+      return;
+    }
+
+    if (sub === 'add' || sub === 'remove' || sub === 'clear' || sub === 'pin-connected' || sub === 'tofu') {
+      const ids = pos.slice(1);
+      if ((sub === 'add' || sub === 'remove') && !ids.length) {
+        die(`用法: edge-ctl allow-ext ${sub} <32位扩展ID...> [--file <path>]`);
+      }
+      let tofuVal;
+      if (sub === 'tofu') {
+        const mode = String(pos[1] || '').trim().toLowerCase();
+        if (mode === 'on' || mode === 'true' || mode === '1' || mode === 'enable') tofuVal = true;
+        else if (mode === 'off' || mode === 'false' || mode === '0' || mode === 'disable') tofuVal = false;
+        else die('用法: edge-ctl allow-ext tofu <on|off> [--file <path>]');
+      }
+      if (sub === 'pin-connected') {
+        if (!useLiveBridge) die('pin-connected 需要连接运行中的本地桥，不能同时传 --file');
+        const res = await updateAllowExt({ pinConnected: true });
+        console.log(JSON.stringify({ ...res, live: true }, null, 2));
+        return;
+      }
+      if (useLiveBridge) {
+        try {
+          const res = await updateAllowExt({
+            ...(sub === 'add' ? { add: ids } : {}),
+            ...(sub === 'remove' ? { remove: ids } : {}),
+            ...(sub === 'clear' ? { clear: true } : {}),
+            ...(sub === 'tofu' ? { tofu: tofuVal } : {}),
+          });
+          console.log(JSON.stringify({ ...res, live: true }, null, 2));
+          return;
+        } catch (err) {
+          if (err?.code === 'BAD_REQUEST' || /非法扩展 ID/.test(String(err?.message || ''))) throw err;
+          /* bridge offline -> mutate local file */
+        }
+      }
+      const saved = mutateAllowedExtensions(allowFilePath, {
+        ...(sub === 'add' ? { add: ids } : {}),
+        ...(sub === 'remove' ? { remove: ids } : {}),
+        ...(sub === 'clear' ? { clear: true } : {}),
+        ...(sub === 'tofu' ? { tofu: tofuVal } : {}),
+      });
+      console.log(JSON.stringify({ ok: true, live: false, ...saved }, null, 2));
+      return;
+    }
+
+    die('用法: edge-ctl allow-ext <list|path|add <id...>|remove <id...>|pin-connected|tofu <on|off>|clear> [--file <path>]');
+  },
+
   async service() {
     const sub = pos[0] || 'status';
     const platform = flags.platform ? String(flags.platform) : process.platform;
@@ -590,7 +703,7 @@ const cmds = {
     } else if (tokSt.exists && !tokSt.modeOk) {
       push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
     } else {
-      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.1-beta 首次启动时自动创建）`);
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.2 首次启动时自动创建）`);
     }
 
     let h = null;
@@ -693,7 +806,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.2.1-beta) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.2.2) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -1180,18 +1293,53 @@ const cmds = {
   async upload() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
-    const sel = flags.sel || restPos[0];
-    const files = flags.sel ? restPos : restPos.slice(1);
-    if (!sel || !files.length) die('用法: edge-ctl upload <tab> "<input[type=file]>" <file1> [file2...]');
-    console.log(JSON.stringify(await uploadFiles(tabId, sel, files)));
+    const locator = buildLocatorFromFlags(flags, { allowLabel: true });
+    const shadowPath = flags['shadow-path']
+      ? String(flags['shadow-path']).split(/\s*>>>\s*/).map((s) => s.trim()).filter(Boolean)
+      : null;
+    const sel = flags.sel || (locator ? null : restPos[0]);
+    const files = flags.sel || locator ? restPos : restPos.slice(1);
+    if ((!sel && !locator) || !files.length) {
+      die('用法: edge-ctl upload <tab> "<input[type=file]>" <file1> [file2...] [--shadow-path "host1>>>host2"] [--label <lbl>] [--auto-wait ms] [--wake]');
+    }
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    console.log(JSON.stringify(await uploadFiles(tabId, sel, files, {
+      ...(shadowPath && shadowPath.length ? { shadowPath } : {}),
+      ...(locator ? { locator } : {}),
+      ...(autoWaitMs != null ? { autoWaitMs } : {}),
+      allFrames: !flags['no-frames'],
+      wake: !!flags.wake,
+    })));
   },
 
   async drag() {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
+    const fromSelector = optStrFlag(flags, 'from-sel');
+    const toSelector = optStrFlag(flags, 'to-sel');
+    const fromRef = optStrFlag(flags, 'from-ref');
+    const toRef = optStrFlag(flags, 'to-ref');
+    const steps = Number(flags.steps || 10);
+    const durationMs = Number(flags.duration || 240);
+    const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
+    if (fromSelector || toSelector || fromRef || toRef) {
+      console.log(JSON.stringify(await drag(tabId, {
+        ...(fromSelector ? { fromSelector } : {}),
+        ...(toSelector ? { toSelector } : {}),
+        ...(fromRef ? { fromRef } : {}),
+        ...(toRef ? { toRef } : {}),
+        steps,
+        durationMs,
+        ...(autoWaitMs != null ? { autoWaitMs } : {}),
+        wake: !!flags.wake,
+      })));
+      return;
+    }
     const [fx, fy, tx, ty] = restPos.map(Number);
-    if (![fx, fy, tx, ty].every(Number.isFinite)) die('用法: edge-ctl drag <tab> <fromX> <fromY> <toX> <toY> [--steps 10] [--duration 240]');
-    console.log(JSON.stringify(await drag(tabId, fx, fy, tx, ty, { steps: Number(flags.steps || 10), durationMs: Number(flags.duration || 240) })));
+    if (![fx, fy, tx, ty].every(Number.isFinite)) {
+      die('用法: edge-ctl drag <tab> <fromX> <fromY> <toX> <toY> | --from-sel <css> --to-sel <css> | --from-ref <e1> --to-ref <e2> [--steps 10] [--duration 240] [--wake]');
+    }
+    console.log(JSON.stringify(await drag(tabId, fx, fy, tx, ty, { steps, durationMs, wake: !!flags.wake })));
   },
 
   async press() {
@@ -1226,8 +1374,18 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId } = await resolveTabFromArgs(pos, flags, { urlFlagIsParam: true });
     const locator = buildLocatorFromFlags(flags, { allowLabel: true });
-    if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js && !locator) {
-      die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js|--role/--name "<条件>" [--timeout ms] [--wake]');
+    let anyOf = null;
+    if (flags['any-of']) {
+      try {
+        const parsed = JSON.parse(String(flags['any-of']));
+        if (!Array.isArray(parsed) || !parsed.length) die('--any-of 必须是非空 JSON 数组');
+        anyOf = parsed;
+      } catch (e) {
+        die(`--any-of JSON 解析失败: ${e.message}`);
+      }
+    }
+    if (!flags.sel && !flags.hidden && !flags.text && !flags.url && !flags.js && !locator && !anyOf) {
+      die('用法: edge-ctl wait <tab> --sel|--hidden|--text|--url|--js|--role/--name|--any-of "<条件>" [--timeout ms] [--wake]');
     }
     console.log(JSON.stringify(await waitStep(tabId, {
       sel: flags.sel || (typeof flags.hidden === 'string' ? flags.hidden : null),
@@ -1236,6 +1394,7 @@ const cmds = {
       url: flags.url,
       js: flags.js,
       locator,
+      anyOf,
       wake: !!flags.wake,
       timeout: flags.timeout || 15000,
     })));
@@ -1624,14 +1783,14 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.2.1-beta) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.2.2) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
 生命周期、诊断、守护、令牌与历史:
   health [--ensure] | doctor [--json] | trace [--limit N] [--errors] [--method <m>] [--clear]
   service <install|status|uninstall|render> [--platform win32|darwin|linux] [--json]
-  token [status|show|path|ensure|rotate] [--json]
+  token [status|show|path|ensure|rotate] [--json] | allow-ext [list|add <id>|remove <id>|pin-connected|tofu on|off|clear]
   start | stop | restart | tabs [--json] | open <url> [--bg] | close <id...> | --blanks
   claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] | release [tabId] --agent <id> [--close] | leases
   activate <tab> | focus <tab> | detach <tab> | --all
@@ -1678,9 +1837,10 @@ fn().then(
   (e) => {
     closeHttpPool();
     console.error('错误:', e.message);
-    if (e?.code) console.error('错误码:', e.code);
-    if (e?.details?.hint && !String(e.message || '').includes(e.details.hint)) {
-      console.error('提示:', e.details.hint);
+    if (e?.code) console.error('错误码:', e.code, typeof e.retryable === 'boolean' ? (e.retryable ? '(retryable)' : '(non-retryable)') : '');
+    const hint = e?.hint || e?.details?.hint;
+    if (hint && !String(e.message || '').includes(hint)) {
+      console.error('提示:', hint);
     }
     process.exit(1);
   },

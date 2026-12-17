@@ -415,7 +415,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.2.1-beta', 'health 在线且版本为 2.2.1-beta');
+  assert(h.extensionConnected === true && h.version === '2.2.2', 'health 在线且版本为 2.2.2');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1138,7 +1138,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }),
+        getManifest: () => ({ version: '2.2.2' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1254,7 +1254,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.2.1-beta' &&
+        stateMod.VERSION === '2.2.2' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2539,7 +2539,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.2.1-beta' &&
+        init.result?.serverInfo?.version === '2.2.2' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2555,7 +2555,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.2.1-beta / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.2.2 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2687,7 +2687,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.2.1-beta' &&
+        trAll.version === '2.2.2' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2976,7 +2976,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.2.1-beta' &&
+        v2AuthedHJ.data?.version === '2.2.2' &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -3123,8 +3123,8 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.2.1-beta' &&
-        packRes.manifestVersion === '2.2.1' &&
+        packRes.version === '2.2.2' &&
+        packRes.manifestVersion === '2.2.2' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&
@@ -3503,7 +3503,7 @@ try {
       let exec15Handler = async () => [{ frameId: 0, result: null }];
 
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
+        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.2' }) },
         storage: { local: { get: async () => ({}), set: async () => {} } },
         tabs: {
           query: async () => [...tab15Map.values()].map((t) => ({ ...t })),
@@ -4145,7 +4145,7 @@ try {
       ]);
       const update16Calls = [];
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-16', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
+        runtime: { id: 'mock-ext-16', getManifest: () => ({ version: '2.2.2' }) },
         tabs: {
           query: async (q = {}) => {
             let list = [...tabs16.values()].map((t) => ({ ...t }));
@@ -4462,7 +4462,7 @@ try {
     }
   }
 
-  console.log('\n[17] v2.2.1-beta 深度验收修复回归断言');
+  console.log('\n[17] v2.2.2 深度验收修复回归断言');
   {
     const tok17 = readFileSync(TEST_TOKEN_FILE, 'utf8').trim();
     const authHdr17 = { authorization: `Bearer ${tok17}` };
@@ -4481,7 +4481,7 @@ try {
           ws17.sendJson({ id: msg.id, ok: true, result: { ok: true } });
         }
       });
-      ws17.sendJson({ type: 'hello', version: '2.2.1-beta', clientId: 'cid-beta-17', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      ws17.sendJson({ type: 'hello', version: '2.2.2', clientId: 'cid-beta-17', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
       await sleep(70);
       ws17.sendJson({ type: 'status.sync', t: Date.now() });
       await sleep(70);
@@ -4497,7 +4497,7 @@ try {
       });
       let badClosed = false;
       badNoCid.sock.once('close', () => (badClosed = true));
-      badNoCid.sendJson({ type: 'hello', version: '2.2.1-beta', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      badNoCid.sendJson({ type: 'hello', version: '2.2.2', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
       await sleep(100);
       try { badNoCid.sock.destroy(); } catch {}
 
@@ -4512,7 +4512,7 @@ try {
       const tracedNotActive = (trErrJson.items || []).some((it) => it.method === 'press' && it.code === 'TAB_NOT_ACTIVE');
 
       assert(
-        welcomeMsg?.bridge?.version === '2.2.1-beta' &&
+        welcomeMsg?.bridge?.version === '2.2.2' &&
           welcomeMsg?.bridge?.isPrimary === true &&
           typeof welcomeMsg?.bridge?.rpcCount === 'number' &&
           statusMsg?.bridge?.clientId === 'cid-beta-17' &&
@@ -4600,7 +4600,7 @@ try {
       req.on('end', () => {
         if (req.url?.startsWith('/health')) {
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, version: '2.2.1-beta', extensionConnected: true }));
+          res.end(JSON.stringify({ ok: true, version: '2.2.2', extensionConnected: true }));
           return;
         }
         if (req.url?.startsWith('/tabs')) {
@@ -4713,7 +4713,7 @@ try {
       const sent17 = [];
       let evtListener17 = null;
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-17', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
+        runtime: { id: 'mock-ext-17', getManifest: () => ({ version: '2.2.2' }) },
         debugger: {
           attach: async () => {},
           detach: async () => {},
@@ -4781,14 +4781,14 @@ try {
           fetchCalls.push({ url, headers: init.headers || null });
           return {
             ok: true,
-            json: async () => ({ ok: true, name: 'agent-edge-bridge', version: '2.2.1-beta', authMode: 'dual', authRequired: true, extensionConnected: true }),
+            json: async () => ({ ok: true, name: 'agent-edge-bridge', version: '2.2.2', authMode: 'dual', authRequired: true, extensionConnected: true }),
           };
         },
         chrome: {
           storage: { local: { get: async () => ({ bridgeToken: storedTok }) } },
           runtime: {
             sendMessage: async () => ({
-              version: '2.2.1-beta',
+              version: '2.2.2',
               clientId: 'bfjpeoj4',
               wsUrl: 'ws://127.0.0.1:9223',
               hasToken: !!storedTok,
@@ -4797,7 +4797,7 @@ try {
               attachedTabs: [],
               recentErrors: [],
               bridgeSummary: {
-                version: '2.2.1-beta',
+                version: '2.2.2',
                 authMode: 'dual',
                 isPrimary: true,
                 browser: 'edge',
@@ -4823,13 +4823,472 @@ try {
       const secondHdr = fetchCalls[1]?.headers?.Authorization || '';
       assert(
         badge1 === 'Primary' &&
-          info1.includes('v2.2.1-beta') &&
+          info1.includes('v2.2.2') &&
           info1.includes('28.4 MB') &&
           info1.includes('RPC 42') &&
           leases1 === '3 租约 / 2 端' &&
           secondHdr === 'Bearer paired-secret-17',
         'popup.js 在脱敏 /health 下通过 WS bridgeSummary 精准渲染 Primary/MB/RPC/租约，且已配对 token 附带 Bearer 头',
         `badge=${badge1} info=${info1} leases=${leases1} hdr=${secondHdr}`,
+      );
+    }
+  }
+
+  console.log('\n[18] v2.2.2 阶段二能力与工程化回归断言');
+  {
+    const allocFreePort = () =>
+      new Promise((resolvePort, rejectPort) => {
+        const srv = http.createServer();
+        srv.listen(0, '127.0.0.1', () => {
+          const p = srv.address().port;
+          srv.close((e) => (e ? rejectPort(e) : resolvePort(p)));
+        });
+        srv.on('error', rejectPort);
+      });
+
+    // 18.1 TOFU 扩展白名单 + /allow-ext 热管理 + primary 防劫持
+    const tofuPort = await allocFreePort();
+    const tofuHttp = await allocFreePort();
+    const tofuDir = join(TEST_STATE_DIR, 'tofu-18');
+    mkdirSync(tofuDir, { recursive: true });
+    const tofuTokenFile = join(tofuDir, 'token');
+    const tofuAllowFile = join(tofuDir, 'allowed-extensions.json');
+    const tofuBridge = await spawnBridge(
+      tofuPort,
+      tofuHttp,
+      ['--token-file', tofuTokenFile, '--allow-ext-file', tofuAllowFile, '--tofu-allow-ext'],
+      { BRIDGE_TOKEN_FILE: tofuTokenFile },
+    );
+    const extA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const extB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    let wsA = null;
+    let wsB = null;
+    try {
+      const tofuTok = readFileSync(tofuTokenFile, 'utf8').trim();
+      const authH = { authorization: `Bearer ${tofuTok}` };
+
+      wsA = await wsHandshake(tofuPort, {
+        origin: `chrome-extension://${extA}`,
+        rawOrigin: true,
+        extraHeaders: { Authorization: `Bearer ${tofuTok}` },
+      });
+      wsA.sendJson({ type: 'hello', version: '2.2.2', clientId: 'cid-tofu-a', ua: 'Mozilla/5.0 Chrome/135.0.0.0' });
+      await sleep(80);
+
+      const savedAllow = JSON.parse(readFileSync(tofuAllowFile, 'utf8'));
+      const tmpB = await wsHandshake(tofuPort, { origin: `chrome-extension://${extB}`, rawOrigin: true });
+      const bRejected = /^HTTP\/1\.1 403/.test(tmpB.head);
+      try { tmpB.sock.destroy(); } catch {}
+
+      const addRes = await httpReq(tofuHttp, 'POST', '/allow-ext', {
+        headers: { ...authH, 'content-type': 'application/json' },
+        body: { add: [extB] },
+      });
+      const addJson = JSON.parse(addRes.text);
+      wsB = await wsHandshake(tofuPort, { origin: `chrome-extension://${extB}`, rawOrigin: true });
+      wsB.sendJson({ type: 'hello', version: '2.2.2', clientId: 'cid-tofu-b', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
+      await sleep(80);
+
+      const hAfterB = JSON.parse((await httpReq(tofuHttp, 'GET', '/health', { headers: authH })).text);
+      const primaryAfterB = (hAfterB.extensions || []).find((e) => e.isPrimary);
+
+      const rmRes = await httpReq(tofuHttp, 'POST', '/allow-ext', {
+        headers: { ...authH, 'content-type': 'application/json' },
+        body: { remove: [extB] },
+      });
+      const rmJson = JSON.parse(rmRes.text);
+      await sleep(80);
+      const hAfterRm = JSON.parse((await httpReq(tofuHttp, 'GET', '/health', { headers: authH })).text);
+
+      const cliAllowFile = join(tofuDir, 'cli-allow.json');
+      const cliAdd = spawnSync(process.execPath, [resolve(HERE, 'ctl.mjs'), 'allow-ext', 'add', extA, '--file', cliAllowFile], {
+        cwd: HERE,
+        encoding: 'utf8',
+      });
+      const cliList = spawnSync(process.execPath, [resolve(HERE, 'ctl.mjs'), 'allow-ext', 'list', '--file', cliAllowFile], {
+        cwd: HERE,
+        encoding: 'utf8',
+      });
+      const cliListJ = cliList.status === 0 ? JSON.parse(cliList.stdout) : null;
+
+      assert(
+        savedAllow.tofu === true &&
+          Array.isArray(savedAllow.allowedIds) &&
+          savedAllow.allowedIds.includes(extA) &&
+          bRejected === true &&
+          addJson.ok === true &&
+          addJson.allowedIds.includes(extB) &&
+          /^HTTP\/1\.1 101/.test(wsB.head) &&
+          primaryAfterB?.clientId === 'cid-tofu-a' &&
+          primaryAfterB?.extId === extA &&
+          primaryAfterB?.wsAuthed === true &&
+          rmJson.ok === true &&
+          rmJson.evicted === 1 &&
+          hAfterRm.extensionCount === 1 &&
+          cliAdd.status === 0 &&
+          cliListJ?.allowedIds?.includes(extA),
+        'TOFU 首次连接自动钉住白名单、热添加/移除即刻生效并踢出违规连接、已鉴权 primary 不被未鉴权连接劫持、CLI allow-ext 正常',
+        `primary=${primaryAfterB?.clientId} evicted=${rmJson.evicted} count=${hAfterRm.extensionCount}`,
+      );
+    } finally {
+      try { wsA?.sock?.destroy(); } catch {}
+      try { wsB?.sock?.destroy(); } catch {}
+      tofuBridge.child.kill('SIGKILL');
+    }
+
+    // 18.2 & 18.3 元素驱动 drag + Shadow DOM / 跨源 iframe 穿透 file.upload
+    {
+      const prevChrome18 = globalThis.chrome;
+      const cdpLog18 = [];
+      const mockTab18 = { id: 1801, active: true, discarded: false, frozen: false, windowId: 1 };
+      let uploadMode = 'shadow';
+      globalThis.chrome = {
+        runtime: { id: 'mock-ext-18', getManifest: () => ({ version: '2.2.2' }) },
+        tabs: {
+          get: async () => mockTab18,
+          update: async () => mockTab18,
+          query: async () => [mockTab18],
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          sendCommand: async (_t, method, params = {}) => {
+            cdpLog18.push({ method, params });
+            if (method === 'Runtime.evaluate') {
+              if (uploadMode === 'shadow') {
+                return { result: { objectId: 'obj-shadow-file-1' } };
+              }
+              if (uploadMode === 'iframe') {
+                if (params.contextId === 77) return { result: { objectId: 'obj-iframe-file-2' } };
+                return { result: { type: 'object', subtype: 'null', value: null } };
+              }
+            }
+            if (method === 'Page.getFrameTree') {
+              return {
+                frameTree: {
+                  frame: { id: 'root-frame', url: 'https://top.example/' },
+                  childFrames: [{ frame: { id: 'child-frame-77', url: 'https://child.example/upload' } }],
+                },
+              };
+            }
+            if (method === 'Page.createIsolatedWorld') {
+              return { executionContextId: 77 };
+            }
+            if (method === 'Runtime.callFunctionOn') {
+              return { result: { value: { inShadow: uploadMode === 'shadow' } } };
+            }
+            if (method === 'DOM.describeNode') {
+              return { node: { backendNodeId: uploadMode === 'shadow' ? 901 : 902 } };
+            }
+            if (method === 'DOM.setFileInputFiles') return {};
+            if (method === 'Runtime.releaseObject') return {};
+            return {};
+          },
+          onEvent: { addListener() {} },
+          onDetach: { addListener() {} },
+        },
+        scripting: {
+          executeScript: async (opts) => {
+            const fnName = opts.func?.name || '';
+            if (fnName === 'pageLocateFunc') {
+              const target = opts.args?.[0];
+              const sel = typeof target === 'string' ? target : target?.selector;
+              if (sel === '#drag-src') return [{ frameId: 0, result: { cx: 60, cy: 80, w: 40, h: 40, inShadow: false } }];
+              if (sel === '#drag-dst') return [{ frameId: 0, result: { cx: 260, cy: 180, w: 40, h: 40, inShadow: false } }];
+              return [{ frameId: 0, result: null }];
+            }
+            if (fnName === 'pageWaitInteractiveFunc') {
+              return [{ frameId: 0, result: { ready: true, ms: 1 } }];
+            }
+            const srcStr = String(opts.func || '');
+            if (srcStr.includes('innerWidth')) return [{ frameId: 0, result: { vw: 1280, vh: 800, x: opts.args[0], y: opts.args[1], dx: 0, dy: 0 } }];
+            if (srcStr.includes('scrollX')) return [{ frameId: 0, result: { x: 0, y: 0 } }];
+            return [{ frameId: 0, result: null }];
+          },
+        },
+      };
+      try {
+        const stateMod18 = await import(new URL('../extension/src/state.js', import.meta.url).href);
+        const actionsMod18 = await import(new URL('../extension/src/actions.js', import.meta.url).href);
+        stateMod18.clearTabState(1801);
+        stateMod18.setSnapshotRefs(
+          1801,
+          new Map([
+            ['e1', { ref: 'e1', x: 60, y: 80, selector: '#drag-src', inViewport: true }],
+            ['e2', { ref: 'e2', x: 260, y: 180, selector: '#drag-dst', inViewport: true }],
+          ]),
+        );
+
+        const dragSelRes = await actionsMod18.handleActionRpc('drag', {
+          tabId: 1801,
+          fromSelector: '#drag-src',
+          toSelector: '#drag-dst',
+          steps: 3,
+          durationMs: 20,
+          autoWaitMs: 0,
+        });
+        const dragRefRes = await actionsMod18.handleActionRpc('drag', {
+          tabId: 1801,
+          fromRef: 'e1',
+          toRef: 'e2',
+          steps: 2,
+          durationMs: 15,
+        });
+
+        uploadMode = 'shadow';
+        const uploadShadowRes = await actionsMod18.handleActionRpc('file.upload', {
+          tabId: 1801,
+          selector: 'my-host >>> input[type=file]',
+          files: ['C:\\fake\\a.txt'],
+          autoWaitMs: 0,
+        });
+        uploadMode = 'iframe';
+        const uploadIframeRes = await actionsMod18.handleActionRpc('file.upload', {
+          tabId: 1801,
+          selector: 'input[type=file]',
+          files: ['C:\\fake\\b.txt'],
+          autoWaitMs: 0,
+        });
+
+        const setFilesCalls = cdpLog18.filter((c) => c.method === 'DOM.setFileInputFiles');
+        const focusEmulCalls = cdpLog18.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled');
+        const focusOnCount = focusEmulCalls.filter((c) => c.params?.enabled === true).length;
+        const focusOffCount = focusEmulCalls.filter((c) => c.params?.enabled === false).length;
+        assert(
+          dragSelRes.dragged === true &&
+            dragSelRes.from[0] === 60 &&
+            dragSelRes.to[0] === 260 &&
+            dragSelRes.fromTarget?.selector === '#drag-src' &&
+            dragRefRes.dragged === true &&
+            dragRefRes.fromTarget?.ref === 'e1' &&
+            dragRefRes.toTarget?.ref === 'e2' &&
+            focusOnCount >= 2 &&
+            focusOnCount === focusOffCount &&
+            uploadShadowRes.uploaded === true &&
+            uploadShadowRes.inShadow === true &&
+            uploadIframeRes.uploaded === true &&
+            uploadIframeRes.inFrame === true &&
+            uploadIframeRes.frameUrl === 'https://child.example/upload' &&
+            setFilesCalls.some((c) => c.params.backendNodeId === 901) &&
+            setFilesCalls.some((c) => c.params.backendNodeId === 902),
+          '元素驱动 drag (selector/ref + FocusEmulation 成对开关) 与 Shadow DOM / 跨源 iframe 穿透 file.upload (backendNodeId) 全部通过',
+          `focus=${focusOnCount}/${focusOffCount} shadow=${JSON.stringify(uploadShadowRes)} iframe=${JSON.stringify(uploadIframeRes)}`,
+        );
+      } finally {
+        globalThis.chrome = prevChrome18;
+      }
+    }
+
+    // 18.4 复合 dom.wait anyOf 分支匹配与超时验证
+    {
+      const snapMod18 = await import(new URL('../extension/src/snapshot.js', import.meta.url).href);
+      const prevDoc18 = globalThis.document;
+      const prevLoc18 = globalThis.location;
+      const prevMut18 = globalThis.MutationObserver;
+      let textReady = false;
+      const fakeBody = {
+        get textContent() {
+          return textReady ? 'Payment Succeeded!' : 'Loading...';
+        },
+        lastElementChild: null,
+      };
+      globalThis.document = {
+        nodeType: 9,
+        body: fakeBody,
+        documentElement: fakeBody,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      globalThis.location = { href: 'https://shop.example/checkout' };
+      globalThis.MutationObserver = undefined;
+      try {
+        setTimeout(() => {
+          textReady = true;
+        }, 60);
+        const hitRes = await snapMod18.pageWaitFunc({
+          anyOf: [{ selector: '#never-appears' }, { text: 'Payment Succeeded' }, { url: '/done' }],
+          timeoutMs: 600,
+        });
+        textReady = false;
+        const missRes = await snapMod18.pageWaitFunc({
+          anyOf: [{ selector: '#never-appears' }, { text: 'NeverText' }],
+          timeoutMs: 220,
+        });
+        assert(
+          hitRes.ok === true &&
+            hitRes.matchedIndex === 1 &&
+            hitRes.matchedCondition?.text === 'Payment Succeeded' &&
+            missRes.ok === false &&
+            missRes.matchedIndex === -1,
+          'dom.wait anyOf 命中任意分支立即返回 matchedIndex/matchedCondition，超时返回 matchedIndex=-1',
+          `hit=${JSON.stringify(hitRes)} miss=${JSON.stringify(missRes)}`,
+        );
+      } finally {
+        globalThis.document = prevDoc18;
+        globalThis.location = prevLoc18;
+        globalThis.MutationObserver = prevMut18;
+      }
+    }
+
+    // 18.5 统一结构化错误契约（bridge v1/v2 + /trace + client.mjs + mcp-server.mjs schema & isError）
+    {
+      const errPort = await allocFreePort();
+      const errHttp = await allocFreePort();
+      const errTokenFile = join(TEST_STATE_DIR, 'err-18.token');
+      const errBridge = await spawnBridge(errPort, errHttp, ['--token-file', errTokenFile], { BRIDGE_TOKEN_FILE: errTokenFile });
+      let errWs = null;
+      try {
+        const errTok = readFileSync(errTokenFile, 'utf8').trim();
+        const authH = { authorization: `Bearer ${errTok}` };
+        errWs = await wsHandshake(errPort, { origin: 'chrome-extension://cccccccccccccccccccccccccccccccc', rawOrigin: true });
+        errWs.setOnFrame((fr) => {
+          if (fr.opcode !== 0x1) return;
+          const m = JSON.parse(fr.payload.toString('utf8'));
+          if (m.id && m.method === 'dom.read') {
+            errWs.sendJson({ id: m.id, ok: false, error: 'TAB_DISCARDED: tab 99 is discarded' });
+          } else if (m.id && m.method === 'mock.add') {
+            errWs.sendJson({ id: m.id, ok: false, error: 'INVALID_PATTERN: bad regex [' });
+          }
+        });
+        errWs.sendJson({ type: 'hello', version: '2.2.2', clientId: 'cid-err-18', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
+        await sleep(80);
+
+        const v1Disc = await httpReq(errHttp, 'POST', '/rpc', {
+          headers: { ...authH, 'content-type': 'application/json' },
+          body: { method: 'dom.read', params: { tabId: 99 } },
+        });
+        const v1DiscJ = JSON.parse(v1Disc.text);
+        const v2Pat = await httpReq(errHttp, 'POST', '/v2/rpc', {
+          headers: { ...authH, 'content-type': 'application/json' },
+          body: { method: 'mock.add', params: { tabId: 99, urlPattern: '[' } },
+        });
+        const v2PatJ = JSON.parse(v2Pat.text);
+        const tr18 = JSON.parse((await httpReq(errHttp, 'GET', '/trace?onlyErrors=1', { headers: authH })).text);
+
+        const mcpChild = spawn(process.execPath, [resolve(HERE, 'mcp-server.mjs')], {
+          cwd: HERE,
+          env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${errHttp}`, BRIDGE_TOKEN: errTok },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const mcpLines = [];
+        let mcpBuf = '';
+        mcpChild.stdout.on('data', (d) => {
+          mcpBuf += d.toString();
+          let nl;
+          while ((nl = mcpBuf.indexOf('\n')) >= 0) {
+            const line = mcpBuf.slice(0, nl).trim();
+            mcpBuf = mcpBuf.slice(nl + 1);
+            if (line) mcpLines.push(JSON.parse(line));
+          }
+        });
+        const waitMcpId = async (id, ms = 4000) => {
+          const end = Date.now() + ms;
+          while (Date.now() < end) {
+            const hit = mcpLines.find((m) => m.id === id);
+            if (hit) return hit;
+            await sleep(25);
+          }
+          return null;
+        };
+        mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+        await waitMcpId(1);
+        mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+        const listMsg = await waitMcpId(2);
+        mcpChild.stdin.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'edge_read', arguments: { tab: 99 } } }) + '\n',
+        );
+        const errCallMsg = await waitMcpId(3);
+        mcpChild.kill('SIGKILL');
+
+        const edgeActTool = (listMsg?.result?.tools || []).find((t) => t.name === 'edge_act');
+        const actProps = edgeActTool?.inputSchema?.properties || {};
+        const mcpErrText = errCallMsg?.result?.content?.[0]?.text || '';
+        assert(
+          v1Disc.status === 500 &&
+            v1DiscJ.code === 'TAB_DISCARDED' &&
+            v1DiscJ.retryable === true &&
+            typeof v1DiscJ.hint === 'string' &&
+            v1DiscJ.hint.includes('wake') &&
+            v2Pat.status === 400 &&
+            v2PatJ.error?.code === 'INVALID_PATTERN' &&
+            v2PatJ.error?.retryable === false &&
+            typeof v2PatJ.error?.hint === 'string' &&
+            tr18.items.some((i) => i.code === 'TAB_DISCARDED' && i.retryable === true) &&
+            tr18.items.some((i) => i.code === 'INVALID_PATTERN' && i.retryable === false) &&
+            (listMsg?.result?.tools || []).length === 10 &&
+            !!actProps.fromSelector &&
+            !!actProps.toSelector &&
+            !!actProps.fromRef &&
+            !!actProps.toRef &&
+            !!actProps.anyOf &&
+            errCallMsg?.result?.isError === true &&
+            mcpErrText.includes('[TAB_DISCARDED retryable]') &&
+            mcpErrText.includes('Hint:'),
+          '统一结构化错误契约 (code/retryable/hint) 贯通 v1/v2/trace/MCP，且 edge_act 暴露 drag 元素与 anyOf Schema',
+          `v1=${v1Disc.status}/${v1DiscJ.code} v2=${v2Pat.status}/${v2PatJ.error?.code} mcp=${mcpErrText}`,
+        );
+      } finally {
+        try { errWs?.sock?.destroy(); } catch {}
+        errBridge.child.kill('SIGKILL');
+      }
+    }
+
+    // 18.6 Windows 文件迁移容错 (safeMoveFileSync: EBUSY 重试 + EXDEV 跨卷降级)
+    {
+      const { safeMoveFileSync } = await import(new URL('./fs-utils.mjs', import.meta.url).href);
+      let ebusyCount = 0;
+      const retryRes = safeMoveFileSync('src.bin', 'dst.bin', {
+        retries: 3,
+        baseDelayMs: 1,
+        sleepFn: () => {},
+        fsOps: {
+          renameSync: () => {
+            ebusyCount++;
+            if (ebusyCount < 3) {
+              const e = new Error('locked');
+              e.code = 'EBUSY';
+              throw e;
+            }
+          },
+        },
+      });
+
+      const moveDir = join(TEST_STATE_DIR, 'move-18');
+      mkdirSync(moveDir, { recursive: true });
+      const srcFile = join(moveDir, 'a.txt');
+      const dstFile = join(moveDir, 'b.txt');
+      writeFileSync(srcFile, 'cross-volume-payload', 'utf8');
+      const exdevRes = safeMoveFileSync(srcFile, dstFile, {
+        sleepFn: () => {},
+        fsOps: {
+          renameSync: () => {
+            const e = new Error('cross-device');
+            e.code = 'EXDEV';
+            throw e;
+          },
+        },
+      });
+      assert(
+        retryRes.moved === true &&
+          retryRes.method === 'rename' &&
+          retryRes.attempts === 3 &&
+          exdevRes.moved === true &&
+          exdevRes.method === 'copy+unlink' &&
+          !existsSync(srcFile) &&
+          existsSync(dstFile) &&
+          readFileSync(dstFile, 'utf8') === 'cross-volume-payload',
+        'safeMoveFileSync 正确处理 Windows EBUSY 瞬时锁重试与 EXDEV 跨卷 copy+unlink 降级',
+      );
+    }
+
+    // 18.7 发布不变量一键校验脚本 verify-release.mjs 自检
+    {
+      const { runReleaseVerification } = await import(new URL('./verify-release.mjs', import.meta.url).href);
+      const rep = runReleaseVerification({ rootDir: resolve(HERE, '..') });
+      assert(
+        rep.ok === true && rep.version === '2.2.2' && rep.passed === rep.total && rep.total >= 6,
+        `verify-release.mjs 全项发布不变量校验通过 (${rep.passed}/${rep.total}, v${rep.version})`,
+        rep.checks.filter((c) => !c.ok).map((c) => `${c.name}:${c.detail}`).join('; '),
       );
     }
   }

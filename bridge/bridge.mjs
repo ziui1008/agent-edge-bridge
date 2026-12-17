@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.1-beta）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.2）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -28,7 +28,16 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ensureLocalTokenFile, getDefaultTokenPath, timingSafeTokenEqual } from './auth.mjs';
+import {
+  ensureLocalTokenFile,
+  getDefaultTokenPath,
+  mutateAllowedExtensions,
+  normalizeExtensionId,
+  readAllowedExtensionsFile,
+  timingSafeTokenEqual,
+  writeAllowedExtensionsAtomic,
+} from './auth.mjs';
+import { safeMoveFileSync } from './fs-utils.mjs';
 import { createWsServer } from './ws-lite.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -60,26 +69,23 @@ const STRICT_AUTH_REQUESTED =
   !!EXPLICIT_ENV_TOKEN;
 const AUTH_MODE = COMPAT_V1_NO_AUTH ? 'none' : STRICT_AUTH_REQUESTED ? 'strict' : 'dual';
 const TOKEN_FILE_ARG = argOf('--token-file', getDefaultTokenPath());
+const ALLOW_EXT_FILE = resolve(argOf('--allow-ext-file', join(dirname(TOKEN_FILE_ARG), 'allowed-extensions.json')));
+const allowExtInit = readAllowedExtensionsFile(ALLOW_EXT_FILE);
+let TOFU_ALLOW_EXT =
+  hasFlag('--tofu-allow-ext') ||
+  process.env.BRIDGE_TOFU_ALLOW_EXT === '1' ||
+  allowExtInit.tofu === true;
 const ALLOWED_EXT_IDS = (() => {
   const out = new Set();
   const addList = (raw) => {
     for (const part of String(raw || '').split(',')) {
-      const id = part.trim().toLowerCase();
-      if (/^[a-p]{32}$/.test(id)) out.add(id);
+      const id = normalizeExtensionId(part);
+      if (id) out.add(id);
     }
   };
   addList(argOf('--allow-ext', ''));
   addList(process.env.BRIDGE_ALLOWED_EXTENSIONS || '');
-  const allowFile = argOf('--allow-ext-file', join(dirname(TOKEN_FILE_ARG), 'allowed-extensions.json'));
-  try {
-    if (allowFile && existsSync(allowFile)) {
-      const parsed = JSON.parse(readFileSync(allowFile, 'utf8'));
-      const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.allowedIds) ? parsed.allowedIds : [];
-      for (const item of arr) addList(item);
-    }
-  } catch {
-    /* ignore malformed optional whitelist */
-  }
+  for (const item of allowExtInit.allowedIds) addList(item);
   return out;
 })();
 let AUTH_TOKEN = '';
@@ -96,7 +102,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.1-beta';
+const VERSION = '2.2.2';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -183,34 +189,63 @@ if (!NO_PID) {
 /* -------------------------------------------------------------- 安全校验 */
 
 const LOCAL_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/;
+const FAST_LOCAL_HOSTS = new Set([
+  `127.0.0.1:${HTTP_PORT}`,
+  `localhost:${HTTP_PORT}`,
+  `[::1]:${HTTP_PORT}`,
+  `127.0.0.1:${WS_PORT}`,
+  `localhost:${WS_PORT}`,
+  `[::1]:${WS_PORT}`,
+  '127.0.0.1',
+  'localhost',
+  '[::1]',
+]);
 const STRICT_EXT_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/([a-p]{32})$/i;
 const TEST_EXT_ORIGIN_RE = /^(?:chrome-extension|extension):\/\/([a-z0-9_-]{1,64})$/i;
 
 function isLocalHostHeader(hostHeader) {
   if (!hostHeader) return false;
+  if (typeof hostHeader === 'string' && FAST_LOCAL_HOSTS.has(hostHeader)) return true;
   const raw = String(hostHeader).trim().toLowerCase();
+  if (FAST_LOCAL_HOSTS.has(raw)) return true;
   const m = LOCAL_HOST_RE.exec(raw);
   if (!m) return false;
   if (m[1]) {
     const port = Number(m[1]);
     if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
   }
-  try {
-    const u = new URL(`http://${raw}`);
-    return (
-      u.username === '' &&
-      u.password === '' &&
-      (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
-    );
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 function extractExtensionId(origin) {
   if (typeof origin !== 'string') return '';
   const m = STRICT_EXT_ORIGIN_RE.exec(origin.trim());
   return m ? m[1].toLowerCase() : '';
+}
+
+function pinExtensionIdOnFirstUse(extId) {
+  const id = normalizeExtensionId(extId);
+  if (!id || !TOFU_ALLOW_EXT || ALLOWED_EXT_IDS.size > 0) return false;
+  ALLOWED_EXT_IDS.add(id);
+  try {
+    writeAllowedExtensionsAtomic(ALLOW_EXT_FILE, { allowedIds: [...ALLOWED_EXT_IDS], tofu: true });
+    log(`SECURITY(TOFU): pinned first extension id [${id}] into ${ALLOW_EXT_FILE}`);
+  } catch (e) {
+    log(`SECURITY(TOFU): pinned [${id}] in memory (failed to persist ${ALLOW_EXT_FILE}: ${e?.message || e})`);
+  }
+  return true;
+}
+
+function evictDisallowedExtensions() {
+  if (ALLOWED_EXT_IDS.size === 0) return 0;
+  let evicted = 0;
+  for (const entry of [...clients.values()]) {
+    if (entry.extId && !ALLOWED_EXT_IDS.has(entry.extId)) {
+      evictDeadEntry(entry, '扩展 ID 已从白名单移除');
+      evicted++;
+    }
+  }
+  return evicted;
 }
 
 function isAllowedExtensionOrigin(origin) {
@@ -273,7 +308,7 @@ const SERIALIZED_METHODS = new Set([
   'audio.capture', 'capture_page_audio', 'download.start', 'download.waitClick',
 ]);
 
-function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null, code = '' }) {
+function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null, code = '', retryable }) {
   rpcTrace.push({
     id: nextTraceId++,
     ts: Date.now(),
@@ -286,8 +321,11 @@ function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', age
     ok: !!ok,
     ...(error ? { error: String(error).slice(0, 240) } : {}),
     ...(code ? { code: String(code).slice(0, 64) } : {}),
+    ...(typeof retryable === 'boolean' ? { retryable } : {}),
   });
-  while (rpcTrace.length > MAX_TRACE_ENTRIES) rpcTrace.shift();
+  if (rpcTrace.length >= MAX_TRACE_ENTRIES * 2) {
+    rpcTrace.splice(0, rpcTrace.length - MAX_TRACE_ENTRIES);
+  }
 }
 
 function computeTraceSummary(items) {
@@ -619,6 +657,9 @@ const ws = createWsServer({
       standbyLogged: false,
       pingTimer: null,
     };
+    if (entry.extId && TOFU_ALLOW_EXT && ALLOWED_EXT_IDS.size === 0) {
+      pinExtensionIdOnFirstUse(entry.extId);
+    }
     clients.set(conn, entry);
     log('extension connected from', req.socket.remoteAddress, req.headers.origin || '(no-origin)');
 
@@ -695,8 +736,24 @@ const ws = createWsServer({
         entry.browser = detectBrowserFromUa(msg.ua);
 
         const curPrimary = pickPrimary();
-        const canPromoteOverPrimary = entry.wsAuthed || !curPrimary?.wsAuthed;
+        const trustRank = (e) => (!e ? 0 : e.wsAuthed ? 2 : e.extId && ALLOWED_EXT_IDS.has(e.extId) ? 1 : 0);
+        const entryRank = trustRank(entry);
+        const primaryRank = trustRank(curPrimary);
+        // 安全防劫持：严格按信任等级偏序（wsAuthed=2 > allowlist=1 > unauthed=0），低信任连接绝不可覆盖高信任 primary
+        const authUpgrade = !!curPrimary && curPrimary !== entry && entryRank > primaryRank;
+        const canPromoteOverPrimary = entryRank >= primaryRank;
         if (
+          authUpgrade &&
+          (!PREFER_BROWSER || PREFER_BROWSER === 'none' || entry.browser === PREFER_BROWSER || curPrimary.browser !== PREFER_BROWSER)
+        ) {
+          const prevId = curPrimary.clientId || 'unknown';
+          const prevBrowser = curPrimary.browser || 'unknown';
+          primary = entry;
+          curPrimary.standbyLogged = true;
+          log(
+            `promoted authenticated extension [${entry.browser}] [${entry.clientId || 'unknown'}] over unauthenticated [${prevBrowser}] [${prevId}]`,
+          );
+        } else if (
           canPromoteOverPrimary &&
           PREFER_BROWSER &&
           PREFER_BROWSER !== 'none' &&
@@ -845,10 +902,81 @@ function v2Ok(res, requestId, data, meta = {}, pretty = false) {
   );
 }
 
+const ERROR_METADATA_BY_CODE = {
+  TAB_DISCARDED: {
+    retryable: true,
+    hint: 'Pass wake: true (or --wake) to reload the discarded tab before retrying.',
+  },
+  TAB_FROZEN: {
+    retryable: true,
+    hint: 'Retry the operation; frozen tabs auto-wake losslessly on retry.',
+  },
+  TAB_NOT_ACTIVE: {
+    retryable: true,
+    hint: 'Activate the tab first or omit autoFocus: false.',
+  },
+  TAB_LOCKED: {
+    retryable: true,
+    hint: 'Wait for the holding agent to release the tab lease, or pass force: true if safe.',
+  },
+  NOT_VISIBLE: {
+    retryable: true,
+    hint: 'Scroll the target into the viewport or wait until it becomes visible.',
+  },
+  ELEMENT_NOT_FOUND: {
+    retryable: true,
+    hint: 'Run snapshot to inspect current selectors/refs or increase autoWaitMs.',
+  },
+  INVALID_PATTERN: {
+    retryable: false,
+    hint: 'Fix the URL glob/regex pattern or set patternType explicitly.',
+  },
+  UNSUPPORTED_URL_SCHEME: {
+    retryable: false,
+    hint: 'Use an http:// or https:// URL.',
+  },
+  UNAUTHORIZED: {
+    retryable: false,
+    hint: 'Provide a valid Bearer or X-Bridge-Token matching ~/.agent-edge-bridge/token.',
+  },
+  FORBIDDEN: {
+    retryable: false,
+    hint: 'Verify path confinement, Origin/Host headers, and allowed-extensions.json.',
+  },
+  FORBIDDEN_ORIGIN: {
+    retryable: false,
+    hint: 'Verify extension Origin and allowed-extensions.json allowlist.',
+  },
+  FORBIDDEN_HOST: {
+    retryable: false,
+    hint: 'Connect only via localhost / 127.0.0.1.',
+  },
+  EXTENSION_OFFLINE: {
+    retryable: true,
+    hint: 'Ensure Edge/Chrome is open with the Agent Edge Bridge extension connected, or pass waitConnectMs.',
+  },
+  RPC_TIMEOUT: {
+    retryable: true,
+    hint: 'Increase timeoutMs or inspect /trace for slow browser actions.',
+  },
+  BAD_REQUEST: {
+    retryable: false,
+    hint: 'Check required RPC parameters and types.',
+  },
+};
+
 function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
+  const isObj = typeof errOrMsg === 'object' && errOrMsg !== null;
   const message = typeof errOrMsg === 'string' ? errOrMsg : String((errOrMsg && errOrMsg.message) || errOrMsg);
-  const code = codeOverride || mapV2ErrorCode(status, typeof errOrMsg === 'object' ? errOrMsg : null);
-  const details = typeof errOrMsg === 'object' && errOrMsg && errOrMsg.details !== undefined ? errOrMsg.details : undefined;
+  const code = codeOverride || mapV2ErrorCode(status, isObj ? errOrMsg : null);
+  const meta = ERROR_METADATA_BY_CODE[code] || null;
+  const retryable = isObj && typeof errOrMsg.retryable === 'boolean'
+    ? errOrMsg.retryable
+    : meta ? meta.retryable : status >= 500 && status !== 501;
+  const hint = isObj && typeof errOrMsg.hint === 'string' && errOrMsg.hint
+    ? errOrMsg.hint
+    : meta?.hint || '';
+  const details = isObj && errOrMsg.details !== undefined ? errOrMsg.details : undefined;
   return json(
     res,
     status,
@@ -859,6 +987,8 @@ function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
       error: {
         code,
         message,
+        retryable,
+        ...(hint ? { hint } : {}),
         ...(details !== undefined ? { details } : {}),
       },
     },
@@ -884,9 +1014,25 @@ function inferRpcErrorStatusAndCode(err) {
     } else if (/^TAB_NOT_ACTIVE\b/i.test(msg)) {
       status = 409;
       code = 'TAB_NOT_ACTIVE';
+    } else if (/^TAB_DISCARDED\b/i.test(msg)) {
+      // 保留 HTTP 500 兼容既有 selftest/调用方断言，同时补齐标准错误码与提示
+      code = 'TAB_DISCARDED';
+    } else if (/^TAB_FROZEN\b/i.test(msg)) {
+      code = 'TAB_FROZEN';
+    } else if (/RPC 超时|timed?\s*out/i.test(msg)) {
+      code = 'RPC_TIMEOUT';
+    } else if (/找不到元素|找不到文件输入框|找不到可点击元素|找不到 drag 元素|找不到元素句柄/i.test(msg)) {
+      code = 'ELEMENT_NOT_FOUND';
     }
+  } else if (!code) {
+    code = mapV2ErrorCode(status, err);
   }
-  return { status, code, message: msg };
+  const meta = ERROR_METADATA_BY_CODE[code] || null;
+  const retryable = typeof err?.retryable === 'boolean'
+    ? err.retryable
+    : meta ? meta.retryable : status >= 500 && status !== 501;
+  const hint = typeof err?.hint === 'string' && err.hint ? err.hint : meta?.hint || '';
+  return { status, code, message: msg, retryable, hint };
 }
 
 class HttpError extends Error {
@@ -948,7 +1094,7 @@ function relocateCapturedAudioIfNeeded(res) {
     destPath = resolve(destDir, `${stem}-${counter}${ext}`);
     counter++;
   }
-  renameSync(src, destPath);
+  safeMoveFileSync(src, destPath);
   res.filePath = destPath;
   res.relocated = true;
   delete res.needsRelocate;
@@ -1114,7 +1260,7 @@ function relocateCapturedDownloadIfNeeded(res) {
     destPath = resolve(destDir, `${stem}-${counter}${ext}`);
     counter++;
   }
-  renameSync(src, destPath);
+  safeMoveFileSync(src, destPath);
   res.filePath = destPath;
   res.relocated = true;
   delete res.needsRelocate;
@@ -2164,9 +2310,14 @@ function buildHealthPayload() {
     extensionCount: alive.length,
     multiProfileDetected: alive.length > 1,
     preferredBrowser: PREFER_BROWSER,
+    tofuAllowExt: TOFU_ALLOW_EXT,
+    allowedExtensionCount: ALLOWED_EXT_IDS.size,
+    allowExtFile: ALLOW_EXT_FILE,
     extension: activePrimary ? activePrimary.info : null,
     extensions: alive.map((e) => ({
       clientId: e.clientId || null,
+      extId: e.extId || null,
+      wsAuthed: !!e.wsAuthed,
       browser: e.browser || 'unknown',
       version: e.info?.version || null,
       isPrimary: !!activePrimary && e === activePrimary,
@@ -2197,7 +2348,7 @@ function buildTracePayload(url) {
   const clientFilter = String(url.searchParams.get('clientId') || '').trim();
   const shouldClear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true';
 
-  let items = rpcTrace.slice();
+  let items = rpcTrace.length > MAX_TRACE_ENTRIES ? rpcTrace.slice(-MAX_TRACE_ENTRIES) : rpcTrace.slice();
   if (onlyErrors) items = items.filter((it) => !it.ok);
   if (methodFilter) items = items.filter((it) => it.method.toLowerCase().includes(methodFilter));
   if (browserFilter) items = items.filter((it) => normalizeBrowser(it.browser) === browserFilter);
@@ -2210,24 +2361,33 @@ function buildTracePayload(url) {
   return {
     ok: true,
     version: VERSION,
-    totalBuffered: rpcTrace.length,
+    totalBuffered: Math.min(rpcTrace.length, MAX_TRACE_ENTRIES),
     summary,
     items: sliced,
   };
 }
 
+const V1_HEADERS = { 'x-bridge-api-version': 'v1', 'x-bridge-deprecation': V1_DEPRECATION_HEADER };
+const EMPTY_SEARCH_PARAMS = { get: () => null };
+const FAST_PATHS = new Set(['/', '/health', '/rpc', '/tabs', '/trace', '/allow-ext', '/shutdown', '/v2', '/v2/', '/v2/health', '/v2/rpc', '/v2/tabs', '/v2/trace', '/v2/allow-ext', '/v2/shutdown']);
+
 const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, noDelay: true }, async (req, res) => {
   httpRequestCount++;
+  const rawUrl = req.url || '/';
   let url;
-  try {
-    url = new URL(req.url || '/', `http://${HOST}:${HTTP_PORT}`);
-  } catch {
-    return json(res, 400, { ok: false, error: 'bad url' });
+  if (FAST_PATHS.has(rawUrl)) {
+    url = { pathname: rawUrl, searchParams: EMPTY_SEARCH_PARAMS };
+  } else {
+    try {
+      url = new URL(rawUrl, `http://${HOST}:${HTTP_PORT}`);
+    } catch {
+      return json(res, 400, { ok: false, error: 'bad url' });
+    }
   }
   const isV2 = url.pathname === '/v2' || url.pathname.startsWith('/v2/');
   const requestId = isV2 ? makeRequestId() : '';
   const apiVer = isV2 ? 'v2' : 'v1';
-  const v1Headers = { 'x-bridge-api-version': 'v1', 'x-bridge-deprecation': V1_DEPRECATION_HEADER };
+  const v1Headers = V1_HEADERS;
   const routePath = isV2 ? url.pathname.slice(3) || '/' : url.pathname;
 
   try {
@@ -2272,6 +2432,77 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
       }
       const payload = buildTracePayload(url);
+      return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
+    }
+
+    if ((req.method === 'GET' || req.method === 'POST') && routePath === '/allow-ext') {
+      if (!checkTokenFromReq(req, url, apiVer)) {
+        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      if (req.method === 'GET') {
+        const payload = {
+          ok: true,
+          path: ALLOW_EXT_FILE,
+          tofu: TOFU_ALLOW_EXT,
+          allowedIds: [...ALLOWED_EXT_IDS],
+          connectedExtIds: getAliveEntries().map((e) => e.extId).filter(Boolean),
+        };
+        return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
+      }
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.startsWith('application/json')) {
+        return isV2
+          ? v2Err(res, 415, requestId, 'Content-Type must be application/json', 'UNSUPPORTED_MEDIA_TYPE')
+          : json(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+      }
+      let body;
+      try {
+        body = JSON.parse((await readBody(req)) || '{}');
+      } catch (e) {
+        if (e instanceof HttpError) {
+          return isV2 ? v2Err(res, e.status, requestId, e) : json(res, e.status, { ok: false, error: e.message }, false, v1Headers);
+        }
+        return isV2
+          ? v2Err(res, 400, requestId, 'invalid json', 'BAD_REQUEST')
+          : json(res, 400, { ok: false, error: 'invalid json', code: 'BAD_REQUEST', retryable: false });
+      }
+      const addIds = Array.isArray(body.add) ? [...body.add] : [];
+      if (body.pinConnected) {
+        for (const e of getAliveEntries()) {
+          if (e.extId) addIds.push(e.extId);
+        }
+      }
+      let saved;
+      try {
+        // 先以当前内存集合与文件并集为基准（除非显式 clear），保证 CLI --allow-ext 与文件同步
+        if (!body.clear) {
+          for (const id of ALLOWED_EXT_IDS) {
+            if (!Array.isArray(body.remove) || !body.remove.includes(id)) addIds.push(id);
+          }
+        }
+        saved = mutateAllowedExtensions(ALLOW_EXT_FILE, {
+          add: addIds,
+          remove: Array.isArray(body.remove) ? body.remove : [],
+          clear: !!body.clear,
+          ...(typeof body.tofu === 'boolean' ? { tofu: body.tofu } : {}),
+        });
+      } catch (err) {
+        return isV2
+          ? v2Err(res, 400, requestId, err.message || String(err), 'BAD_REQUEST')
+          : json(res, 400, { ok: false, error: err.message || String(err), code: 'BAD_REQUEST', retryable: false });
+      }
+      ALLOWED_EXT_IDS.clear();
+      for (const id of saved.allowedIds) ALLOWED_EXT_IDS.add(id);
+      TOFU_ALLOW_EXT = !!saved.tofu;
+      const evicted = evictDisallowedExtensions();
+      const payload = {
+        ok: true,
+        path: saved.path,
+        tofu: TOFU_ALLOW_EXT,
+        allowedIds: [...ALLOWED_EXT_IDS],
+        evicted,
+        updatedAt: saved.updatedAt,
+      };
       return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
     }
 
@@ -2475,6 +2706,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           ok: false,
           error: inferred.message,
           code: inferred.code || (rpcErr instanceof HttpError ? `HTTP_${rpcErr.status}` : ''),
+          retryable: inferred.retryable,
         });
         throw rpcErr;
       }
@@ -2502,9 +2734,13 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
     return isV2 ? v2Err(res, 404, requestId, 'not found', 'NOT_FOUND') : json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     if (res.headersSent || res.writableEnded || res.destroyed) return;
-    const { status: code, code: errCode, message: msg } = inferRpcErrorStatusAndCode(e);
+    const { status: code, code: errCode, message: msg, retryable, hint } = inferRpcErrorStatusAndCode(e);
     if (isV2) {
       const wrapped = errCode && !e?.code ? new HttpError(code, msg, errCode) : e;
+      if (wrapped && typeof wrapped === 'object') {
+        if (wrapped.retryable === undefined) wrapped.retryable = retryable;
+        if (hint && !wrapped.hint) wrapped.hint = hint;
+      }
       return v2Err(res, code, requestId, wrapped);
     }
     return json(
@@ -2514,6 +2750,8 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         ok: false,
         error: msg,
         ...(errCode ? { code: errCode } : {}),
+        retryable,
+        ...(hint ? { hint } : {}),
         ...(e?.details ? { details: e.details } : {}),
       },
       false,

@@ -2155,18 +2155,20 @@ export function pageLocateTextFunc(needle, exact) {
 
 export async function pageWaitFunc(opts) {
   const MAX_DEPTH = 12;
-  const { selector = null, shadowPath = null, locator = null, hidden = false, text = null, url = null } = opts || {};
+  const { selector = null, shadowPath = null, locator = null, hidden = false, text = null, url = null, anyOf = null } = opts || {};
+  const branches = Array.isArray(anyOf) ? anyOf.filter((c) => c && typeof c === 'object').slice(0, 10) : null;
+  const hasAnyOf = !!(branches && branches.length > 0);
   const timeoutMs = Math.max(100, Math.min(60000, Number(opts?.timeoutMs || 15000)));
   const t0 = Date.now();
   let tries = 0;
   const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
 
-  let urlRe = null;
-  if (url) {
+  function compileUrlRe(rawUrl) {
+    if (!rawUrl) return null;
     try {
-      urlRe = new RegExp(url, 'i');
+      return new RegExp(rawUrl, 'i');
     } catch {
-      urlRe = null;
+      return null;
     }
   }
 
@@ -2263,23 +2265,22 @@ export async function pageWaitFunc(opts) {
     return null;
   }
 
-  const sp = Array.isArray(shadowPath) ? shadowPath.filter(Boolean) : [];
-  const chainParts =
-    selector && selector.includes('>>>')
-      ? selector.split(/\s*>>>\s*/).filter(Boolean)
-      : sp.length && selector
-        ? sp.concat(selector)
-        : null;
+  function buildChainParts(sel, spRaw) {
+    const sp = Array.isArray(spRaw) ? spRaw.filter(Boolean) : [];
+    if (sel && sel.includes('>>>')) return sel.split(/\s*>>>\s*/).filter(Boolean);
+    if (sp.length && sel) return sp.concat(sel);
+    return null;
+  }
 
-  function deepQuery(root, depth, vis) {
+  function deepQuery(root, sel, chainParts, depth, vis) {
     if (!root || depth > MAX_DEPTH || vis.has(root)) return null;
     vis.add(root);
     if (chainParts) {
       const hit = resolveChain(root, chainParts, 0);
       if (hit) return hit;
-    } else if (selector) {
+    } else if (sel) {
       try {
-        const hit = root.querySelector(selector);
+        const hit = root.querySelector(sel);
         if (hit) return hit;
       } catch {
         return null;
@@ -2294,13 +2295,13 @@ export async function pageWaitFunc(opts) {
     while (stack.length) {
       const node = stack.pop();
       if (node.shadowRoot) {
-        const s = deepQuery(node.shadowRoot, depth + 1, vis);
+        const s = deepQuery(node.shadowRoot, sel, chainParts, depth + 1, vis);
         if (s) return s;
       }
       if (node.tagName === 'IFRAME') {
         try {
           if (node.contentDocument) {
-            const s = deepQuery(node.contentDocument, depth + 1, vis);
+            const s = deepQuery(node.contentDocument, sel, chainParts, depth + 1, vis);
             if (s) return s;
           }
         } catch {
@@ -2374,27 +2375,65 @@ export async function pageWaitFunc(opts) {
     return matches[nth] || null;
   }
 
-  function check() {
-    tries++;
-    if (selector) {
-      const el = deepQuery(document, 0, new Set());
-      return hidden ? !el || !isElementVisible(el) : !!el;
+  const compileCond = (c) => ({
+    raw: c,
+    selector: c.selector || null,
+    chainParts: buildChainParts(c.selector || null, c.shadowPath || null),
+    locator: c.locator && typeof c.locator === 'object' ? c.locator : null,
+    hidden: !!c.hidden,
+    text: c.text || null,
+    url: c.url || null,
+    urlRe: compileUrlRe(c.url || null),
+  });
+  const compiledBranches = hasAnyOf ? branches.map(compileCond) : [compileCond({ selector, shadowPath, locator, hidden, text, url })];
+
+  function evalCond(c) {
+    let checkedAny = false;
+    if (c.selector) {
+      checkedAny = true;
+      const el = deepQuery(document, c.selector, c.chainParts, 0, new Set());
+      const ok = c.hidden ? !el || !isElementVisible(el) : !!el;
+      if (!ok) return false;
     }
-    if (locator && typeof locator === 'object') {
-      const visEl = findLocatorEl(locator, { requireVisible: true });
-      return hidden ? !visEl : !!visEl;
+    if (c.locator) {
+      checkedAny = true;
+      const visEl = findLocatorEl(c.locator, { requireVisible: true });
+      const ok = c.hidden ? !visEl : !!visEl;
+      if (!ok) return false;
     }
-    if (text) {
-      return (document.body ? document.body.textContent : document.documentElement?.textContent || '').includes(text);
+    if (c.text) {
+      checkedAny = true;
+      const bodyText = document.body ? document.body.textContent : document.documentElement?.textContent || '';
+      if (!bodyText.includes(c.text)) return false;
     }
-    if (url) {
-      return urlRe ? urlRe.test(location.href) : location.href.toLowerCase().includes(String(url).toLowerCase());
+    if (c.url) {
+      checkedAny = true;
+      const ok = c.urlRe ? c.urlRe.test(location.href) : location.href.toLowerCase().includes(String(c.url).toLowerCase());
+      if (!ok) return false;
     }
-    return false;
+    return checkedAny;
   }
 
-  const firstVal = check();
-  if (firstVal) return { ok: true, value: firstVal, ms: Date.now() - t0, tries };
+  function check() {
+    tries++;
+    for (let i = 0; i < compiledBranches.length; i++) {
+      if (evalCond(compiledBranches[i])) {
+        return { matched: true, matchedIndex: i, matchedCondition: compiledBranches[i].raw };
+      }
+    }
+    return null;
+  }
+
+  const firstHit = check();
+  if (firstHit) {
+    return hasAnyOf
+      ? { ok: true, value: true, matchedIndex: firstHit.matchedIndex, matchedCondition: firstHit.matchedCondition, ms: Date.now() - t0, tries }
+      : { ok: true, value: true, ms: Date.now() - t0, tries };
+  }
+
+  const watchDom = compiledBranches.some((c) => c.selector || c.locator || c.text);
+  const watchAttrs = compiledBranches.some((c) => c.selector || c.locator);
+  const watchText = compiledBranches.some((c) => c.text);
 
   return await new Promise((resolve) => {
     let done = false;
@@ -2403,7 +2442,7 @@ export async function pageWaitFunc(opts) {
     let endTimer = null;
 
     let mutThrottle = null;
-    const finish = (ok) => {
+    const finish = (hit) => {
       if (done) return;
       done = true;
       if (mutThrottle) clearTimeout(mutThrottle);
@@ -2416,11 +2455,25 @@ export async function pageWaitFunc(opts) {
       }
       if (pollTimer) clearInterval(pollTimer);
       if (endTimer) clearTimeout(endTimer);
-      resolve({ ok, value: ok, ms: Date.now() - t0, tries });
+      const ok = !!hit;
+      resolve(
+        hasAnyOf
+          ? {
+              ok,
+              value: ok,
+              matchedIndex: hit ? hit.matchedIndex : -1,
+              ...(hit ? { matchedCondition: hit.matchedCondition } : {}),
+              ms: Date.now() - t0,
+              tries,
+            }
+          : { ok, value: ok, ms: Date.now() - t0, tries },
+      );
     };
 
     const tick = () => {
-      if (!done && check()) finish(true);
+      if (done) return;
+      const hit = check();
+      if (hit) finish(hit);
     };
     const onMut = () => {
       if (done || mutThrottle) return;
@@ -2430,17 +2483,17 @@ export async function pageWaitFunc(opts) {
       }, 50);
     };
 
-    if (typeof MutationObserver !== 'undefined' && document.documentElement && (selector || locator || text)) {
+    if (typeof MutationObserver !== 'undefined' && document.documentElement && watchDom) {
       obs = new MutationObserver(onMut);
       obs.observe(document.documentElement, {
         childList: true,
         subtree: true,
-        attributes: !!(selector || locator),
-        characterData: !!text,
+        attributes: watchAttrs,
+        characterData: watchText,
       });
     }
     pollTimer = setInterval(tick, 140);
-    endTimer = setTimeout(() => finish(false), timeoutMs);
+    endTimer = setTimeout(() => finish(null), timeoutMs);
   });
 }
 
@@ -3282,6 +3335,7 @@ export async function handleSnapshotRpc(method, params) {
             hidden: !!params.hidden,
             text: params.text || null,
             url: params.url || null,
+            anyOf: Array.isArray(params.anyOf) ? params.anyOf.slice(0, 10) : null,
             timeoutMs: Number(params.timeoutMs || 15000),
           },
         ],

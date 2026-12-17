@@ -1,10 +1,41 @@
 // src/actions.js — R5 动作引擎自愈（autoWaitMs / CDP↔DOM 智能回退）、后台连截稳态 captureWithPrimer 与交互 RPC（零 chrome.* 顶层调用）
 
-import { shotState, dialogWaiters } from './state.js';
+import { shotState, dialogWaiters, snapshotRefs } from './state.js';
 import { sleep, execLight, execLightFrame, execLightFrames } from './utils.js';
 import { cdp, ensureAttached, ensureDomain } from './cdp.js';
 import { withWindowFocusLock, ensureTabAwake } from './tabs.js';
 import { pageGetIframeOffsetFunc, pageLocateFunc, waitForInteractive } from './snapshot.js';
+
+/**
+ * 在不抢占用户 OS 窗口焦点的前提下，通过 CDP Emulation.setFocusEmulationEnabled
+ * 激活目标页面的渲染合成与输入分发，根治 Edge/Chrome 后台窗口 Input.dispatchMouseEvent 挂死。
+ */
+async function withFocusEmulation(tabId, fn) {
+  let emulated = false;
+  try {
+    await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    emulated = true;
+  } catch {
+    emulated = false;
+  }
+  try {
+    return await fn(emulated);
+  } finally {
+    if (emulated) {
+      await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+    }
+  }
+}
+
+async function isTabWindowMinimized(tab) {
+  if (!tab || tab.windowId == null || !chrome?.windows?.get) return false;
+  try {
+    const win = await chrome.windows.get(tab.windowId);
+    return !!(win && win.state === 'minimized');
+  } catch {
+    return false;
+  }
+}
 
 export const ACTION_METHODS = new Set([
   'dom.fillPrep',
@@ -1901,19 +1932,24 @@ export async function handleActionRpc(method, params) {
     case 'hover': {
       const px = Math.round(params.x);
       const py = Math.round(params.y);
-      const doHover = async (_switched, abortState) => {
+      const runHoverCdp = async (_switched, abortState) => {
         if (abortState?.aborted) throw new Error('hover 焦点锁已超时中止');
         await cdp(params.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
         return { hovered: true, x: px, y: py };
       };
-      const t = await chrome.tabs.get(params.tabId).catch(() => null);
-      if (t && !t.active && params.autoFocus !== false) {
-        return await withWindowFocusLock(params.tabId, doHover, {
-          restoreFocus: params.restoreFocus !== false,
-          timeoutMs: 12000,
-        });
-      }
-      return await doHover();
+      // 优先使用无焦点模拟，零闪屏、毫秒级穿透后台窗口
+      return await withFocusEmulation(params.tabId, async (emulated) => {
+        if (emulated) return await runHoverCdp(false, null);
+        const t = await chrome.tabs.get(params.tabId).catch(() => null);
+        const needFocus = t && (!t.active || (await isTabWindowMinimized(t)));
+        if (needFocus && params.autoFocus !== false) {
+          return await withWindowFocusLock(params.tabId, runHoverCdp, {
+            restoreFocus: params.restoreFocus !== false,
+            timeoutMs: 12000,
+          });
+        }
+        return await runHoverCdp(false, null);
+      });
     }
 
     case 'click': {
@@ -1992,34 +2028,49 @@ export async function handleActionRpc(method, params) {
         // 确保 Page 域已启用以接收 Page.javascriptDialogOpening（命中缓存时零开销）
         await ensureDomain(tabId, 'Page').catch(() => {});
         if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
+        let emulatedForHover = false;
         if (hover) {
-          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
+          try {
+            await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+            emulatedForHover = true;
+          } catch {
+            emulatedForHover = false;
+          }
         }
-        if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
-        // 发送 mousePressed 前置位 pressed=true，杜绝超时后 catch 分支并发触发 DOM 二次点击
-        if (cdpState) cdpState.pressed = true;
-        await cdp(tabId, 'Input.dispatchMouseEvent', {
-          type: 'mousePressed',
-          x: px,
-          y: py,
-          button,
-          clickCount,
-          buttons: downButtons,
-        });
-        if (holdMs > 0) await sleep(holdMs);
-        if (cdpState) {
-          if (cdpState.released) return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
-          cdpState.released = true;
+        try {
+          if (hover) {
+            await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: px, y: py, buttons: 0 });
+          }
+          if ((cdpState && cdpState.aborted) || focusAbort?.aborted) throw new Error('CDP click aborted');
+          // 发送 mousePressed 前置位 pressed=true，杜绝超时后 catch 分支并发触发 DOM 二次点击
+          if (cdpState) cdpState.pressed = true;
+          await cdp(tabId, 'Input.dispatchMouseEvent', {
+            type: 'mousePressed',
+            x: px,
+            y: py,
+            button,
+            clickCount,
+            buttons: downButtons,
+          });
+          if (holdMs > 0) await sleep(holdMs);
+          if (cdpState) {
+            if (cdpState.released) return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
+            cdpState.released = true;
+          }
+          await cdp(tabId, 'Input.dispatchMouseEvent', {
+            type: 'mouseReleased',
+            x: px,
+            y: py,
+            button,
+            clickCount,
+            buttons: 0,
+          });
+          return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
+        } finally {
+          if (emulatedForHover) {
+            await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+          }
         }
-        await cdp(tabId, 'Input.dispatchMouseEvent', {
-          type: 'mouseReleased',
-          x: px,
-          y: py,
-          button,
-          clickCount,
-          buttons: 0,
-        });
-        return { clicked: true, via: 'cdp', trusted: true, x: px, y: py, hovered: hover };
       };
 
       const getFrameOff = async () => {
@@ -2287,11 +2338,142 @@ export async function handleActionRpc(method, params) {
     }
 
     case 'drag': {
-      const { tabId, fromX, fromY, toX, toY, steps = 10, durationMs = 240 } = params;
-      let sx = Math.round(fromX);
-      let sy = Math.round(fromY);
-      let ex = Math.round(toX);
-      let ey = Math.round(toY);
+      const {
+        tabId,
+        fromX,
+        fromY,
+        toX,
+        toY,
+        fromSelector = null,
+        toSelector = null,
+        fromRef = null,
+        toRef = null,
+        fromLocator = null,
+        toLocator = null,
+        fromShadowPath = null,
+        toShadowPath = null,
+        frameId = null,
+        allFrames = true,
+        steps = 10,
+        durationMs = 240,
+      } = params;
+
+      await ensureTabAwake(tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
+
+      const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+      const resolveDragPoint = async (role, spec) => {
+        if (spec.ref) {
+          const raw = String(spec.ref).trim();
+          const key = /^\d+$/.test(raw) ? `e${raw}` : raw;
+          const refMap = snapshotRefs.get(tabId);
+          const item = refMap ? refMap.get(key) : null;
+          if (!item) throw new Error(`找不到 drag ${role} 元素句柄 ${raw}，请先运行 snapshot`);
+          let cx = item.x;
+          let cy = item.y;
+          const locateTarget =
+            item.shadowPath && item.shadowPath.length && item.selector
+              ? { selector: item.selector, shadowPath: item.shadowPath }
+              : item.selector || null;
+          if (locateTarget) {
+            if (item.frameId != null && item.frameId !== 0) {
+              const off = await execLight(tabId, pageGetIframeOffsetFunc, [item.frameUrl || null, true], 'ISOLATED').catch(() => null);
+              const offX = off && off.matched ? off.offX : item.frameOffset ? item.frameOffset.left : 0;
+              const offY = off && off.matched ? off.offY : item.frameOffset ? item.frameOffset.top : 0;
+              const loc = await execLightFrame(tabId, item.frameId, pageLocateFunc, [locateTarget, 'locate', false, null], 'MAIN').catch(() => null);
+              if (loc) {
+                cx = Math.round(loc.cx + offX);
+                cy = Math.round(loc.cy + offY);
+              }
+            } else {
+              const loc = await execLight(tabId, pageLocateFunc, [locateTarget, 'locate', false, null], 'MAIN').catch(() => null);
+              if (loc) {
+                cx = loc.cx;
+                cy = loc.cy;
+              }
+            }
+          }
+          return { x: Math.round(cx), y: Math.round(cy), meta: { ref: key, inFrame: !!item.inFrame, inShadow: !!item.inShadow }, elementDriven: true };
+        }
+        if (spec.selector || spec.locator) {
+          const sp = Array.isArray(spec.shadowPath) ? spec.shadowPath.filter(Boolean) : null;
+          const target = sp && sp.length && spec.selector ? { selector: spec.selector, shadowPath: sp } : spec.selector || null;
+          if (autoWaitMs > 0) {
+            await waitForInteractive(tabId, {
+              selector: spec.selector || null,
+              shadowPath: sp,
+              locator: spec.locator || null,
+              autoWaitMs,
+              frameId,
+              allFrames: allFrames !== false,
+            }).catch(() => null);
+          }
+          const loc = await execLightFrames(tabId, pageLocateFunc, [target, 'locate', false, spec.locator || null], {
+            world: 'MAIN',
+            frameId,
+            allFrames: allFrames !== false,
+          });
+          if (!loc) throw new Error(`找不到 drag ${role} 元素: ${spec.selector || JSON.stringify(spec.locator)}`);
+          let cx = loc.cx;
+          let cy = loc.cy;
+          if (loc.frameId != null && loc.frameId !== 0) {
+            const off = await execLight(tabId, pageGetIframeOffsetFunc, [loc.frameUrl || null, true], 'ISOLATED').catch(() => null);
+            if (off && off.matched) {
+              cx += off.offX;
+              cy += off.offY;
+            }
+          }
+          return {
+            x: Math.round(cx),
+            y: Math.round(cy),
+            meta: {
+              ...(spec.selector ? { selector: spec.selector } : {}),
+              ...(spec.locator ? { locator: spec.locator } : {}),
+              inFrame: !!(loc.frameId != null && loc.frameId !== 0),
+              inShadow: !!loc.inShadow,
+            },
+            elementDriven: true,
+          };
+        }
+        const nx = Number(spec.x);
+        const ny = Number(spec.y);
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+          throw new Error(`drag 需要 ${role} 坐标或 ${role}Selector/${role}Ref/${role}Locator`);
+        }
+        return { x: Math.round(nx), y: Math.round(ny), meta: null, elementDriven: false };
+      };
+
+      const fromEp = await resolveDragPoint('from', {
+        ref: fromRef,
+        selector: fromSelector,
+        shadowPath: fromShadowPath,
+        locator: fromLocator,
+        x: fromX,
+        y: fromY,
+      });
+      const readScroll = () =>
+        execLight(tabId, () => ({ x: window.scrollX || 0, y: window.scrollY || 0 }), [], 'ISOLATED').catch(() => ({ x: 0, y: 0 }));
+      const scrollAfterFrom = fromEp.elementDriven ? await readScroll() : null;
+      const toEp = await resolveDragPoint('to', {
+        ref: toRef,
+        selector: toSelector,
+        shadowPath: toShadowPath,
+        locator: toLocator,
+        x: toX,
+        y: toY,
+      });
+      let sx = fromEp.x;
+      let sy = fromEp.y;
+      let ex = toEp.x;
+      let ey = toEp.y;
+      if (fromEp.elementDriven && toEp.elementDriven && scrollAfterFrom) {
+        const scrollAfterTo = await readScroll();
+        const sdx = Math.round(scrollAfterTo.x - scrollAfterFrom.x);
+        const sdy = Math.round(scrollAfterTo.y - scrollAfterFrom.y);
+        if (sdx || sdy) {
+          sx -= sdx;
+          sy -= sdy;
+        }
+      }
       const n = Math.max(2, Math.min(40, Number(steps) || 10));
       const stepDelay = Math.max(5, Math.round((Number(durationMs) || 240) / n));
 
@@ -2332,51 +2514,278 @@ export async function handleActionRpc(method, params) {
         }
       }
 
-      const doDrag = async (_switched, abortState) => {
+      const doDrag = async (switched = false, abortState = null) => {
         if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
-        await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, buttons: 0 });
-        if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
-        await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button: 'left', clickCount: 1, buttons: 1 });
+        await ensureAttached(tabId);
+        if (switched) await sleep(40);
+        let pressed = false;
+        let released = false;
         let lastX = sx;
         let lastY = sy;
-        for (let i = 1; i <= n; i++) {
-          if (abortState?.aborted) {
-            await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', clickCount: 1, buttons: 0 }).catch(() => {});
-            throw new Error('drag 焦点锁已超时中止');
+        try {
+          if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
+          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: sx, y: sy, buttons: 0 });
+          if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
+          pressed = true;
+          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: sx, y: sy, button: 'left', clickCount: 1, buttons: 1 });
+          for (let i = 1; i <= n; i++) {
+            if (abortState?.aborted) throw new Error('drag 焦点锁已超时中止');
+            const t = i / n;
+            const cx = Math.round(sx + (ex - sx) * t);
+            const cy = Math.round(sy + (ey - sy) * t);
+            await sleep(stepDelay);
+            lastX = cx;
+            lastY = cy;
+            await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'left', buttons: 1 });
           }
-          const t = i / n;
-          const cx = Math.round(sx + (ex - sx) * t);
-          const cy = Math.round(sy + (ey - sy) * t);
-          await sleep(stepDelay);
-          lastX = cx;
-          lastY = cy;
-          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, button: 'left', buttons: 1 });
+          released = true;
+          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', clickCount: 1, buttons: 0 });
+          return {
+            dragged: true,
+            trusted: true,
+            from: [sx, sy],
+            to: [ex, ey],
+            ...(fromEp.meta ? { fromTarget: fromEp.meta } : {}),
+            ...(toEp.meta ? { toTarget: toEp.meta } : {}),
+          };
+        } finally {
+          if (pressed && !released) {
+            await cdp(tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseReleased',
+              x: lastX,
+              y: lastY,
+              button: 'left',
+              clickCount: 1,
+              buttons: 0,
+            }).catch(() => {});
+          }
         }
-        await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', clickCount: 1, buttons: 0 });
-        return { dragged: true, trusted: true, from: [sx, sy], to: [ex, ey] };
       };
 
-      const t = await chrome.tabs.get(tabId).catch(() => null);
-      if (t && !t.active && params.autoFocus !== false) {
-        return await withWindowFocusLock(tabId, doDrag, {
-          restoreFocus: params.restoreFocus !== false,
-          timeoutMs: 20000,
-        });
-      }
-      return await doDrag();
+      // 优先使用 CDP FocusEmulation：无需抢占用户窗口焦点即可在后台标签页 30~50ms 精准完成完整拖拽
+      return await withFocusEmulation(tabId, async (emulated) => {
+        if (emulated) return await doDrag(false, null);
+        const t = await chrome.tabs.get(tabId).catch(() => null);
+        const needFocus = t && (!t.active || (await isTabWindowMinimized(t)));
+        if (needFocus && params.autoFocus !== false) {
+          return await withWindowFocusLock(tabId, doDrag, {
+            restoreFocus: params.restoreFocus !== false,
+            timeoutMs: 20000,
+          });
+        }
+        return await doDrag(false, null);
+      });
     }
 
     case 'file.upload': {
-      const { tabId, selector, files } = params;
-      if (!selector || !Array.isArray(files) || !files.length) {
-        throw new Error('file.upload 需要 selector 和非空 files[] 路径数组');
+      const { tabId, selector = null, files, shadowPath = null, locator = null, allFrames = true } = params;
+      if ((!selector && !locator) || !Array.isArray(files) || !files.length) {
+        throw new Error('file.upload 需要 selector（或 locator）和非空 files[] 路径数组');
       }
+      await ensureTabAwake(tabId, { wake: !!params.wake, timeoutMs: params.timeoutMs });
       await ensureDomain(tabId, 'DOM');
-      const doc = await cdp(tabId, 'DOM.getDocument', { depth: 1, pierce: true });
-      const q = await cdp(tabId, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector });
-      if (!q || !q.nodeId) throw new Error(`找不到文件输入框: ${selector}`);
-      await cdp(tabId, 'DOM.setFileInputFiles', { nodeId: q.nodeId, files });
-      return { uploaded: true, selector, filesCount: files.length };
+      await ensureDomain(tabId, 'Runtime');
+      await ensureDomain(tabId, 'Page');
+
+      const autoWaitMs = params.autoWaitMs != null ? Math.max(0, Math.min(30000, Number(params.autoWaitMs))) : 1000;
+      const lookupSpec = {
+        selector: selector || null,
+        shadowPath: Array.isArray(shadowPath) ? shadowPath.filter(Boolean) : null,
+        locator: locator && typeof locator === 'object' ? locator : null,
+      };
+      const lookupExpr = `((spec) => {
+        const MAX_DEPTH = 12;
+        const SKIP = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1 };
+        const sel = spec.selector;
+        const sp = Array.isArray(spec.shadowPath) ? spec.shadowPath : [];
+        const loc = spec.locator;
+        const chain = sel && sel.includes('>>>') ? sel.split(/\\s*>>>\\s*/).filter(Boolean) : (sp.length && sel ? sp.concat(sel) : null);
+        function resolveChain(root, parts, idx) {
+          if (!root || idx >= parts.length) return null;
+          const part = parts[idx];
+          if (idx === parts.length - 1) {
+            try { return root.querySelector(part); } catch { return null; }
+          }
+          let hosts = [];
+          try { hosts = root.querySelectorAll(part); } catch { hosts = []; }
+          for (let i = 0; i < hosts.length; i++) {
+            if (hosts[i] && hosts[i].shadowRoot) {
+              const hit = resolveChain(hosts[i].shadowRoot, parts, idx + 1);
+              if (hit) return hit;
+            }
+          }
+          return null;
+        }
+        function norm(s) { return String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase(); }
+        function getLabel(el, root) {
+          const aria = el.getAttribute && el.getAttribute('aria-label');
+          if (aria && norm(aria)) return aria;
+          if (el.id) {
+            try {
+              const l = (root || document).querySelector('label[for="' + (CSS.escape ? CSS.escape(el.id) : el.id) + '"]');
+              if (l && norm(l.textContent)) return l.textContent;
+            } catch {}
+          }
+          const anc = typeof el.closest === 'function' ? el.closest('label') : null;
+          if (anc && norm(anc.textContent)) return anc.textContent;
+          return (el.getAttribute && (el.getAttribute('title') || el.getAttribute('name'))) || '';
+        }
+        function matchLoc(el, root) {
+          if (!loc) return false;
+          const exact = !!loc.exact;
+          const cmp = (a, b) => exact ? norm(a) === norm(b) : norm(a).includes(norm(b));
+          const lbl = getLabel(el, root);
+          const txt = el.textContent || lbl || '';
+          if (loc.label && !cmp(lbl, loc.label)) return false;
+          if (loc.name && !cmp(lbl || txt, loc.name)) return false;
+          if (loc.text && !cmp(txt, loc.text)) return false;
+          return true;
+        }
+        const vis = new Set();
+        const locMatches = [];
+        const nth = loc && Number.isInteger(loc.nth) && loc.nth >= 0 ? loc.nth : 0;
+        function search(root, depth) {
+          if (!root || depth > MAX_DEPTH || vis.has(root)) return null;
+          vis.add(root);
+          if (chain) {
+            const hit = resolveChain(root, chain, 0);
+            if (hit) return hit;
+          } else if (sel) {
+            try {
+              const hit = root.querySelector(sel);
+              if (hit) return hit;
+            } catch {}
+          } else if (loc) {
+            const list = root.querySelectorAll ? root.querySelectorAll('input[type="file"]') : [];
+            for (let i = 0; i < list.length; i++) {
+              if (matchLoc(list[i], root)) {
+                locMatches.push(list[i]);
+                if (locMatches.length > nth) return locMatches[nth];
+              }
+            }
+          }
+          const start = root.nodeType === 9 && root.body ? root.body : root;
+          if (!start) return null;
+          const stack = [];
+          for (let c = start.lastElementChild; c; c = c.previousElementSibling) {
+            if (!SKIP[c.tagName]) stack.push(c);
+          }
+          while (stack.length) {
+            const node = stack.pop();
+            if (node.shadowRoot) {
+              const s = search(node.shadowRoot, depth + 1);
+              if (s) return s;
+            }
+            if (node.tagName === 'IFRAME') {
+              try {
+                if (node.contentDocument) {
+                  const s = search(node.contentDocument, depth + 1);
+                  if (s) return s;
+                }
+              } catch {}
+              continue;
+            }
+            for (let c = node.lastElementChild; c; c = c.previousElementSibling) {
+              if (!SKIP[c.tagName]) stack.push(c);
+            }
+          }
+          return null;
+        }
+        return search(document, 0);
+      })(${JSON.stringify(lookupSpec)})`;
+
+      const findTargetObject = async () => {
+        const mainEval = await cdp(tabId, 'Runtime.evaluate', {
+          expression: lookupExpr,
+          returnByValue: false,
+          silent: true,
+        }).catch(() => null);
+        if (mainEval?.result?.objectId) {
+          return { objectId: mainEval.result.objectId, inFrame: false, frameUrl: '' };
+        }
+        if (allFrames !== false) {
+          const treeRes = await cdp(tabId, 'Page.getFrameTree', {}).catch(() => null);
+          const childFrames = [];
+          const collect = (node, isRoot) => {
+            if (!node) return;
+            if (!isRoot && node.frame?.id) childFrames.push(node.frame);
+            if (Array.isArray(node.childFrames)) {
+              for (const cf of node.childFrames) collect(cf, false);
+            }
+          };
+          collect(treeRes?.frameTree, true);
+          for (const f of childFrames) {
+            const world = await cdp(tabId, 'Page.createIsolatedWorld', {
+              frameId: f.id,
+              worldName: 'aeb_file_upload',
+              grantUniveralAccess: false,
+            }).catch(() => null);
+            if (!world?.executionContextId) continue;
+            const subEval = await cdp(tabId, 'Runtime.evaluate', {
+              expression: lookupExpr,
+              contextId: world.executionContextId,
+              returnByValue: false,
+              silent: true,
+            }).catch(() => null);
+            if (subEval?.result?.objectId) {
+              return { objectId: subEval.result.objectId, inFrame: true, frameUrl: f.url || '' };
+            }
+          }
+        }
+        return null;
+      };
+
+      let found = await findTargetObject();
+      if (!found && autoWaitMs > 0) {
+        const deadline = Date.now() + autoWaitMs;
+        while (Date.now() < deadline) {
+          await sleep(80);
+          found = await findTargetObject();
+          if (found) break;
+        }
+      }
+      if (!found) {
+        // 兼容极简 mock CDP 测试环境回退一次传统 DOM.querySelector
+        if (selector && !shadowPath && !locator) {
+          const doc = await cdp(tabId, 'DOM.getDocument', { depth: 1, pierce: true }).catch(() => null);
+          const q = doc?.root?.nodeId ? await cdp(tabId, 'DOM.querySelector', { nodeId: doc.root.nodeId, selector }).catch(() => null) : null;
+          if (q?.nodeId) {
+            await cdp(tabId, 'DOM.setFileInputFiles', { nodeId: q.nodeId, files });
+            return { uploaded: true, selector, filesCount: files.length };
+          }
+        }
+        throw new Error(`找不到文件输入框: ${selector || JSON.stringify(locator)}`);
+      }
+
+      try {
+        const metaRes = await cdp(tabId, 'Runtime.callFunctionOn', {
+          objectId: found.objectId,
+          functionDeclaration: 'function() { return { inShadow: !!(this && typeof this.getRootNode === "function" && this.getRootNode() instanceof ShadowRoot) }; }',
+          returnByValue: true,
+          silent: true,
+        }).catch(() => null);
+        const inShadow = !!metaRes?.result?.value?.inShadow;
+
+        const desc = await cdp(tabId, 'DOM.describeNode', { objectId: found.objectId }).catch(() => null);
+        const backendNodeId = desc?.node?.backendNodeId;
+        if (backendNodeId) {
+          await cdp(tabId, 'DOM.setFileInputFiles', { backendNodeId, files });
+        } else {
+          const reqNode = await cdp(tabId, 'DOM.requestNode', { objectId: found.objectId });
+          if (!reqNode?.nodeId) throw new Error(`无法解析文件输入框节点: ${selector || JSON.stringify(locator)}`);
+          await cdp(tabId, 'DOM.setFileInputFiles', { nodeId: reqNode.nodeId, files });
+        }
+        return {
+          uploaded: true,
+          selector: selector || null,
+          ...(locator ? { locator } : {}),
+          ...(inShadow ? { inShadow: true } : {}),
+          ...(found.inFrame ? { inFrame: true, frameUrl: found.frameUrl } : {}),
+          filesCount: files.length,
+        };
+      } finally {
+        await cdp(tabId, 'Runtime.releaseObject', { objectId: found.objectId }).catch(() => {});
+      }
     }
 
     case 'type': {

@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.1-beta）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.2）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -78,11 +78,15 @@ export function getDefaultAgentId() {
 const httpAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 15_000,
-  maxSockets: 32,
-  maxFreeSockets: 16,
+  maxSockets: 64,
+  maxFreeSockets: 32,
   scheduling: 'lifo',
   timeout: 55_000,
 });
+const BRIDGE_PARSED = new URL(BRIDGE);
+const BRIDGE_HOSTNAME = BRIDGE_PARSED.hostname;
+const BRIDGE_PORT = BRIDGE_PARSED.port || (BRIDGE_PARSED.protocol === 'https:' ? 443 : 80);
+const BRIDGE_BASE_PATH = BRIDGE_PARSED.pathname === '/' ? '' : BRIDGE_PARSED.pathname.replace(/\/$/, '');
 
 export function closeHttpPool() {
   try {
@@ -112,7 +116,7 @@ function parseJsonBuf(buf, status) {
 }
 
 function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null, authToken = '' } = {}) {
-  const url = new URL(BRIDGE + path);
+  const reqPath = `${BRIDGE_BASE_PATH}${path}`;
   const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {};
   if (payload) {
@@ -140,9 +144,9 @@ function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeade
       let gotResponse = false;
       const req = http.request(
         {
-          hostname: url.hostname,
-          port: url.port || 80,
-          path: url.pathname + url.search,
+          hostname: BRIDGE_HOSTNAME,
+          port: BRIDGE_PORT,
+          path: reqPath,
           method,
           agent: httpAgent,
           headers,
@@ -242,6 +246,8 @@ export async function rpc(
   if (!body.ok) {
     const err = new Error(body.error || `HTTP ${status}`);
     if (body.code) err.code = body.code;
+    if (typeof body.retryable === 'boolean') err.retryable = body.retryable;
+    if (body.hint) err.hint = body.hint;
     if (body.details) err.details = body.details;
     throw err;
   }
@@ -253,12 +259,49 @@ export async function health() {
   return parseJsonBuf(buf, status);
 }
 
+export async function getAllowExt() {
+  const { status, buf } = await request('GET', '/allow-ext', { timeoutMs: 4000 });
+  const j = parseJsonBuf(buf, status);
+  if (!j.ok) {
+    const err = new Error(j.error || `HTTP ${status}`);
+    if (j.code) err.code = j.code;
+    if (typeof j.retryable === 'boolean') err.retryable = j.retryable;
+    if (j.hint) err.hint = j.hint;
+    throw err;
+  }
+  return j;
+}
+
+export async function updateAllowExt({ add, remove, clear, pinConnected, tofu } = {}) {
+  const { status, buf } = await request('POST', '/allow-ext', {
+    body: {
+      ...(Array.isArray(add) ? { add } : {}),
+      ...(Array.isArray(remove) ? { remove } : {}),
+      ...(clear ? { clear: true } : {}),
+      ...(pinConnected ? { pinConnected: true } : {}),
+      ...(typeof tofu === 'boolean' ? { tofu } : {}),
+    },
+    timeoutMs: 5000,
+  });
+  const j = parseJsonBuf(buf, status);
+  if (!j.ok) {
+    const err = new Error(j.error || `HTTP ${status}`);
+    if (j.code) err.code = j.code;
+    if (typeof j.retryable === 'boolean') err.retryable = j.retryable;
+    if (j.hint) err.hint = j.hint;
+    throw err;
+  }
+  return j;
+}
+
 export async function v2Health() {
   const { status, buf } = await request('GET', '/v2/health', { timeoutMs: 4000 });
   const j = parseJsonBuf(buf, status);
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
+    if (typeof j.error?.retryable === 'boolean') err.retryable = j.error.retryable;
+    if (j.error?.hint) err.hint = j.error.hint;
     throw err;
   }
   return j;
@@ -313,6 +356,8 @@ export async function v2Rpc(
   if (!j.ok) {
     const err = new Error(j.error?.message || j.error || `HTTP ${status}`);
     if (j.error?.code) err.code = j.error.code;
+    if (typeof j.error?.retryable === 'boolean') err.retryable = j.error.retryable;
+    if (j.error?.hint) err.hint = j.error.hint;
     if (j.error?.details !== undefined) err.details = j.error.details;
     throw err;
   }
@@ -1273,13 +1318,78 @@ export async function selectOption(
   );
 }
 
-export async function uploadFiles(tabId, selector, files) {
+export async function uploadFiles(
+  tabId,
+  selector,
+  files,
+  { shadowPath = null, locator = null, frameId = null, allFrames = true, autoWaitMs, wake = false } = {},
+) {
   const absFiles = (Array.isArray(files) ? files : [files]).map((f) => resolve(String(f)));
-  return await rpc('file.upload', { tabId, selector, files: absFiles }, 20000);
+  return await rpc(
+    'file.upload',
+    {
+      tabId,
+      ...(selector ? { selector } : {}),
+      ...(shadowPath ? { shadowPath } : {}),
+      ...(locator ? { locator } : {}),
+      ...(frameId != null ? { frameId } : {}),
+      allFrames: allFrames !== false,
+      ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+      ...(wake ? { wake: true } : {}),
+      files: absFiles,
+    },
+    autoWaitRpcTimeout(20000, autoWaitMs, wake),
+  );
 }
 
-export async function drag(tabId, fromX, fromY, toX, toY, { steps = 10, durationMs = 240 } = {}) {
-  return await rpc('drag', { tabId, fromX, fromY, toX, toY, steps, durationMs }, 30000);
+export async function drag(tabId, fromXOrOpts, fromY, toX, toY, opts = {}) {
+  let payload;
+  let wake = false;
+  let autoWaitMs;
+  if (fromXOrOpts && typeof fromXOrOpts === 'object') {
+    const o = fromXOrOpts;
+    wake = !!o.wake;
+    autoWaitMs = o.autoWaitMs;
+    payload = {
+      tabId,
+      ...(o.fromX != null ? { fromX: o.fromX } : {}),
+      ...(o.fromY != null ? { fromY: o.fromY } : {}),
+      ...(o.toX != null ? { toX: o.toX } : {}),
+      ...(o.toY != null ? { toY: o.toY } : {}),
+      ...(o.fromSelector ? { fromSelector: o.fromSelector } : {}),
+      ...(o.toSelector ? { toSelector: o.toSelector } : {}),
+      ...(o.fromRef ? { fromRef: o.fromRef } : {}),
+      ...(o.toRef ? { toRef: o.toRef } : {}),
+      ...(o.fromLocator ? { fromLocator: o.fromLocator } : {}),
+      ...(o.toLocator ? { toLocator: o.toLocator } : {}),
+      ...(Array.isArray(o.fromShadowPath) ? { fromShadowPath: o.fromShadowPath } : {}),
+      ...(Array.isArray(o.toShadowPath) ? { toShadowPath: o.toShadowPath } : {}),
+      ...(o.frameId != null ? { frameId: o.frameId } : {}),
+      ...(o.allFrames !== undefined ? { allFrames: o.allFrames !== false } : {}),
+      ...(o.autoFocus !== undefined ? { autoFocus: !!o.autoFocus } : {}),
+      ...(o.restoreFocus !== undefined ? { restoreFocus: !!o.restoreFocus } : {}),
+      ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+      ...(wake ? { wake: true } : {}),
+      steps: o.steps ?? 10,
+      durationMs: o.durationMs ?? 240,
+    };
+  } else {
+    const { steps = 10, durationMs = 240, wake: optWake = false, autoFocus, restoreFocus } = opts || {};
+    wake = !!optWake;
+    payload = {
+      tabId,
+      fromX: fromXOrOpts,
+      fromY,
+      toX,
+      toY,
+      steps,
+      durationMs,
+      ...(autoFocus !== undefined ? { autoFocus: !!autoFocus } : {}),
+      ...(restoreFocus !== undefined ? { restoreFocus: !!restoreFocus } : {}),
+      ...(wake ? { wake: true } : {}),
+    };
+  }
+  return await rpc('drag', payload, autoWaitRpcTimeout(30000, autoWaitMs, wake));
 }
 
 export async function press(tabId, key, { autoFocus } = {}) {
@@ -1588,7 +1698,7 @@ export async function cookiesGet(tabId, { url = null, domain = null, all = false
 
 export async function waitDom(
   tabId,
-  { selector = null, hidden = false, text = null, url = null, locator = null, shadowPath = null, timeoutMs = 15000, wake = false } = {},
+  { selector = null, hidden = false, text = null, url = null, locator = null, shadowPath = null, anyOf = null, timeoutMs = 15000, wake = false } = {},
 ) {
   try {
     return await rpc(
@@ -1601,6 +1711,7 @@ export async function waitDom(
         url,
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
+        ...(Array.isArray(anyOf) && anyOf.length ? { anyOf } : {}),
         timeoutMs,
         ...(wake ? { wake: true } : {}),
       },

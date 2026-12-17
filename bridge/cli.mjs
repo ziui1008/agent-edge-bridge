@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.2.1-beta）
+// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.2.2）
 //
 // 用法：
 //   npx agent-edge-bridge init [--yes] [--dir <path>] [--client <antigravity|claude-code|cursor|codex|windsurf|all|none>] [--browser <edge|chrome|both>] [--mode <npx|local>] [--no-service] [--dry-run]
@@ -225,7 +225,7 @@ function runWizard(args) {
 }
 
 function printHelp() {
-  console.log(`Agent Edge Bridge CLI (v2.2.1-beta)
+  console.log(`Agent Edge Bridge CLI (v2.2.2)
 
 用法：
   agent-edge-bridge init [选项]          一键导出扩展、生成本机令牌、配置 MCP 客户端与开机自启

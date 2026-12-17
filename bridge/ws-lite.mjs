@@ -1,4 +1,4 @@
-// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.2.1-beta）
+// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.2.2）
 //
 // 优化：
 //   - O(N) 分块队列 + neededBytes 门槛：大帧到达中途零 Buffer.concat 拷贝
@@ -45,12 +45,29 @@ function buildFrameHeader(opcode, len) {
   return head;
 }
 
+const SMALL_TEXT_FAST_CHARS = 16384;
+
 function writeFrame(socket, opcode, payload) {
-  const head = buildFrameHeader(opcode, payload.length);
-  if (payload.length === 0) {
-    socket.write(head);
+  const len = payload.length;
+  if (len === 0) {
+    socket.write(buildFrameHeader(opcode, 0));
     return;
   }
+  if (len <= 16384) {
+    const headLen = len < 126 ? 2 : 4;
+    const frame = Buffer.allocUnsafe(headLen + len);
+    frame[0] = 0x80 | opcode;
+    if (len < 126) {
+      frame[1] = len;
+    } else {
+      frame[1] = 126;
+      frame.writeUInt16BE(len, 2);
+    }
+    payload.copy(frame, headLen);
+    socket.write(frame);
+    return;
+  }
+  const head = buildFrameHeader(opcode, len);
   socket.cork();
   try {
     socket.write(head);
@@ -58,6 +75,25 @@ function writeFrame(socket, opcode, payload) {
   } finally {
     socket.uncork();
   }
+}
+
+function writeTextFrameFast(socket, str) {
+  const byteLen = Buffer.byteLength(str, 'utf8');
+  if (byteLen < 65536) {
+    const headLen = byteLen < 126 ? 2 : 4;
+    const frame = Buffer.allocUnsafe(headLen + byteLen);
+    frame[0] = 0x80 | OP.TEXT;
+    if (byteLen < 126) {
+      frame[1] = byteLen;
+    } else {
+      frame[1] = 126;
+      frame.writeUInt16BE(byteLen, 2);
+    }
+    if (byteLen > 0) frame.write(str, headLen, byteLen, 'utf8');
+    socket.write(frame);
+    return;
+  }
+  writeFrame(socket, OP.TEXT, Buffer.from(str, 'utf8'));
 }
 
 /** 32 位原生 Uint32Array 就地解掩码（比 readUInt32LE/writeUInt32LE 快 ~7.8×） */
@@ -144,7 +180,12 @@ export class WsConnection {
     if (this.closed || this._closeSent || this.socket.destroyed || !this.socket.writable) return false;
     if (this.socket.writableLength > this.maxPayload * 2) return false;
     try {
-      writeFrame(this.socket, OP.TEXT, Buffer.from(String(text), 'utf8'));
+      const str = typeof text === 'string' ? text : String(text);
+      if (str.length <= SMALL_TEXT_FAST_CHARS) {
+        writeTextFrameFast(this.socket, str);
+      } else {
+        writeFrame(this.socket, OP.TEXT, Buffer.from(str, 'utf8'));
+      }
       return true;
     } catch {
       return false;
@@ -220,6 +261,10 @@ export class WsConnection {
     if (this.closed || !chunk.length) return;
     this.chunks.push(chunk);
     this.bufferedBytes += chunk.length;
+    if (this.bufferedBytes > this.maxPayload + 65536) {
+      this._abort();
+      return;
+    }
     if (this.bufferedBytes < this.neededBytes) return;
 
     let b = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.bufferedBytes);

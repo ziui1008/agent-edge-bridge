@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.1-beta）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.2）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -81,7 +81,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.1-beta' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.2' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -94,15 +94,37 @@ const LOCATOR_SCHEMA = {
   },
   additionalProperties: false,
 };
+const WAIT_CONDITION_SCHEMA = {
+  type: 'object',
+  properties: {
+    selector: { type: 'string' },
+    shadowPath: { type: 'array', items: { type: 'string' } },
+    locator: LOCATOR_SCHEMA,
+    hidden: { type: 'boolean' },
+    text: { type: 'string' },
+    url: { type: 'string' },
+  },
+  additionalProperties: false,
+};
 const AGENT_ID = process.env.BRIDGE_AGENT_ID || `mcp-${process.pid}-${Math.random().toString(36).slice(2, 6)}`;
 setDefaultAgentId(AGENT_ID);
 const HEALTH_CACHE_MS = 30_000;
 let lastReadyAt = 0;
+let readyInFlight = null;
 
 async function ensureReadyFast() {
   if (Date.now() - lastReadyAt < HEALTH_CACHE_MS) return;
-  await ensureReady({ autoStart: true, waitSec: 6 });
-  lastReadyAt = Date.now();
+  if (readyInFlight) return await readyInFlight;
+  const p = (async () => {
+    try {
+      await ensureReady({ autoStart: true, waitSec: 6 });
+      lastReadyAt = Date.now();
+    } finally {
+      if (readyInFlight === p) readyInFlight = null;
+    }
+  })();
+  readyInFlight = p;
+  return await p;
 }
 
 async function resolveTabFast(spec) {
@@ -215,6 +237,15 @@ const TOOLS = [
         fromY: { type: 'number' },
         toX: { type: 'number' },
         toY: { type: 'number' },
+        fromSelector: { type: 'string', description: 'Source CSS selector for element-driven drag.' },
+        toSelector: { type: 'string', description: 'Destination CSS selector for element-driven drag.' },
+        fromRef: { type: 'string', description: 'Source snapshot ref (e.g. "e1") for element-driven drag.' },
+        toRef: { type: 'string', description: 'Destination snapshot ref (e.g. "e2") for element-driven drag.' },
+        fromLocator: { ...LOCATOR_SCHEMA, description: 'Source semantic locator for element-driven drag.' },
+        toLocator: { ...LOCATOR_SCHEMA, description: 'Destination semantic locator for element-driven drag.' },
+        fromShadowPath: { type: 'array', items: { type: 'string' }, description: 'Optional Shadow DOM host path for drag source.' },
+        toShadowPath: { type: 'array', items: { type: 'string' }, description: 'Optional Shadow DOM host path for drag destination.' },
+        steps: { type: 'integer', description: 'Interpolation steps for drag (default 10).' },
         durationMs: { type: 'integer' },
         hover: { type: 'boolean', description: 'Dispatch mouseMoved before click (only set true if hover menu is needed).' },
         button: { type: 'string', enum: ['left', 'right', 'middle'], description: 'Mouse button for click* actions (default left).' },
@@ -245,6 +276,11 @@ const TOOLS = [
         dx: { type: 'number', description: 'Horizontal scroll deltaX (default 0).' },
         mode: { type: 'string', enum: ['auto', 'dom', 'wheel'], description: 'Scroll mode (auto safely uses DOM scroll on background tabs).' },
         js: { type: 'string', description: 'Truthy JS condition for action="wait".' },
+        anyOf: {
+          type: 'array',
+          items: WAIT_CONDITION_SCHEMA,
+          description: 'Composite OR wait conditions for action="wait" (max 10); resolves as soon as any branch matches with matchedIndex.',
+        },
         timeoutMs: { type: 'integer', description: 'Timeout in ms for nav or wait (default 15000).' },
         ms: { type: 'integer', description: 'Sleep duration in ms for action="sleep".' },
         steps: {
@@ -565,11 +601,46 @@ async function runSingleAction(defaultTab, step) {
         ...(wake ? { wake: true } : {}),
       });
     case 'upload':
-      if (!step.selector || !step.files) throw new Error('upload 需要 selector 和 files');
-      return await uploadFiles(tabId, step.selector, step.files);
-    case 'drag':
-      if ([step.fromX, step.fromY, step.toX, step.toY].some((v) => v == null)) throw new Error('drag 需要 fromX/fromY/toX/toY');
-      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { durationMs: step.durationMs });
+      if ((!step.selector && !locator) || !step.files) throw new Error('upload 需要 selector（或 locator）和 files');
+      return await uploadFiles(tabId, step.selector || null, step.files, {
+        ...(shadowPath ? { shadowPath } : {}),
+        ...(locator ? { locator } : {}),
+        ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
+    case 'drag': {
+      const hasElemDrag = !!(step.fromSelector || step.toSelector || step.fromRef || step.toRef || step.fromLocator || step.toLocator);
+      if (hasElemDrag) {
+        return await drag(tabId, {
+          ...(step.fromX != null ? { fromX: step.fromX } : {}),
+          ...(step.fromY != null ? { fromY: step.fromY } : {}),
+          ...(step.toX != null ? { toX: step.toX } : {}),
+          ...(step.toY != null ? { toY: step.toY } : {}),
+          ...(step.fromSelector ? { fromSelector: step.fromSelector } : {}),
+          ...(step.toSelector ? { toSelector: step.toSelector } : {}),
+          ...(step.fromRef ? { fromRef: step.fromRef } : {}),
+          ...(step.toRef ? { toRef: step.toRef } : {}),
+          ...(step.fromLocator ? { fromLocator: step.fromLocator } : {}),
+          ...(step.toLocator ? { toLocator: step.toLocator } : {}),
+          ...(Array.isArray(step.fromShadowPath) ? { fromShadowPath: step.fromShadowPath } : {}),
+          ...(Array.isArray(step.toShadowPath) ? { toShadowPath: step.toShadowPath } : {}),
+          ...(step.steps != null ? { steps: Number(step.steps) } : {}),
+          ...(step.durationMs != null ? { durationMs: Number(step.durationMs) } : {}),
+          ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+          ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
+          ...(wake ? { wake: true } : {}),
+        });
+      }
+      if ([step.fromX, step.fromY, step.toX, step.toY].some((v) => v == null)) {
+        throw new Error('drag 需要 fromX/fromY/toX/toY 或 fromSelector/toSelector/fromRef/toRef');
+      }
+      return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, {
+        ...(step.steps != null ? { steps: Number(step.steps) } : {}),
+        durationMs: step.durationMs,
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+        ...(wake ? { wake: true } : {}),
+      });
+    }
     case 'type':
       return await typeText(tabId, String(step.text ?? ''), {
         ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
@@ -590,8 +661,9 @@ async function runSingleAction(defaultTab, step) {
       });
     case 'wait': {
       const timeoutMs = Number(step.timeoutMs || 15000);
+      const anyOf = Array.isArray(step.anyOf) && step.anyOf.length ? step.anyOf : null;
       let w;
-      if (!step.js && (step.selector || step.text || step.url || locator)) {
+      if (!step.js && (step.selector || step.text || step.url || locator || anyOf)) {
         w = await waitDom(tabId, {
           selector: step.selector || null,
           hidden: !!step.hidden,
@@ -599,6 +671,7 @@ async function runSingleAction(defaultTab, step) {
           url: step.url || null,
           ...(locator ? { locator } : {}),
           ...(shadowPath ? { shadowPath } : {}),
+          ...(anyOf ? { anyOf } : {}),
           ...(wake ? { wake: true } : {}),
           timeoutMs,
         });
@@ -1101,11 +1174,16 @@ async function dispatch(msg) {
         }
       } catch (e) {
         if (hasId) {
+          const baseMsg = String((e && e.message) || e);
+          const tag = e?.code
+            ? `[${e.code}${typeof e.retryable === 'boolean' ? (e.retryable ? ' retryable' : ' non-retryable') : ''}] `
+            : '';
+          const hintLine = e?.hint ? `\nHint: ${e.hint}` : '';
           writeMsg({
             jsonrpc: '2.0',
             id,
             result: {
-              content: [{ type: 'text', text: String((e && e.message) || e) }],
+              content: [{ type: 'text', text: `${tag}${baseMsg}${hintLine}` }],
               isError: true,
             },
           });

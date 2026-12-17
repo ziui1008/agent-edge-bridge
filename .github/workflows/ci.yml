@@ -35,11 +35,11 @@ jobs:
             node --check "$f"
           done
 
+      - name: Verify release invariants (versions, syntax, LF/BOM, privacy, packaging)
+        run: npm run verify:release
+
       - name: Run zero-dependency offline selftest suite
         run: npm test
-
-      - name: Verify extension store packaging & icons
-        run: node ./bridge/pack-extension.mjs --check
 
       - name: Privacy & residue guard
         shell: bash

@@ -1,4 +1,4 @@
-// wizard.mjs — 多客户端 MCP 自动探测与安全配置向导（零依赖 v2.2.1-beta）
+// wizard.mjs — 多客户端 MCP 自动探测与安全配置向导（零依赖 v2.2.2）
 //
 // 支持客户端：
 //   - antigravity  (~/.gemini/config/mcp_config.json)

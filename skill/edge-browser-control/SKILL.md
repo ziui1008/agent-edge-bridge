@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.1-beta — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, tiered wakeup, Set-of-Mark screenshots/PDF, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.2 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, TOFU extension allowlist, tiered wakeup, Set-of-Mark screenshots/PDF, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.1-beta）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.2）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。
@@ -33,7 +33,8 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 ### ③ 动作自愈与路径识别（`autoWaitMs` + `via` / `fallbackReason`）
 - 交互动作内置 `autoWaitMs`（默认 `1000ms`，目标已就绪时 `0ms` 零延迟；动态加载慢可调大至 `5000–10000`，关闭传 `0`）。
 - **`fill` / `fill_ref` / `select`**：默认走零黄条原生 `value` setter + React `_valueTracker`；若遇富文本/代码编辑器（`ProseMirror`/`Monaco`/`CodeMirror`/`Quill`/`Slate`）或掩码框拒收，自动携带精确跨帧坐标降级 CDP 键入（返回 `via: "cdp"` + `fallbackReason`）。
-- **`click_ref` / `click_sel`**：自动执行跨帧/Shadow 遮挡命中检测，遇遮挡或 CDP 超时自动回退 `dom-fallback`。只需触发点击回调、无需真实鼠标事件时，直接用 `dom_click` 保持全程零黄条。
+- **`click_ref` / `click_sel`**：自动执行跨帧/Shadow 遮挡命中检测，遇遮挡或 CDP 超时自动回退 `dom-fallback`（传 `strict: true` 禁降级）。只需触发点击回调、无需真实鼠标事件时，直接用 `dom_click` 保持全程零黄条。
+- **元素驱动 `drag` / 穿透 `upload` / 组合 `wait`**：`drag` 支持 `fromSelector`/`toSelector`、`fromRef`/`toRef` 与语义 `locator`；`upload` 自动穿透 Open Shadow DOM（`>>>` / `shadowPath`）与跨源 iframe；`wait` 支持 `anyOf: [...]` 复合条件（任一分支命中即返回 `matchedIndex`）。
 
 ### ④ Set-of-Mark 精准视觉闭环（仅在 DOM 不够时截图）
 - 仅在 Canvas/WebGL、加密 Webfont、纯图标无标签或布局核验时调用 `edge_shot`；优先局部裁剪（`ref` / `selector` / `clip`）和 `format: "jpeg"` 降低图像体积。

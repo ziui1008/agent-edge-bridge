@@ -1,4 +1,4 @@
-// auth.mjs — 本地安全令牌管理（零依赖 v2.2.1-beta）
+// auth.mjs — 本地安全令牌与扩展白名单管理（零依赖 v2.2.2）
 //
 // 负责在用户目录 ~/.agent-edge-bridge/token 生成/读取/轮换仅当前用户可读的本地密钥，
 // 并提供常量时间比对，供 bridge.mjs / client.mjs / ctl.mjs / mcp-server.mjs 共享。
@@ -170,4 +170,114 @@ export function inspectTokenFile(filePath = getDefaultTokenPath()) {
   } catch (e) {
     return { exists: false, path: abs, modeOk: false, length: 0, error: String(e?.message || e) };
   }
+}
+
+export const EXTENSION_ID_RE = /^[a-p]{32}$/;
+
+export function normalizeExtensionId(raw) {
+  const id = String(raw || '').trim().toLowerCase();
+  return EXTENSION_ID_RE.test(id) ? id : '';
+}
+
+export function getDefaultAllowedExtensionsPath(customHome) {
+  if (process.env.BRIDGE_ALLOW_EXT_FILE && !customHome) {
+    return resolve(process.env.BRIDGE_ALLOW_EXT_FILE);
+  }
+  return join(getStateDir(customHome), 'allowed-extensions.json');
+}
+
+export function readAllowedExtensionsFile(filePath = getDefaultAllowedExtensionsPath()) {
+  const abs = resolve(filePath);
+  if (!existsSync(abs)) {
+    return { path: abs, exists: false, allowedIds: [], tofu: false, updatedAt: null };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(abs, 'utf8'));
+    const rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.allowedIds) ? parsed.allowedIds : [];
+    const seen = new Set();
+    for (const item of rawList) {
+      const id = normalizeExtensionId(item);
+      if (id) seen.add(id);
+    }
+    return {
+      path: abs,
+      exists: true,
+      allowedIds: [...seen],
+      tofu: !Array.isArray(parsed) && parsed?.tofu === true,
+      updatedAt: !Array.isArray(parsed) && typeof parsed?.updatedAt === 'string' ? parsed.updatedAt : null,
+    };
+  } catch (e) {
+    return {
+      path: abs,
+      exists: true,
+      allowedIds: [],
+      tofu: false,
+      updatedAt: null,
+      error: String(e?.message || e),
+    };
+  }
+}
+
+export function writeAllowedExtensionsAtomic(filePath = getDefaultAllowedExtensionsPath(), { allowedIds = [], tofu = false } = {}) {
+  const abs = resolve(filePath);
+  const dir = dirname(abs);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dedup = [];
+  const seen = new Set();
+  for (const item of Array.isArray(allowedIds) ? allowedIds : []) {
+    const id = normalizeExtensionId(item);
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      dedup.push(id);
+    }
+  }
+  const payload = {
+    version: 1,
+    tofu: !!tofu,
+    allowedIds: dedup,
+    updatedAt: new Date().toISOString(),
+  };
+  const content = `${JSON.stringify(payload, null, 2)}\n`;
+  const tmp = `${abs}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  let renamed = false;
+  try {
+    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+    tightenPermissions(dir, tmp);
+    try {
+      renameSync(tmp, abs);
+      renamed = true;
+    } catch {
+      writeFileSync(abs, content, { encoding: 'utf8', mode: 0o600 });
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  tightenPermissions(dir, abs);
+  return { path: abs, ...payload };
+}
+
+export function mutateAllowedExtensions(filePath = getDefaultAllowedExtensionsPath(), { add = [], remove = [], clear = false, tofu } = {}) {
+  const cur = readAllowedExtensionsFile(filePath);
+  const next = new Set(clear ? [] : cur.allowedIds);
+  const invalid = [];
+  for (const item of Array.isArray(add) ? add : [add].filter(Boolean)) {
+    const id = normalizeExtensionId(item);
+    if (!id) invalid.push(String(item));
+    else next.add(id);
+  }
+  if (invalid.length) {
+    throw new Error(`非法扩展 ID（需为 32 位 a-p 小写字母）: ${invalid.join(', ')}`);
+  }
+  for (const item of Array.isArray(remove) ? remove : [remove].filter(Boolean)) {
+    const id = normalizeExtensionId(item);
+    if (id) next.delete(id);
+  }
+  const nextTofu = typeof tofu === 'boolean' ? tofu : cur.tofu;
+  return writeAllowedExtensionsAtomic(filePath, { allowedIds: [...next], tofu: nextTofu });
 }
