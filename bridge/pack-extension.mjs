@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.2.1）
+// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.2.1-beta）
 //
 // 生成标准 ZIP 压缩包（DEFLATE / CRC32）与 SHA256SUMS.txt，可用于 Chrome Web Store /
 // Microsoft Edge Add-ons / GitHub Release，不依赖外部 zip/powershell 工具。
@@ -115,7 +115,7 @@ export function collectExtensionFiles(extensionDir) {
   if (!existsSync(manifestPath)) throw new Error(`缺少 manifest.json: ${manifestPath}`);
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   if (manifest.manifest_version !== 3) throw new Error(`manifest_version 必须为 3，当前: ${manifest.manifest_version}`);
-  if (!manifest.version || !/^\d+\.\d+\.\d+/.test(manifest.version)) {
+  if (!manifest.version || !/^\d+(?:\.\d+){0,3}$/.test(manifest.version)) {
     throw new Error(`无效扩展版本号: ${manifest.version}`);
   }
   if (!manifest.background?.service_worker || manifest.background?.type !== 'module') {
@@ -163,7 +163,8 @@ export function packExtension({
   const { manifest, entries } = collectExtensionFiles(extensionDir);
   const zipBuf = buildZipBuffer(entries);
   const sha256 = createHash('sha256').update(zipBuf).digest('hex');
-  const fileName = outFile ? resolve(outFile) : resolve(outDir, `agent-edge-bridge-extension-v${manifest.version}.zip`);
+  const displayVersion = manifest.version_name || manifest.version;
+  const fileName = outFile ? resolve(outFile) : resolve(outDir, `agent-edge-bridge-extension-v${displayVersion}.zip`);
 
   if (!checkOnly) {
     mkdirSync(dirname(fileName), { recursive: true });
@@ -175,7 +176,8 @@ export function packExtension({
 
   return {
     ok: true,
-    version: manifest.version,
+    version: displayVersion,
+    manifestVersion: manifest.version,
     fileCount: entries.length,
     files: entries.map((e) => e.name),
     zipBytes: zipBuf.length,

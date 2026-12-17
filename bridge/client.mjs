@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.1）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.1-beta）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -493,6 +493,11 @@ export async function ensureReady({ autoStart = false, waitSec = 5, clientId = d
         throw new Error(`自动启动桥失败（${BRIDGE}）。请查看 ${join(HERE, 'bridge.log.err')}`);
       }
     }
+    if (h && h.ok && h.authRequired === true) {
+      const err = new Error('桥接鉴权失败 (401)：本地令牌不匹配或缺失。请检查 BRIDGE_TOKEN 或运行 edge-ctl token status');
+      err.code = 'UNAUTHORIZED';
+      throw err;
+    }
     if (!isTargetReadyInHealth(h, { clientId: cid, browser: br })) {
       let delayMs = 80;
       while (Date.now() < totalDeadline) {
@@ -570,9 +575,11 @@ export async function resolveTab(spec, cachedTabs = null) {
 /* ------------------------------------------------------- 页面求值 / 只读 */
 
 export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000, throwOnError = false } = {}) {
+  const FATAL_CODES = new Set(['UNAUTHORIZED', 'FORBIDDEN', 'TAB_LOCKED', 'TAB_DISCARDED', 'EXTENSION_OFFLINE', 'ECONNREFUSED']);
   const isFatalInfraErr = (e) => {
+    if (e && e.code && FATAL_CODES.has(String(e.code))) return true;
     const msg = String((e && e.message) || e || '');
-    return /No tab with|TAB_LOCKED|TAB_DISCARDED|401|403|409|unauthorized|forbidden|独占锁定/i.test(msg);
+    return /No tab with|TAB_LOCKED|TAB_DISCARDED|401|403|409|unauthorized|forbidden|独占锁定|ECONNREFUSED|扩展未连接|找不到在线的指定|bridge shutting down/i.test(msg);
   };
   for (let a = 0; a <= retry; a++) {
     try {
@@ -1207,7 +1214,7 @@ export async function fill(
   return { filled: true, selector, length: strText.length, inFrame: prep.inFrame, inShadow: prep.inShadow };
 }
 
-export async function fillRef(tabId, ref, text, { clear = true, autoWaitMs, wake = false } = {}) {
+export async function fillRef(tabId, ref, text, { clear = true, richMode, autoWaitMs, wake = false } = {}) {
   const strText = String(text ?? '');
   const item = await resolveRef(tabId, ref, { ensureVisible: true, wake });
   if (item?.selector) {
@@ -1218,6 +1225,7 @@ export async function fillRef(tabId, ref, text, { clear = true, autoWaitMs, wake
           tabId,
           selector: item.selector,
           ...(item.shadowPath ? { shadowPath: item.shadowPath } : {}),
+          ...(richMode ? { richMode } : {}),
           text: strText,
           clear: clear !== false,
           ...(item.frameId != null ? { frameId: item.frameId } : {}),

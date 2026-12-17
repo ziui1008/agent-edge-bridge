@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.2.1）
+// cli.mjs — `npx agent-edge-bridge` 零克隆分发统一入口（v2.2.1-beta）
 //
 // 用法：
 //   npx agent-edge-bridge init [--yes] [--dir <path>] [--client <antigravity|claude-code|cursor|codex|windsurf|all|none>] [--browser <edge|chrome|both>] [--mode <npx|local>] [--no-service] [--dry-run]
@@ -110,6 +110,23 @@ async function runInit(args) {
         return { path: t.path, created: t.created, length: t.token.length };
       })();
 
+  let durableBridgeDir = HERE;
+  // npx 临时缓存目录容易被清理，安装自启服务或写入 --mode local 配置前先将 bridge/ 持久化复制到 ~/.agent-edge-bridge/bridge
+  if (!dryRun && /[\\/]_npx[\\/]/i.test(HERE) && (!noService || mode === 'local')) {
+    const targetBridgeDir = join(stateDir, 'bridge');
+    mkdirSync(targetBridgeDir, { recursive: true });
+    for (const name of readdirSync(HERE)) {
+      if (/\.(log|err|pid)(\.\d+)?$/i.test(name)) continue;
+      const srcFile = join(HERE, name);
+      try {
+        copyFileSync(srcFile, join(targetBridgeDir, name));
+      } catch {
+        /* skip subdirectories if any */
+      }
+    }
+    durableBridgeDir = targetBridgeDir;
+  }
+
   const clientResults = [];
   for (const client of clients) {
     clientResults.push(
@@ -118,7 +135,7 @@ async function runInit(args) {
         home,
         browsers,
         mode,
-        mcpScriptPath: join(HERE, 'mcp-server.mjs'),
+        mcpScriptPath: join(durableBridgeDir, 'mcp-server.mjs'),
         dryRun,
       }),
     );
@@ -127,25 +144,9 @@ async function runInit(args) {
   let serviceRes = { skipped: true };
   if (!noService && !dryRun) {
     try {
-      let serviceBridgeDir = HERE;
-      // npx 临时缓存目录容易被清理，安装自启服务前先将 bridge/ 持久化复制到 ~/.agent-edge-bridge/bridge
-      if (/[\\/]_npx[\\/]/i.test(HERE)) {
-        const durableBridgeDir = join(stateDir, 'bridge');
-        mkdirSync(durableBridgeDir, { recursive: true });
-        for (const name of readdirSync(HERE)) {
-          if (/\.(log|err|pid)(\.\d+)?$/i.test(name)) continue;
-          const srcFile = join(HERE, name);
-          try {
-            copyFileSync(srcFile, join(durableBridgeDir, name));
-          } catch {
-            /* skip subdirectories if any */
-          }
-        }
-        serviceBridgeDir = durableBridgeDir;
-      }
       serviceRes = installService({
         home,
-        bridgeDir: serviceBridgeDir,
+        bridgeDir: durableBridgeDir,
         preferBrowser: browsers.includes('edge') ? 'edge' : 'chrome',
       });
     } catch (e) {
@@ -224,7 +225,7 @@ function runWizard(args) {
 }
 
 function printHelp() {
-  console.log(`Agent Edge Bridge CLI (v2.2.1)
+  console.log(`Agent Edge Bridge CLI (v2.2.1-beta)
 
 用法：
   agent-edge-bridge init [选项]          一键导出扩展、生成本机令牌、配置 MCP 客户端与开机自启

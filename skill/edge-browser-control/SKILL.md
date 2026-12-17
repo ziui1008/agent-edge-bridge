@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.1 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, tiered wakeup, Set-of-Mark screenshots/PDF, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.1-beta — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, tiered wakeup, Set-of-Mark screenshots/PDF, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.1）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.1-beta）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。
@@ -12,8 +12,8 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 
 | 层级 | 特点 | 包含工具 / 动作 |
 | --- | --- | --- |
-| **L1 零黄条快车道（默认优先，覆盖 90% 场景）** | 不挂 `chrome.debugger`、不弹黄色调试条、不触发反调试、亚毫秒级响应 | `edge_tabs`（除 `detach` 外）、`edge_read`（`read` / `snapshot` / `fetch` / `storage` / `cookies`）、`edge_act`（`fill` / `fill_ref` / `select` / `dom_click` / `scroll[mode="auto"]` / `wait` / `storage_set`）、`edge_net`（`light_net_*` 轻嗅探）、`capture_page_audio`、`edge_download` |
-| **L2 按需 CDP 深度层（仅必要时升级）** | 会临时附加 `chrome.debugger`（弹出黄条）；**任务结束或不再需要时应调用 `edge_tabs(action="detach_all")`** | `edge_act`（`click*` / `hover*` / `drag` / `press` / `type` / `upload` / `dialog_*`）、`edge_shot`（截图 / PDF）、`edge_eval`、`edge_net`（`net_*` / `mock_*` / `console_*`）、`edge_rpc(cdpMethod=...)` |
+| **L1 零黄条快车道（默认优先，覆盖 90% 场景）** | 不挂 `chrome.debugger`、不弹黄色调试条、不触发反调试、亚毫秒级响应 | `edge_tabs`（除 `detach` 外）、`edge_read`（`read` / `snapshot` / `fetch` / `storage`）、`edge_act`（`fill` / `fill_ref` / `select` / `dom_click` / `scroll[mode="auto"]` / `wait` / `storage_set`）、`edge_net`（`light_net_*` 轻嗅探）、`capture_page_audio`、`edge_download` |
+| **L2 按需 CDP 深度层（仅必要时升级）** | 会临时附加 `chrome.debugger`（弹出黄条）；**任务结束或不再需要时应调用 `edge_tabs(action="detach_all")`** | `edge_read(mode="cookies")`、`edge_act`（`click*` / `hover*` / `drag` / `press` / `type` / `upload` / `dialog_*`）、`edge_shot`（截图 / PDF）、`edge_eval`、`edge_net`（`net_*` / `mock_*` / `console_*`）、`edge_rpc(cdpMethod=...)` |
 
 ## 2. 六大高阶实战打法（最大化发挥插件能力）
 
@@ -62,7 +62,7 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 
 | 工具 | 核心场景 |
 | --- | --- |
-| `edge_tabs` | `list`（含休眠态）· `health` · `trace`（近 200 条 RPC 耗时/错误）· `open`/`close`/`close_blanks` · `activate`/`focus`/`back`/`forward`/`reload` · `claim`/`release`/`leases` · `detach`/`detach_all` |
+| `edge_tabs` | `list`（含休眠态）· `health` · `trace`（近 200 条 RPC 耗时/错误）· `open`/`close`/`close_blanks` · `activate`/`focus`/`back`/`forward`/`reload` · `claim`/`renew`/`release`/`leases` · `detach`/`detach_all` |
 | `edge_read` | 零黄条 `read` · `snapshot`（`diff` / `locator` / `viewportOnly` / `rootSelector`）· `fetch` · `storage` · `cookies` |
 | `edge_act` | 单步或 `steps[]` 批量交互：`nav` · `fill`/`fill_ref` · `select` · `dom_click` · `click*`/`hover*` · `drag` · `upload` · `type` · `press` · `scroll` · `wait` · `dialog_*` · `storage_set` · `detach` |
 | `edge_shot` | 稳态截图（`mark=true` / `ref` / `selector` / `clip` / `fullPage` / `jpeg`）或导出 PDF（`format="pdf"`） |
@@ -79,4 +79,4 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 2. **PowerShell 5.1 引号陷阱**：复杂 JS / JSON 优先走 MCP `edge_eval` / `edge_rpc`；走 CLI 时用 `-f <file>`、`--stdin` 或 `key=val`。
 3. **异常先自诊、别盲试**：遇超时、断连、401 或行为异常，先调 `edge_tabs(action="health")` + `edge_tabs(action="trace", onlyErrors=true)`，或在终端跑 `edge-ctl doctor`。
 4. **扩展热更新与受限页面**：修改扩展源码后必须提醒用户在 `edge://extensions/` 与 `chrome://extensions/` 点击 **Agent Edge Bridge** 刷新 🔄；`chrome.debugger` 无法操作 `edge://` / `chrome://` 内置页。
-5. **令牌与守护**：首次启动自动生成 `~/.agent-edge-bridge/token`（`dual` 模式保护 `/v2/*` 且完整兼容 `v1`，`--strict-auth` 开启全端点+WS 强校验，`edge-ctl token show` 查看配对码）；三端守护统一用 `edge-ctl service install|status|uninstall|render`。
+5. **令牌与守护**：首次启动自动生成 `~/.agent-edge-bridge/token`（`dual` 模式默认对全部 `/v1` 与 `/v2/*` HTTP 控制端点强制 Bearer 鉴权，并允许本机扩展 WS 零配置连接；`--strict-auth` 进一步对 WS 强制令牌校验；老无令牌 HTTP 客户端可显式传 `--compat-v1-no-auth`；`edge-ctl token show` 查看配对码）；三端守护统一用 `edge-ctl service install|status|uninstall|render`。

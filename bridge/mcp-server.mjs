@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.1）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.1-beta）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -63,6 +63,7 @@ import {
   cookiesGet,
   createTabAt,
   claimTab,
+  renewLease,
   releaseTab,
   listLeases,
   setDefaultAgentId,
@@ -80,7 +81,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.1' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.1-beta' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -121,8 +122,8 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'health', 'trace', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'release', 'leases'],
-          description: 'Defaults to "list". Use "trace" for bridge RPC latency/error ring buffer; "claim"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
+          enum: ['list', 'health', 'trace', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'renew', 'release', 'leases'],
+          description: 'Defaults to "list". Use "trace" for bridge RPC latency/error ring buffer; "claim"/"renew"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
         },
         tab: { type: ['string', 'number'], description: 'Target tabId, "active", or "url:<regex>".' },
         tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close".' },
@@ -222,8 +223,9 @@ const TOOLS = [
         continueOnError: { type: 'boolean', description: 'For steps[] batch, continue remaining steps if one fails.' },
         selector: { type: 'string', description: 'CSS selector for click_sel, fill, select, upload, or wait.' },
         shadowPath: { type: 'array', items: { type: 'string' }, description: 'Optional Shadow DOM host selector path.' },
-        strict: { type: 'boolean', description: 'When true on click/click_sel/click_ref, never silently downgrade occluded or background clicks to synthetic DOM events.' },
-        richMode: { type: 'string', enum: ['text', 'html'], description: 'For fill on contenteditable elements: text (default, reports richTextLost) or html (preserves markup).' },
+        strict: { type: 'boolean', description: 'When true on click/click_sel/click_ref/click_text, never silently downgrade occluded or background clicks to synthetic DOM events.' },
+        autoFocus: { type: 'boolean', description: 'For click/type/press on background tabs: temporarily focus under window lock (default true for type/press; set false to fail fast with TAB_NOT_ACTIVE).' },
+        richMode: { type: 'string', enum: ['text', 'html'], description: 'For fill/fill_ref on contenteditable elements: text (default, reports richTextLost) or html (preserves markup).' },
         locator: { ...LOCATOR_SCHEMA, description: 'Semantic locator ({ role, name, label, text, exact, nth }) for fill, select, dom_click, click_sel, hover_sel, or wait.' },
         autoWaitMs: { type: 'integer', description: 'Auto-wait timeout in ms (0-30000, default 1000; 0 disables) for target readiness.' },
         wake: { type: 'boolean', description: 'Reload discarded tab before acting (default false; frozen tabs auto-wake losslessly).' },
@@ -346,6 +348,8 @@ const TOOLS = [
         block: { type: 'boolean', description: 'Shortcut to fail/block matched requests for mock_add.' },
         errorReason: { type: 'string', description: 'CDP Fetch errorReason for mock_add fail (default BlockedByClient).' },
         requestHeaders: { type: 'object', description: 'Request headers to inject/override for mock_add continue.' },
+        overrideUrl: { type: 'string', description: 'Optional replacement URL for mock_add continue.' },
+        overrideMethod: { type: 'string', description: 'Optional replacement HTTP method for mock_add continue.' },
         ruleId: { type: 'string', description: 'Optional specific rule ID to remove for mock_clear.' },
         wake: { type: 'boolean', description: 'Wake discarded tab before light_net_*.' },
       },
@@ -475,6 +479,7 @@ async function runSingleAction(defaultTab, step) {
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
         ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(step.selector ? { selector: step.selector } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
@@ -489,6 +494,7 @@ async function runSingleAction(defaultTab, step) {
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
         ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
@@ -500,6 +506,7 @@ async function runSingleAction(defaultTab, step) {
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
         ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
@@ -513,6 +520,8 @@ async function runSingleAction(defaultTab, step) {
         hover: !!step.hover,
         button: step.button || 'left',
         clickCount: Number(step.clickCount || 1),
+        ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
@@ -540,6 +549,7 @@ async function runSingleAction(defaultTab, step) {
       if (!step.ref) throw new Error('fill_ref 需要 ref');
       return await fillRef(tabId, step.ref, step.text ?? '', {
         clear: step.clear !== false,
+        ...(step.richMode ? { richMode: step.richMode } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
@@ -561,10 +571,14 @@ async function runSingleAction(defaultTab, step) {
       if ([step.fromX, step.fromY, step.toX, step.toY].some((v) => v == null)) throw new Error('drag 需要 fromX/fromY/toX/toY');
       return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { durationMs: step.durationMs });
     case 'type':
-      return await typeText(tabId, String(step.text ?? ''));
+      return await typeText(tabId, String(step.text ?? ''), {
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+      });
     case 'press':
       if (!step.key) throw new Error('press 需要 key');
-      return await press(tabId, step.key);
+      return await press(tabId, step.key, {
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+      });
     case 'scroll':
       return await scroll(tabId, Number(step.dy ?? 400), {
         x: Number(step.x ?? 400),
@@ -673,6 +687,15 @@ async function handleToolCall(name, args = {}) {
           ttlMs: args.ttlMs != null ? Number(args.ttlMs) : null,
           force: !!args.force,
           label: args.label || '',
+        });
+      }
+      if (action === 'renew') {
+        const targetTabId = await resolveTabFast(args.tab ?? 'active');
+        return await renewLease({
+          tabId: targetTabId,
+          agentId: args.agentId || AGENT_ID,
+          ttlMs: args.ttlMs != null ? Number(args.ttlMs) : null,
+          force: !!args.force,
         });
       }
       if (action === 'release') {
@@ -869,6 +892,8 @@ async function handleToolCall(name, args = {}) {
             block: !!args.block,
             errorReason: args.errorReason || '',
             requestHeaders: args.requestHeaders || null,
+            overrideUrl: args.overrideUrl || '',
+            overrideMethod: args.overrideMethod || '',
           });
         case 'mock_list':
           return await mockList(tabId);

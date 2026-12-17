@@ -318,18 +318,22 @@ export function registerDebuggerListeners() {
                 })
                 .catch(fallbackContinue);
             } else if (matched.action === 'continue') {
-              const headerMap = new Map();
-              for (const [name, value] of Object.entries(params.request?.headers || {})) {
-                headerMap.set(name.toLowerCase(), { name, value: String(value) });
+              const hasReqHeaders = !!(matched.requestHeaders && Object.keys(matched.requestHeaders).length > 0);
+              let headers;
+              if (hasReqHeaders) {
+                const headerMap = new Map();
+                for (const [name, value] of Object.entries(params.request?.headers || {})) {
+                  headerMap.set(name.toLowerCase(), { name, value: String(value) });
+                }
+                for (const [name, value] of Object.entries(matched.requestHeaders)) {
+                  headerMap.set(name.toLowerCase(), { name, value: String(value) });
+                }
+                headers = [...headerMap.values()];
               }
-              for (const [name, value] of Object.entries(matched.requestHeaders || {})) {
-                headerMap.set(name.toLowerCase(), { name, value: String(value) });
-              }
-              const headers = [...headerMap.values()];
               chrome.debugger
                 .sendCommand({ tabId }, 'Fetch.continueRequest', {
                   requestId,
-                  headers,
+                  ...(headers ? { headers } : {}),
                   ...(matched.overrideUrl ? { url: matched.overrideUrl } : {}),
                   ...(matched.overrideMethod ? { method: matched.overrideMethod } : {}),
                 })

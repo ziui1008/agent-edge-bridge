@@ -27,7 +27,7 @@ jobs:
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           PKG_VER="$(node -p "require('./package.json').version")"
-          EXT_VER="$(node -p "require('./extension/manifest.json').version")"
+          EXT_VER="$(node -p "const m = require('./extension/manifest.json'); m.version_name || m.version")"
           echo "tag=$TAG_VER pkg=$PKG_VER ext=$EXT_VER"
           if [ "$TAG_VER" != "$PKG_VER" ] || [ "$TAG_VER" != "$EXT_VER" ]; then
             echo "Version mismatch!"
@@ -44,8 +44,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          EXTRA_FLAGS=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/agent-edge-bridge-extension-*.zip \
             dist/SHA256SUMS.txt \
             --title "Agent Edge Bridge ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"

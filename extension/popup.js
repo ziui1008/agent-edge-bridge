@@ -1,4 +1,4 @@
-// popup.js — v2.2.1 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
+// popup.js — v2.2.1-beta 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
 const $ = (id) => document.getElementById(id);
 
 let wsInputInitialized = false;
@@ -23,17 +23,27 @@ function fmtAgo(ts) {
   return `${Math.round(sec / 60)}m ago`;
 }
 
-async function fetchBridgeHealth(wsUrl) {
+async function fetchBridgeHealth(wsUrl, token = '') {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 1200);
   try {
-    const r = await fetch(deriveHttpHealthUrl(wsUrl), { signal: ctrl.signal, cache: 'no-store' });
+    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+    const r = await fetch(deriveHttpHealthUrl(wsUrl), { signal: ctrl.signal, cache: 'no-store', ...(headers ? { headers } : {}) });
     if (!r.ok) return null;
     return await r.json();
   } catch {
     return null;
   } finally {
     clearTimeout(t);
+  }
+}
+
+async function readStoredBridgeToken() {
+  try {
+    const data = await chrome.storage.local.get(['bridgeToken']);
+    return typeof data?.bridgeToken === 'string' ? data.bridgeToken.trim() : '';
+  } catch {
+    return '';
   }
 }
 
@@ -65,13 +75,15 @@ async function refresh() {
       wsInputInitialized = true;
     }
 
-    const health = await fetchBridgeHealth(st.wsUrl);
-    const selfExt =
-      health && Array.isArray(health.extensions)
-        ? health.extensions.find((e) => e && e.clientId === st.clientId)
-        : null;
+    const storedToken = await readStoredBridgeToken();
+    const health = await fetchBridgeHealth(st.wsUrl, storedToken);
+    const hasFullHealth = !!(health && health.ok && !health.authRequired && Array.isArray(health.extensions));
+    const wsSummary = st.bridgeSummary && typeof st.bridgeSummary === 'object' ? st.bridgeSummary : null;
+    const selfExt = hasFullHealth
+      ? health.extensions.find((e) => e && e.clientId === st.clientId)
+      : null;
 
-    const browserTag = selfExt && selfExt.browser ? selfExt.browser : '';
+    const browserTag = (selfExt && selfExt.browser) || (wsSummary && wsSummary.browser && wsSummary.browser !== 'unknown' ? wsSummary.browser : '');
     $('ver').textContent = `${st.version || '—'}${browserTag ? ` · ${browserTag}` : ''}${st.clientId ? ` (${st.clientId})` : ''}`;
 
     if (!on) {
@@ -85,13 +97,22 @@ async function refresh() {
         $('bridgeInfo').textContent = '未连接';
       }
       $('leases').textContent = '—';
-    } else if (health && health.ok) {
-      const isPrimary = selfExt ? !!selfExt.isPrimary : health.extension?.clientId === st.clientId;
+    } else if (hasFullHealth || wsSummary) {
+      const src = hasFullHealth ? health : wsSummary;
+      const isPrimary = hasFullHealth
+        ? (selfExt ? !!selfExt.isPrimary : health.extension?.clientId === st.clientId)
+        : !!wsSummary.isPrimary;
       $('roleBadge').textContent = isPrimary ? 'Primary' : 'Standby';
       $('roleBadge').className = 'badge ' + (isPrimary ? 'primary' : 'standby');
+      const authTag = src.authMode ? ` · ${src.authMode}` : '';
+      $('bridgeInfo').textContent = `v${src.version || '?'}${authTag} · ${src.memoryRssMB ?? '?'} MB · RPC ${src.rpcCount ?? 0}`;
+      $('leases').textContent = `${src.activeLeases ?? 0} 租约 / ${src.extensionCount ?? 1} 端`;
+    } else if (health && health.ok) {
+      $('roleBadge').textContent = '已连接';
+      $('roleBadge').className = 'badge primary';
       const authTag = health.authMode ? ` · ${health.authMode}` : '';
-      $('bridgeInfo').textContent = `v${health.version || '?'}${authTag} · ${health.memoryRssMB ?? '?'} MB · RPC ${health.rpcCount ?? 0}`;
-      $('leases').textContent = `${health.activeLeases ?? 0} 租约 / ${health.extensionCount ?? 1} 端`;
+      $('bridgeInfo').textContent = `v${health.version || '?'}${authTag} · 在线`;
+      $('leases').textContent = '—';
     } else {
       $('roleBadge').textContent = '已连接';
       $('roleBadge').className = 'badge primary';

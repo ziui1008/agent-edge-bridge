@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.1）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.1-beta）
 //
 // 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
 // 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
@@ -128,6 +128,7 @@ const VALUE_FLAGS = new Set([
   'agent', 'browser', 'client', 'ttl', 'mode', 'wait', 'pattern', 'download-id', 'filename', 'frame',
   'locator', 'role', 'name', 'auto-wait', 'status', 'json-body', 'error-reason', 'rule-id', 'kind', 'max-body', 'remux-format', 'max-segments',
   'platform', 'port', 'http', 'prefer-browser', 'auth-mode', 'click-count',
+  'pattern-type', 'mock-action', 'action', 'request-headers', 'override-url', 'override-method', 'rich-mode',
 ]);
 
 function parseArgs(args) {
@@ -302,6 +303,8 @@ async function runStep(step) {
     case 'click':
       return await click(tabId, Number(step.x), Number(step.y), {
         hover: !!step.hover,
+        ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(step.sel || step.selector ? { selector: step.sel || step.selector } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
@@ -312,12 +315,16 @@ async function runStep(step) {
     case 'click_ref':
       return await clickRef(tabId, step.ref, {
         hover: !!step.hover,
+        ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
     case 'click-sel':
     case 'click_sel':
       return await clickSelector(tabId, step.sel || step.selector || null, {
+        ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
@@ -327,12 +334,15 @@ async function runStep(step) {
     case 'click_text':
       return await clickText(tabId, step.text, {
         exact: !!step.exact,
+        ...(step.strict ? { strict: true } : {}),
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
     case 'fill':
       return await fill(tabId, step.sel || step.selector || null, step.text ?? '', {
         clear: step.clear !== false,
+        ...(step.richMode ? { richMode: step.richMode } : {}),
         ...(locator ? { locator } : {}),
         ...(shadowPath ? { shadowPath } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
@@ -342,6 +352,7 @@ async function runStep(step) {
     case 'fill_ref':
       return await fillRef(tabId, step.ref, step.text ?? '', {
         clear: step.clear !== false,
+        ...(step.richMode ? { richMode: step.richMode } : {}),
         ...(autoWaitMs !== undefined ? { autoWaitMs } : {}),
         ...(wake ? { wake: true } : {}),
       });
@@ -360,9 +371,13 @@ async function runStep(step) {
     case 'drag':
       return await drag(tabId, step.fromX, step.fromY, step.toX, step.toY, { steps: step.steps, durationMs: step.durationMs });
     case 'type':
-      return await typeText(tabId, String(step.text ?? ''));
+      return await typeText(tabId, String(step.text ?? ''), {
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+      });
     case 'press':
-      return await press(tabId, step.key);
+      return await press(tabId, step.key, {
+        ...(step.autoFocus !== undefined ? { autoFocus: !!step.autoFocus } : {}),
+      });
     case 'scroll':
       return await scroll(tabId, Number(step.dy ?? 400), {
         x: Number(step.x ?? 400),
@@ -559,7 +574,8 @@ const cmds = {
     const manifestPath = resolve(CTL_HERE, '..', 'extension', 'manifest.json');
     if (existsSync(manifestPath)) {
       try {
-        manifestVer = JSON.parse(readFileSync(manifestPath, 'utf8')).version || null;
+        const mf = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        manifestVer = mf.version_name || mf.version || null;
         push('extension_manifest', 'pass', `manifest.json v${manifestVer || '?'} (${manifestPath})`);
       } catch (e) {
         push('extension_manifest', 'fail', `无法解析 manifest.json: ${e.message}`);
@@ -574,7 +590,7 @@ const cmds = {
     } else if (tokSt.exists && !tokSt.modeOk) {
       push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
     } else {
-      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.1 首次启动时自动创建）`);
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.1-beta 首次启动时自动创建）`);
     }
 
     let h = null;
@@ -677,7 +693,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.2.1) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.2.1-beta) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -1004,6 +1020,8 @@ const cmds = {
       hover: !!flags.hover,
       button,
       clickCount,
+      ...(flags.strict ? { strict: true } : {}),
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
       ...(autoWaitMs != null ? { autoWaitMs } : {}),
       wake: !!flags.wake,
     })));
@@ -1013,7 +1031,7 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const ref = restPos[0];
-    if (!ref) die('用法: edge-ctl click-ref <tab> <e1|1> [--hover] [--right|--double] [--auto-wait ms] [--wake]');
+    if (!ref) die('用法: edge-ctl click-ref <tab> <e1|1> [--hover] [--right|--double] [--strict] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
     const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
@@ -1021,6 +1039,8 @@ const cmds = {
       hover: !!flags.hover,
       button,
       clickCount,
+      ...(flags.strict ? { strict: true } : {}),
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
       ...(autoWaitMs != null ? { autoWaitMs } : {}),
       wake: !!flags.wake,
     })));
@@ -1031,7 +1051,7 @@ const cmds = {
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const locator = buildLocatorFromFlags(flags, { allowLabel: true });
     const sel = optStrFlag(flags, 'sel') || (locator ? (restPos[0] || null) : restPos.join(' '));
-    if (!sel && !locator) die('用法: edge-ctl click-sel <tab> "<css>" | --role <r> --name <n> [--hover] [--right|--double] [--auto-wait ms] [--wake]');
+    if (!sel && !locator) die('用法: edge-ctl click-sel <tab> "<css>" | --role <r> --name <n> [--hover] [--right|--double] [--strict] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
     const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
@@ -1039,6 +1059,8 @@ const cmds = {
       hover: !!flags.hover,
       button,
       clickCount,
+      ...(flags.strict ? { strict: true } : {}),
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
       ...(locator ? { locator } : {}),
       ...(autoWaitMs != null ? { autoWaitMs } : {}),
       wake: !!flags.wake,
@@ -1049,7 +1071,7 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const text = flags.text || restPos.join(' ');
-    if (!text) die('用法: edge-ctl click-text <tab> "<文本>" [--exact] [--right|--double] [--auto-wait ms] [--wake]');
+    if (!text) die('用法: edge-ctl click-text <tab> "<文本>" [--exact] [--right|--double] [--strict] [--auto-wait ms] [--wake]');
     const button = flags.right ? 'right' : flags.middle ? 'middle' : (flags.button || 'left');
     const clickCount = flags.double ? 2 : Number(flags['click-count'] || 1);
     const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
@@ -1058,6 +1080,8 @@ const cmds = {
       hover: !!flags.hover,
       button,
       clickCount,
+      ...(flags.strict ? { strict: true } : {}),
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
       ...(autoWaitMs != null ? { autoWaitMs } : {}),
       wake: !!flags.wake,
     })));
@@ -1083,8 +1107,10 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const text = restPos.join(' ');
-    if (text == null) die('用法: edge-ctl type <tab> "<text>"');
-    console.log(JSON.stringify(await typeText(tabId, text)));
+    if (text == null) die('用法: edge-ctl type <tab> "<text>" [--no-auto-focus]');
+    console.log(JSON.stringify(await typeText(tabId, text, {
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
+    })));
   },
 
   async fill() {
@@ -1107,6 +1133,7 @@ const cmds = {
     const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
     console.log(JSON.stringify(await fill(tabId, sel, text, {
       clear: !flags['no-clear'],
+      ...(flags['rich-mode'] ? { richMode: optStrFlag(flags, 'rich-mode') } : {}),
       frameId: optNumFlag(flags, 'frame', { integer: true, min: 0 }),
       allFrames: !flags['no-frames'],
       ...(locator ? { locator } : {}),
@@ -1120,10 +1147,11 @@ const cmds = {
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const ref = restPos[0];
     const text = flags.text !== undefined ? optStrFlag(flags, 'text', { allowEmpty: true }) : restPos.slice(1).join(' ');
-    if (!ref) die('用法: edge-ctl fill-ref <tab> <e1|1> "<text>" [--no-clear] [--auto-wait ms] [--wake]');
+    if (!ref) die('用法: edge-ctl fill-ref <tab> <e1|1> "<text>" [--no-clear] [--rich-mode text|html] [--auto-wait ms] [--wake]');
     const autoWaitMs = optNumFlag(flags, 'auto-wait', { integer: true, min: 0 });
     console.log(JSON.stringify(await fillRef(tabId, ref, text, {
       clear: !flags['no-clear'],
+      ...(flags['rich-mode'] ? { richMode: optStrFlag(flags, 'rich-mode') } : {}),
       ...(autoWaitMs != null ? { autoWaitMs } : {}),
       wake: !!flags.wake,
     })));
@@ -1170,8 +1198,10 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const { tabId, restPos } = await resolveTabFromArgs(pos, flags);
     const key = restPos[0];
-    if (!key) die('用法: edge-ctl press <tab> <key>  (如 Enter / Tab / Control+A)');
-    console.log(JSON.stringify(await press(tabId, key)));
+    if (!key) die('用法: edge-ctl press <tab> <key> [--no-auto-focus]  (如 Enter / Tab / Control+A)');
+    console.log(JSON.stringify(await press(tabId, key, {
+      ...(flags['no-auto-focus'] ? { autoFocus: false } : flags['auto-focus'] ? { autoFocus: true } : {}),
+    })));
   },
 
   async scroll() {
@@ -1322,20 +1352,26 @@ const cmds = {
     const { tabId, restPos } = await resolveTabFromArgs(tabArgs, flags);
     if (sub === 'add') {
       const urlPattern = flags.pattern || restPos[0] || '';
-      if (!urlPattern) die('用法: edge-ctl mock add <tab> <urlPattern> [--status 200] [--body "..."] [--json-body "..."] [--block] [--method GET]');
+      if (!urlPattern) die('用法: edge-ctl mock add <tab> <urlPattern> [--pattern-type auto|glob|regex] [--action fulfill|fail|continue] [--status 200] [--body "..."] [--json-body "..."] [--request-headers "..."] [--override-url "..."] [--override-method POST] [--block] [--method GET]');
       const headers = flags.headers ? JSON.parse(flags.headers) : null;
+      const requestHeaders = flags['request-headers'] ? JSON.parse(flags['request-headers']) : null;
       const jsonVal = flags['json-body'] !== undefined ? JSON.parse(String(flags['json-body'])) : undefined;
       console.log(
         JSON.stringify(
           await mockAdd(tabId, {
             urlPattern,
+            patternType: flags['pattern-type'] || '',
             method: flags.method || '',
-            status: flags.status != null ? Number(flags.status) : 200,
+            action: flags['mock-action'] || flags.action || '',
+            status: flags.status != null ? Number(flags.status) : undefined,
             headers,
             ...(flags.body !== undefined ? { body: String(flags.body) } : {}),
             ...(jsonVal !== undefined ? { json: jsonVal } : {}),
             block: !!flags.block,
             errorReason: flags['error-reason'] || '',
+            ...(requestHeaders ? { requestHeaders } : {}),
+            overrideUrl: flags['override-url'] || '',
+            overrideMethod: flags['override-method'] || '',
           }),
           null,
           2,
@@ -1588,7 +1624,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.2.1) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.2.1-beta) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 

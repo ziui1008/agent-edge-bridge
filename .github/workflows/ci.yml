@@ -51,7 +51,7 @@ jobs:
           node -e "
             const fs = require('node:fs');
             const path = require('node:path');
-            const bad = /C:\\\\Users\\\\ziui1|E:\\\\Files|bterm\.mjs|ssh_run\.py|sjtus\.cn/i;
+            const bad = /[A-Z]:\\\\Users\\\\(?!(?:<you>|your|user|runneradmin|username)\\b)[a-z0-9._-]+|E:\\\\Files|bterm\\.mjs|ssh_run\\.py|sjtus\\.cn/i;
             const hits = [];
             function walk(dir) {
               for (const d of fs.readdirSync(dir, { withFileTypes: true })) {

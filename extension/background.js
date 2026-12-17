@@ -1,4 +1,4 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.2.1）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.2.1-beta）
 //
 // 两条通道：
 //   1) 轻量通道：chrome.scripting / chrome.tabs（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history，不弹黄条）
@@ -13,6 +13,7 @@ import {
   connect,
   send,
   getStatusSnapshot,
+  requestBridgeSummary,
   setWsUrlAndReconnect,
   setTokenAndReconnect,
 } from './src/ws-client.js';
@@ -23,7 +24,7 @@ import { ACTION_METHODS, handleActionRpc } from './src/actions.js';
 import { MEDIA_METHODS, registerMediaListeners, handleMediaRpc } from './src/media.js';
 import { LIGHT_NET_METHODS, handleLightNetRpc } from './src/network.js';
 
-export const VERSION = STATE_VERSION || '2.2.1';
+export const VERSION = STATE_VERSION || '2.2.1-beta';
 
 async function handle(msg) {
   const { method } = msg;
@@ -95,6 +96,7 @@ chrome.alarms.onAlarm.addListener((a) => {
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg && msg.type === 'status.get') {
     ensureConfigLoaded()
+      .then(() => (msg.syncBridge === false ? null : requestBridgeSummary(250)))
       .then(() => reply(getStatusSnapshot()))
       .catch(() => reply(getStatusSnapshot()));
     return true;

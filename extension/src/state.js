@@ -1,6 +1,6 @@
 // src/state.js — 扩展全局共享常量、状态 Map 与 LRU 清理工具（零 chrome.* 顶层调用）
 
-export const VERSION = '2.2.1';
+export const VERSION = '2.2.1-beta';
 export const DEFAULT_WS = 'ws://127.0.0.1:9223';
 export const RECONNECT_MIN_MS = 1000;
 export const RECONNECT_MAX_MS = 20000; // 严格低于 MV3 30s SW 休眠窗口
@@ -23,6 +23,7 @@ export const wsState = {
   lastConnectedAt: 0,
   lastPongAt: 0,
   lastTickAt: 0,
+  bridgeSummary: null,
 };
 
 export const attached = new Set();

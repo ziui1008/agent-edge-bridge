@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.1）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.1-beta）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -96,7 +96,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.1';
+const VERSION = '2.2.1-beta';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -273,7 +273,7 @@ const SERIALIZED_METHODS = new Set([
   'audio.capture', 'capture_page_audio', 'download.start', 'download.waitClick',
 ]);
 
-function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null }) {
+function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null, code = '' }) {
   rpcTrace.push({
     id: nextTraceId++,
     ts: Date.now(),
@@ -285,6 +285,7 @@ function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', age
     durationMs: Math.max(0, Math.round(durationMs)),
     ok: !!ok,
     ...(error ? { error: String(error).slice(0, 240) } : {}),
+    ...(code ? { code: String(code).slice(0, 64) } : {}),
   });
   while (rpcTrace.length > MAX_TRACE_ENTRIES) rpcTrace.shift();
 }
@@ -349,6 +350,23 @@ function pickPrimary() {
   }
   primary = alive[0];
   return primary;
+}
+
+function buildBridgeSummaryForEntry(entry) {
+  const activePrimary = pickPrimary();
+  const alive = getAliveEntries();
+  return {
+    version: VERSION,
+    authMode: AUTH_MODE,
+    isPrimary: !!activePrimary && activePrimary === entry,
+    browser: entry?.browser || 'unknown',
+    clientId: entry?.clientId || null,
+    extensionCount: alive.length,
+    activeLeases: tabLeases.size,
+    rpcCount,
+    memoryRssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
+    ts: Date.now(),
+  };
 }
 
 function findClientById(targetClientId) {
@@ -625,8 +643,8 @@ const ws = createWsServer({
 
       if (msg.type === 'hello') {
         const claimedClientId = msg.clientId ? String(msg.clientId).trim() : null;
-        if (entry.expectedClientIdHeader && claimedClientId && entry.expectedClientIdHeader !== claimedClientId) {
-          log(`SECURITY: rejected hello with mismatched x-bridge-client-id (${entry.expectedClientIdHeader} vs ${claimedClientId})`);
+        if (entry.expectedClientIdHeader && entry.expectedClientIdHeader !== claimedClientId) {
+          log(`SECURITY: rejected hello with mismatched x-bridge-client-id (${entry.expectedClientIdHeader} vs ${claimedClientId || '(missing)'})`);
           clearEntryPingTimer(entry);
           clients.delete(conn);
           if (primary && primary.conn === conn) primary = pickPrimary();
@@ -704,12 +722,17 @@ const ws = createWsServer({
           );
         }
         log('hello: ext', msg.version, `[${entry.browser}]`, msg.clientId ? `[${msg.clientId}]` : '', '|', String(msg.ua || '').slice(0, 50));
+        conn.send(JSON.stringify({ type: 'welcome', bridge: buildBridgeSummaryForEntry(entry) }));
         resolveConnectWaiters();
         return;
       }
 
       if (msg.type === 'ping') {
-        conn.send(JSON.stringify({ type: 'pong', t: Date.now() }));
+        conn.send(JSON.stringify({ type: 'pong', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }));
+        return;
+      }
+      if (msg.type === 'status.sync') {
+        conn.send(JSON.stringify({ type: 'status', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }));
         return;
       }
       if (msg.type === 'pong') return;
@@ -842,6 +865,28 @@ function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
     false,
     { 'x-bridge-api-version': 'v2', 'x-request-id': requestId },
   );
+}
+
+function inferRpcErrorStatusAndCode(err) {
+  const msg = String((err && err.message) || err || '');
+  let status = err instanceof HttpError ? err.status : 500;
+  let code = err?.code || '';
+  if (!(err instanceof HttpError)) {
+    if (/^INVALID_PATTERN\b/i.test(msg)) {
+      status = 400;
+      code = 'INVALID_PATTERN';
+    } else if (/^UNSUPPORTED_URL_SCHEME\b/i.test(msg)) {
+      status = 400;
+      code = 'UNSUPPORTED_URL_SCHEME';
+    } else if (/^NOT_VISIBLE\b/i.test(msg)) {
+      status = 400;
+      code = 'NOT_VISIBLE';
+    } else if (/^TAB_NOT_ACTIVE\b/i.test(msg)) {
+      status = 409;
+      code = 'TAB_NOT_ACTIVE';
+    }
+  }
+  return { status, code, message: msg };
 }
 
 class HttpError extends Error {
@@ -1586,7 +1631,8 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       }
       const tabId = Number(rawTabId);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
-      const lease = findLeaseEntry(tabId, effCid);
+      const releaseCid = resolveLeaseClientId(targetSpec) || effCid;
+      const lease = findLeaseEntry(tabId, releaseCid);
       if (lease) {
         if (!force && lease.agentId !== owner) {
           throw new HttpError(409, `Tab ${tabId} 归属 agent "${lease.agentId}"，无权以 "${owner || 'anonymous'}" 释放`);
@@ -2418,6 +2464,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         return json(res, 200, { ok: true, result }, false, v1Headers);
       } catch (rpcErr) {
         const resolvedTarget = resolveTargetClient({ clientId, browser });
+        const inferred = inferRpcErrorStatusAndCode(rpcErr);
         recordRpcTrace({
           method,
           tabId: traceTabId,
@@ -2426,7 +2473,8 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           agentId,
           durationMs: Date.now() - traceStart,
           ok: false,
-          error: (rpcErr && rpcErr.message) || String(rpcErr),
+          error: inferred.message,
+          code: inferred.code || (rpcErr instanceof HttpError ? `HTTP_${rpcErr.status}` : ''),
         });
         throw rpcErr;
       }
@@ -2454,21 +2502,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
     return isV2 ? v2Err(res, 404, requestId, 'not found', 'NOT_FOUND') : json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     if (res.headersSent || res.writableEnded || res.destroyed) return;
-    const msg = String((e && e.message) || e);
-    let code = e instanceof HttpError ? e.status : 500;
-    let errCode = e?.code || '';
-    if (!(e instanceof HttpError)) {
-      if (/^INVALID_PATTERN\b/i.test(msg)) {
-        code = 400;
-        errCode = 'INVALID_PATTERN';
-      } else if (/^UNSUPPORTED_URL_SCHEME\b/i.test(msg)) {
-        code = 400;
-        errCode = 'UNSUPPORTED_URL_SCHEME';
-      } else if (/^NOT_VISIBLE\b/i.test(msg)) {
-        code = 400;
-        errCode = 'NOT_VISIBLE';
-      }
-    }
+    const { status: code, code: errCode, message: msg } = inferRpcErrorStatusAndCode(e);
     if (isV2) {
       const wrapped = errCode && !e?.code ? new HttpError(code, msg, errCode) : e;
       return v2Err(res, code, requestId, wrapped);

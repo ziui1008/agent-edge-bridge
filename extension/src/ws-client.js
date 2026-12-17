@@ -16,6 +16,41 @@ import { log } from './utils.js';
 
 let rpcHandler = null;
 let configPromise = null;
+const summaryWaiters = new Set();
+
+function resolveSummaryWaiters(summary) {
+  if (!summaryWaiters.size) return;
+  for (const fn of [...summaryWaiters]) {
+    summaryWaiters.delete(fn);
+    try {
+      fn(summary);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function requestBridgeSummary(timeoutMs = 250) {
+  if (!wsState.socket || wsState.socket.readyState !== WebSocket.OPEN) {
+    return Promise.resolve(wsState.bridgeSummary || null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      summaryWaiters.delete(onSummary);
+      resolve(val || wsState.bridgeSummary || null);
+    };
+    const onSummary = (summary) => finish(summary);
+    const timer = setTimeout(() => finish(wsState.bridgeSummary || null), Math.max(50, Number(timeoutMs) || 250));
+    summaryWaiters.add(onSummary);
+    if (!send({ type: 'status.sync', t: Date.now() })) {
+      finish(wsState.bridgeSummary || null);
+    }
+  });
+}
 
 export function setRpcHandler(fn) {
   rpcHandler = typeof fn === 'function' ? fn : null;
@@ -123,6 +158,8 @@ export function forceReconnect(reason) {
   const prev = wsState.socket;
   wsState.socket = null;
   wsState.connecting = false;
+  wsState.bridgeSummary = null;
+  resolveSummaryWaiters(null);
   detachAndCloseSocket(prev);
   connect();
 }
@@ -159,7 +196,8 @@ export function connect() {
     log('connected to bridge at', wsState.wsUrl);
     let manifestVer = VERSION;
     try {
-      manifestVer = chrome.runtime.getManifest().version || VERSION;
+      const m = chrome.runtime.getManifest();
+      manifestVer = m.version_name || m.version || VERSION;
     } catch {
       /* ignore */
     }
@@ -209,6 +247,8 @@ export function connect() {
     if (wsState.socket !== sock) return;
     wsState.socket = null;
     wsState.connecting = false;
+    wsState.bridgeSummary = null;
+    resolveSummaryWaiters(null);
     clearTimers();
     scheduleReconnect();
   };
@@ -236,7 +276,13 @@ export function connect() {
       send({ type: 'pong', t: Date.now() }, sock);
       return;
     }
-    if (msg.type === 'pong' || msg.type === 'welcome') return;
+    if (msg.type === 'pong' || msg.type === 'welcome' || msg.type === 'status') {
+      if (msg.bridge && typeof msg.bridge === 'object') {
+        wsState.bridgeSummary = msg.bridge;
+        resolveSummaryWaiters(msg.bridge);
+      }
+      return;
+    }
     if (!msg.id) return;
     const originSock = sock;
     if (!rpcHandler) {
@@ -266,7 +312,8 @@ export function connect() {
 export function getStatusSnapshot() {
   let manifestVer = VERSION;
   try {
-    manifestVer = chrome.runtime.getManifest().version || VERSION;
+    const m = chrome.runtime.getManifest();
+    manifestVer = m.version_name || m.version || VERSION;
   } catch {
     /* ignore */
   }
@@ -280,6 +327,7 @@ export function getStatusSnapshot() {
     lastConnectedAt: wsState.lastConnectedAt,
     attachedTabs: [...attached],
     recentErrors: recentErrors.slice(-5).reverse(),
+    bridgeSummary: wsState.bridgeSummary || null,
   };
 }
 

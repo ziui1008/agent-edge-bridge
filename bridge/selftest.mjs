@@ -415,7 +415,7 @@ try {
   await sleep(150);
 
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.2.1', 'health 在线且版本为 2.2.1');
+  assert(h.extensionConnected === true && h.version === '2.2.1-beta', 'health 在线且版本为 2.2.1-beta');
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1138,7 +1138,7 @@ try {
     const makeMockChrome = () => ({
       runtime: {
         id: 'mock-ext-id',
-        getManifest: () => ({ version: '2.2.1' }),
+        getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }),
         onInstalled: { addListener: () => {} },
         onStartup: { addListener: () => {} },
         onMessage: { addListener: () => {} },
@@ -1254,7 +1254,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.2.1' &&
+        stateMod.VERSION === '2.2.1-beta' &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2539,7 +2539,7 @@ try {
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.2.1' &&
+        init.result?.serverInfo?.version === '2.2.1-beta' &&
           tools.length === 10 &&
           allStrict &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
@@ -2555,7 +2555,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.2.1 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.2.1-beta / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
       );
     } finally {
       try {
@@ -2687,7 +2687,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.2.1' &&
+        trAll.version === '2.2.1-beta' &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2976,7 +2976,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.2.1' &&
+        v2AuthedHJ.data?.version === '2.2.1-beta' &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -3123,7 +3123,8 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.2.1' &&
+        packRes.version === '2.2.1-beta' &&
+        packRes.manifestVersion === '2.2.1' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&
@@ -3502,7 +3503,7 @@ try {
       let exec15Handler = async () => [{ frameId: 0, result: null }];
 
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.1' }) },
+        runtime: { id: 'mock-ext-15', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
         storage: { local: { get: async () => ({}), set: async () => {} } },
         tabs: {
           query: async () => [...tab15Map.values()].map((t) => ({ ...t })),
@@ -4144,7 +4145,7 @@ try {
       ]);
       const update16Calls = [];
       globalThis.chrome = {
-        runtime: { id: 'mock-ext-16', getManifest: () => ({ version: '2.2.1' }) },
+        runtime: { id: 'mock-ext-16', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
         tabs: {
           query: async (q = {}) => {
             let list = [...tabs16.values()].map((t) => ({ ...t }));
@@ -4458,6 +4459,378 @@ try {
         evalExt16.sock.destroy();
         await sleep(50);
       }
+    }
+  }
+
+  console.log('\n[17] v2.2.1-beta 深度验收修复回归断言');
+  {
+    const tok17 = readFileSync(TEST_TOKEN_FILE, 'utf8').trim();
+    const authHdr17 = { authorization: `Bearer ${tok17}` };
+
+    // 17.1 WS welcome/status.sync 看板摘要 + 缺省 hello.clientId 拦截 + TAB_NOT_ACTIVE 409 & trace.code
+    if (mainBridge) {
+      const ws17 = await wsHandshake(WS_PORT, { origin: 'chrome-extension://ffffffffffffffffffffffffffffffff', rawOrigin: true });
+      const wsMsgs17 = [];
+      ws17.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const msg = JSON.parse(fr.payload.toString('utf8'));
+        wsMsgs17.push(msg);
+        if (msg.id && msg.method === 'press') {
+          ws17.sendJson({ id: msg.id, ok: false, error: 'TAB_NOT_ACTIVE: 目标标签页未激活' });
+        } else if (msg.id) {
+          ws17.sendJson({ id: msg.id, ok: true, result: { ok: true } });
+        }
+      });
+      ws17.sendJson({ type: 'hello', version: '2.2.1-beta', clientId: 'cid-beta-17', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(70);
+      ws17.sendJson({ type: 'status.sync', t: Date.now() });
+      await sleep(70);
+
+      const welcomeMsg = wsMsgs17.find((m) => m.type === 'welcome');
+      const statusMsg = wsMsgs17.find((m) => m.type === 'status');
+
+      // 17.1b 带 x-bridge-client-id 但 hello 省略 clientId 应被立即踢出
+      const badNoCid = await wsHandshake(WS_PORT, {
+        origin: 'chrome-extension://abababababababababababababababab',
+        rawOrigin: true,
+        extraHeaders: { 'X-Bridge-Client-Id': 'must-match-17' },
+      });
+      let badClosed = false;
+      badNoCid.sock.once('close', () => (badClosed = true));
+      badNoCid.sendJson({ type: 'hello', version: '2.2.1-beta', ua: 'Mozilla/5.0 Edg/159.0.0.0' });
+      await sleep(100);
+      try { badNoCid.sock.destroy(); } catch {}
+
+      // 17.1c TAB_NOT_ACTIVE 映射 HTTP 409 并写入 /trace code
+      const notActiveRes = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+        headers: { 'content-type': 'application/json', ...authHdr17 },
+        body: { method: 'press', params: { tabId: 1, key: 'Enter', autoFocus: false } },
+      });
+      const notActiveJson = JSON.parse(notActiveRes.text || '{}');
+      const trErrRes = await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=10', { headers: authHdr17 });
+      const trErrJson = JSON.parse(trErrRes.text || '{}');
+      const tracedNotActive = (trErrJson.items || []).some((it) => it.method === 'press' && it.code === 'TAB_NOT_ACTIVE');
+
+      assert(
+        welcomeMsg?.bridge?.version === '2.2.1-beta' &&
+          welcomeMsg?.bridge?.isPrimary === true &&
+          typeof welcomeMsg?.bridge?.rpcCount === 'number' &&
+          statusMsg?.bridge?.clientId === 'cid-beta-17' &&
+          badClosed === true &&
+          notActiveRes.status === 409 &&
+          notActiveJson.code === 'TAB_NOT_ACTIVE' &&
+          tracedNotActive === true,
+        'WS welcome/status.sync 看板摘要、缺省 clientId 交叉拦截、TAB_NOT_ACTIVE 409 与 trace.code 全部通过',
+        `welcome=${JSON.stringify(welcomeMsg?.bridge)} st=${notActiveRes.status}`,
+      );
+
+      // 17.2 client.mjs ensureReady 遇 authRequired 快速抛 UNAUTHORIZED + evaluate 断桥立即 reject
+      const clientUrl17 = new URL('./client.mjs', import.meta.url).href;
+      const clientProbe17 = `
+        import { ensureReady, evaluate, closeHttpPool } from ${JSON.stringify(clientUrl17)};
+        const t0 = Date.now();
+        let authErrCode = '', authErrMs = 0;
+        try {
+          await ensureReady({ autoStart: false, waitSec: 3, browser: 'edge' });
+        } catch (e) {
+          authErrCode = e?.code || '';
+          authErrMs = Date.now() - t0;
+        }
+        closeHttpPool();
+        console.log(JSON.stringify({ authErrCode, authErrMs }));
+      `;
+      const authSub17 = await new Promise((resolveSub, rejectSub) => {
+        const ch = spawn(process.execPath, ['--input-type=module', '-e', clientProbe17], {
+          cwd: HERE,
+          env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${HTTP_PORT}`, BRIDGE_TOKEN: 'wrong-token-17', BRIDGE_BROWSER: 'edge' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        ch.stdout.on('data', (d) => (stdout += d.toString()));
+        ch.stderr.on('data', (d) => (stderr += d.toString()));
+        const timer = setTimeout(() => { ch.kill('SIGKILL'); rejectSub(new Error('authSub17 超时')); }, 6000);
+        ch.on('exit', (status) => { clearTimeout(timer); resolveSub({ status, stdout, stderr }); });
+      });
+      const authOut17 = JSON.parse((authSub17.stdout || '{}').trim() || '{}');
+
+      const offlineEvalProbe = `
+        import { evaluate, closeHttpPool } from ${JSON.stringify(clientUrl17)};
+        let offlineThrew = false;
+        try {
+          await evaluate(1, '1+1', { retry: 0, timeoutMs: 1000 });
+        } catch (e) {
+          offlineThrew = /ECONNREFUSED|connect/i.test(String(e?.code || e?.message || e));
+        } finally {
+          closeHttpPool();
+        }
+        console.log(JSON.stringify({ offlineThrew }));
+      `;
+      const offSub17 = await new Promise((resolveSub, rejectSub) => {
+        const ch = spawn(process.execPath, ['--input-type=module', '-e', offlineEvalProbe], {
+          cwd: HERE,
+          env: { ...process.env, BRIDGE_HTTP: 'http://127.0.0.1:1', BRIDGE_TOKEN: tok17 },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        ch.stdout.on('data', (d) => (stdout += d.toString()));
+        const timer = setTimeout(() => { ch.kill('SIGKILL'); rejectSub(new Error('offSub17 超时')); }, 6000);
+        ch.on('exit', (status) => { clearTimeout(timer); resolveSub({ status, stdout }); });
+      });
+      const offOut17 = JSON.parse((offSub17.stdout || '{}').trim() || '{}');
+      assert(
+        authSub17.status === 0 &&
+          authOut17.authErrCode === 'UNAUTHORIZED' &&
+          authOut17.authErrMs < 1500 &&
+          offSub17.status === 0 &&
+          offOut17.offlineThrew === true,
+        'client.mjs ensureReady 遇 authRequired 快速抛 UNAUTHORIZED 且 evaluate 断桥直接 reject',
+        `auth=${JSON.stringify(authOut17)} off=${JSON.stringify(offOut17)}`,
+      );
+
+      ws17.sock.destroy();
+      await sleep(50);
+    }
+
+    // 17.3 MCP & CLI 新参数透传回归（renew / autoFocus / strict / richMode / overrideUrl / overrideMethod / patternType）
+    const captured17 = [];
+    const mockSrv17 = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.url?.startsWith('/health')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, version: '2.2.1-beta', extensionConnected: true }));
+          return;
+        }
+        if (req.url?.startsWith('/tabs')) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, tabs: [{ id: 55, active: true, title: 'T', url: 'https://t17.test/' }] }));
+          return;
+        }
+        if (req.url === '/rpc') {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          captured17.push(body);
+          let result = { ok: true };
+          if (body.method === 'dom.resolveRef') result = { ref: 'e1', selector: '#ed', x: 10, y: 10 };
+          else if (body.method === 'dom.locateText') result = { cx: 20, cy: 20, selector: '#btn', matched: 'Submit' };
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('{}');
+      });
+    });
+    await new Promise((r) => mockSrv17.listen(0, '127.0.0.1', r));
+    const mockPort17 = mockSrv17.address().port;
+    try {
+      // MCP 侧
+      const mcpChild17 = spawn(process.execPath, [join(HERE, 'mcp-server.mjs')], {
+        cwd: HERE,
+        env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${mockPort17}`, BRIDGE_TOKEN: 'mock-tok-17' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let mcpBuf17 = '';
+      const mcpLines17 = [];
+      mcpChild17.stdout.on('data', (d) => {
+        mcpBuf17 += d.toString('utf8');
+        let idx;
+        while ((idx = mcpBuf17.indexOf('\n')) !== -1) {
+          const ln = mcpBuf17.slice(0, idx).trim();
+          mcpBuf17 = mcpBuf17.slice(idx + 1);
+          if (ln) mcpLines17.push(JSON.parse(ln));
+        }
+      });
+      const sendMcp17 = (obj) => mcpChild17.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n');
+      sendMcp17({ id: 1, method: 'tools/list', params: {} });
+      sendMcp17({ id: 2, method: 'tools/call', params: { name: 'edge_tabs', arguments: { action: 'renew', tab: 55, ttlMs: 120000 } } });
+      sendMcp17({ id: 3, method: 'tools/call', params: { name: 'edge_act', arguments: { tab: 55, action: 'press', key: 'Enter', autoFocus: false } } });
+      sendMcp17({ id: 4, method: 'tools/call', params: { name: 'edge_act', arguments: { tab: 55, action: 'fill_ref', ref: 'e1', text: '<b>x</b>', richMode: 'html' } } });
+      sendMcp17({ id: 5, method: 'tools/call', params: { name: 'edge_net', arguments: { tab: 55, action: 'mock_add', urlPattern: '*api*', overrideUrl: 'https://b.test/', overrideMethod: 'POST' } } });
+      mcpChild17.stdin.end();
+      await new Promise((r) => mcpChild17.once('exit', r));
+
+      const toolsResp17 = mcpLines17.find((m) => m.id === 1)?.result?.tools || [];
+      const tTabs17 = toolsResp17.find((t) => t.name === 'edge_tabs');
+      const tAct17 = toolsResp17.find((t) => t.name === 'edge_act');
+      const tNet17 = toolsResp17.find((t) => t.name === 'edge_net');
+
+      const mcpRenew = captured17.find((c) => c.method === 'tab.renew');
+      const mcpPress = captured17.find((c) => c.method === 'press');
+      const mcpFillRef = captured17.find((c) => c.method === 'dom.fill');
+      const mcpMock = captured17.find((c) => c.method === 'mock.add');
+
+      // CLI 侧
+      captured17.length = 0;
+      const runCtl17 = (args) =>
+        new Promise((resolveCtl) => {
+          const ch = spawn(process.execPath, [join(HERE, 'ctl.mjs'), ...args], {
+            cwd: HERE,
+            env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${mockPort17}`, BRIDGE_TOKEN: 'mock-tok-17' },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          ch.on('exit', (code) => resolveCtl(code));
+        });
+      const c17a = await runCtl17(['mock', 'add', '55', '*api*', '--pattern-type', 'glob', '--override-url', 'https://b.test/', '--override-method', 'PUT']);
+      const c17b = await runCtl17(['press', '55', 'Enter', '--no-auto-focus']);
+      const c17c = await runCtl17(['fill', '55', '#ed', '<b>x</b>', '--rich-mode', 'html']);
+      const c17d = await runCtl17(['click-text', '55', 'Submit', '--strict']);
+
+      const cliMock = captured17.find((c) => c.method === 'mock.add');
+      const cliPress = captured17.find((c) => c.method === 'press');
+      const cliFill = captured17.find((c) => c.method === 'dom.fill');
+      const cliClick = captured17.find((c) => c.method === 'click');
+
+      assert(
+        tTabs17?.inputSchema?.properties?.action?.enum?.includes('renew') &&
+          tAct17?.inputSchema?.properties?.autoFocus?.type === 'boolean' &&
+          tNet17?.inputSchema?.properties?.overrideUrl?.type === 'string' &&
+          tNet17?.inputSchema?.properties?.overrideMethod?.type === 'string' &&
+          mcpRenew?.params?.ttlMs === 120000 &&
+          mcpPress?.params?.autoFocus === false &&
+          mcpFillRef?.params?.richMode === 'html' &&
+          mcpMock?.params?.overrideUrl === 'https://b.test/' &&
+          mcpMock?.params?.overrideMethod === 'POST' &&
+          mcpMock?.params?.status === undefined &&
+          c17a === 0 && c17b === 0 && c17c === 0 && c17d === 0 &&
+          cliMock?.params?.status === undefined &&
+          cliMock?.params?.patternType === 'glob' &&
+          cliMock?.params?.overrideUrl === 'https://b.test/' &&
+          cliMock?.params?.overrideMethod === 'PUT' &&
+          cliPress?.params?.autoFocus === false &&
+          cliFill?.params?.richMode === 'html' &&
+          cliClick?.params?.strict === true,
+        'MCP 与 CLI 新参数透传回归（renew/autoFocus/strict/richMode/overrideUrl/overrideMethod/patternType）全部通过',
+      );
+    } finally {
+      mockSrv17.close();
+    }
+
+    // 17.4 cdp.js Fetch.continueRequest 未设 requestHeaders 时不传 headers（保留浏览器默认 Cookie 等头）
+    {
+      const prevChrome17 = globalThis.chrome;
+      const sent17 = [];
+      let evtListener17 = null;
+      globalThis.chrome = {
+        runtime: { id: 'mock-ext-17', getManifest: () => ({ version: '2.2.1', version_name: '2.2.1-beta' }) },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          sendCommand: async (_src, m, p) => {
+            sent17.push({ m, p });
+            return {};
+          },
+          onEvent: { addListener: (fn) => (evtListener17 = fn) },
+          onDetach: { addListener: () => {} },
+        },
+      };
+      try {
+        const cdpMod17 = await import(new URL(`../extension/src/cdp.js?t17=${Date.now()}`, import.meta.url).href);
+        cdpMod17.registerDebuggerListeners();
+        await cdpMod17.handleCdpRpc('mock.add', { tabId: 701, urlPattern: '*only-url*', overrideUrl: 'https://rewritten.test/' });
+        await cdpMod17.handleCdpRpc('mock.add', { tabId: 701, urlPattern: '*with-hdr*', requestHeaders: { 'X-Added': 'ok' } });
+        sent17.length = 0;
+        evtListener17({ tabId: 701 }, 'Fetch.requestPaused', {
+          requestId: 'r1',
+          request: { url: 'https://site.test/only-url', method: 'GET', headers: { Accept: '*/*' } },
+        });
+        evtListener17({ tabId: 701 }, 'Fetch.requestPaused', {
+          requestId: 'r2',
+          request: { url: 'https://site.test/with-hdr', method: 'GET', headers: { Accept: '*/*' } },
+        });
+        await sleep(30);
+        const cont1 = sent17.find((x) => x.m === 'Fetch.continueRequest' && x.p?.requestId === 'r1')?.p;
+        const cont2 = sent17.find((x) => x.m === 'Fetch.continueRequest' && x.p?.requestId === 'r2')?.p;
+        assert(
+          cont1 && !('headers' in cont1) && cont1.url === 'https://rewritten.test/' &&
+            cont2 && Array.isArray(cont2.headers) && cont2.headers.some((h) => h.name === 'X-Added' && h.value === 'ok'),
+          'cdp.js Fetch.continueRequest 仅在显式提供 requestHeaders 时覆盖 headers',
+        );
+      } finally {
+        globalThis.chrome = prevChrome17;
+      }
+    }
+
+    // 17.5 popup.js 看板脱敏 /health 回退 WS bridgeSummary 渲染 + 已存 token 附带 Bearer 头
+    {
+      const vmMod = await import('node:vm');
+      const popupSrc = readFileSync(join(HERE, '..', 'extension', 'popup.js'), 'utf8');
+      const makeEl = () => ({ textContent: '', className: '', value: '', placeholder: '', hidden: false, addEventListener: () => {}, appendChild: () => {} });
+      const domMap = new Map();
+      const getEl = (id) => {
+        if (!domMap.has(id)) domMap.set(id, makeEl());
+        return domMap.get(id);
+      };
+      const fetchCalls = [];
+      let storedTok = '';
+      const ctx = {
+        console,
+        URL,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        window: { addEventListener: () => {} },
+        document: {
+          getElementById: getEl,
+          createElement: () => makeEl(),
+        },
+        fetch: async (url, init = {}) => {
+          fetchCalls.push({ url, headers: init.headers || null });
+          return {
+            ok: true,
+            json: async () => ({ ok: true, name: 'agent-edge-bridge', version: '2.2.1-beta', authMode: 'dual', authRequired: true, extensionConnected: true }),
+          };
+        },
+        chrome: {
+          storage: { local: { get: async () => ({ bridgeToken: storedTok }) } },
+          runtime: {
+            sendMessage: async () => ({
+              version: '2.2.1-beta',
+              clientId: 'bfjpeoj4',
+              wsUrl: 'ws://127.0.0.1:9223',
+              hasToken: !!storedTok,
+              connected: true,
+              lastError: '',
+              attachedTabs: [],
+              recentErrors: [],
+              bridgeSummary: {
+                version: '2.2.1-beta',
+                authMode: 'dual',
+                isPrimary: true,
+                browser: 'edge',
+                clientId: 'bfjpeoj4',
+                extensionCount: 2,
+                activeLeases: 3,
+                rpcCount: 42,
+                memoryRssMB: 28.4,
+              },
+            }),
+          },
+        },
+      };
+      vmMod.runInNewContext(popupSrc, ctx);
+      await sleep(60);
+      const badge1 = getEl('roleBadge').textContent;
+      const info1 = getEl('bridgeInfo').textContent;
+      const leases1 = getEl('leases').textContent;
+
+      // 再验证存储 token 时附带 Authorization: Bearer 头
+      storedTok = 'paired-secret-17';
+      await ctx.refresh();
+      const secondHdr = fetchCalls[1]?.headers?.Authorization || '';
+      assert(
+        badge1 === 'Primary' &&
+          info1.includes('v2.2.1-beta') &&
+          info1.includes('28.4 MB') &&
+          info1.includes('RPC 42') &&
+          leases1 === '3 租约 / 2 端' &&
+          secondHdr === 'Bearer paired-secret-17',
+        'popup.js 在脱敏 /health 下通过 WS bridgeSummary 精准渲染 Primary/MB/RPC/租约，且已配对 token 附带 Bearer 头',
+        `badge=${badge1} info=${info1} leases=${leases1} hdr=${secondHdr}`,
+      );
     }
   }
 

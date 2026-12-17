@@ -3,6 +3,7 @@
 //   node mcp-selftest.mjs
 
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -65,14 +66,17 @@ function notify(method, params = {}) {
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
 }
 
+let tempServer = null;
+let tempTabId = null;
+
 try {
   console.log('\n[MCP Stdio E2E]');
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
   assert(
     init.result?.serverInfo?.name === 'edge-bridge' &&
-      init.result?.serverInfo?.version === '2.2.1' &&
+      init.result?.serverInfo?.version === '2.2.1-beta' &&
       /^2\./.test(init.result?.serverInfo?.version || ''),
-    'initialize 返回 edge-bridge v2.2.1',
+    'initialize 返回 edge-bridge v2.2.1-beta',
     init.result?.serverInfo?.version || '',
   );
   notify('notifications/initialized', {});
@@ -146,7 +150,25 @@ try {
     (activeTab && /^https?:\/\//i.test(activeTab.url || '') && !activeTab.discarded ? activeTab : null) ||
     tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded && !t.frozen) ||
     tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded);
-  const targetTab = targetTabObj ? targetTabObj.id : 'active';
+  let targetTab = targetTabObj ? targetTabObj.id : 'active';
+  if (!targetTabObj) {
+    tempServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><body><button id="ok">OK</button><input id="inp" placeholder="test"><a href="#a">Link</a></body></html>');
+    });
+    await new Promise((resolve) => tempServer.listen(0, '127.0.0.1', resolve));
+    const port = tempServer.address().port;
+    const openRes = await request('tools/call', {
+      name: 'edge_tabs',
+      arguments: { action: 'open', url: `http://127.0.0.1:${port}/`, background: true },
+    });
+    const opened = JSON.parse(openRes.result?.content?.[0]?.text || '{}');
+    if (opened && opened.id) {
+      tempTabId = opened.id;
+      targetTab = tempTabId;
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  }
 
   const snapRes = await request(
     'tools/call',
@@ -155,7 +177,7 @@ try {
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
   if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.2.1）`);
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.2.1-beta）`);
   } else {
     let snap = {};
     try {
@@ -271,6 +293,11 @@ try {
   }
   assert(!claimRes.result?.isError && claim.claimed && leases.count >= 1 && !relRes.result?.isError && rel.count >= 1, 'edge_tabs claim/leases/release 闭环正常', claimRes.result?.isError ? claimText : '');
 
+  if (tempTabId != null) {
+    await request('tools/call', { name: 'edge_tabs', arguments: { action: 'close', tab: tempTabId } }).catch(() => {});
+    tempTabId = null;
+  }
+
   child.stdin.end();
   const exitCode = await new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error('MCP server 退出超时')), 3000);
@@ -281,6 +308,13 @@ try {
   });
   assert(exitCode === 0, 'stdin 关闭后优雅退出 code=0');
 } finally {
+  if (tempServer) {
+    try {
+      tempServer.close();
+    } catch {
+      /* ignore */
+    }
+  }
   try {
     child.kill('SIGKILL');
   } catch {

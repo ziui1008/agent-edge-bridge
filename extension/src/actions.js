@@ -2125,7 +2125,9 @@ export async function handleActionRpc(method, params) {
           set.add(dialogListener);
         });
 
-        const racers = [runRawCdp(cdpState, focusAbort), dialogPromise];
+        const rawPromise = runRawCdp(cdpState, focusAbort);
+        rawPromise.catch(() => {});
+        const racers = [rawPromise, dialogPromise];
         if (boundMs != null) {
           racers.push(
             new Promise((_, reject) => {
