@@ -74,9 +74,8 @@ try {
   const init = await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } });
   assert(
     init.result?.serverInfo?.name === 'edge-bridge' &&
-      init.result?.serverInfo?.version === '2.2.2' &&
-      /^2\./.test(init.result?.serverInfo?.version || ''),
-    'initialize 返回 edge-bridge v2.2.2',
+      /^2\.\d+\.\d+/.test(init.result?.serverInfo?.version || ''),
+    `initialize 返回 edge-bridge v${init.result?.serverInfo?.version || '?'}`,
     init.result?.serverInfo?.version || '',
   );
   notify('notifications/initialized', {});
@@ -105,8 +104,22 @@ try {
   const edgeNetTool = tools.find((t) => t.name === 'edge_net');
   const edgeDlTool = tools.find((t) => t.name === 'edge_download');
   const allStrictSchema = tools.every((t) => t.inputSchema?.additionalProperties === false);
+  const allAnnotationsBool = tools.every(
+    (t) =>
+      t.annotations &&
+      typeof t.annotations.readOnlyHint === 'boolean' &&
+      typeof t.annotations.destructiveHint === 'boolean' &&
+      typeof t.annotations.idempotentHint === 'boolean' &&
+      typeof t.annotations.openWorldHint === 'boolean',
+  );
   assert(
     allStrictSchema &&
+      allAnnotationsBool &&
+      edgeReadTool?.annotations?.readOnlyHint === true &&
+      edgeReadTool?.annotations?.destructiveHint === false &&
+      edgeReadTool?.inputSchema?.properties?.body === undefined &&
+      edgeShotTool?.annotations?.readOnlyHint === false &&
+      edgeShotTool?.annotations?.openWorldHint === false &&
       edgeTabsTool?.inputSchema?.properties?.action?.enum?.includes('trace') &&
       edgeReadTool?.inputSchema?.properties?.includeFrames?.type === 'boolean' &&
       edgeReadTool?.inputSchema?.properties?.wake?.type === 'boolean' &&
@@ -119,7 +132,16 @@ try {
       edgeNetTool?.inputSchema?.properties?.action?.enum?.includes('light_net_start') &&
       edgeNetTool?.inputSchema?.properties?.action?.enum?.includes('mock_add') &&
       edgeDlTool?.inputSchema?.properties?.action?.enum?.includes('wait_click'),
-    'tools schema 严格 additionalProperties:false 且包含 v1.8/v2.0 (light_net/mock/download/trace) 参数',
+    'tools schema 严格 additionalProperties:false、10/10 完整显式布尔 annotations 且包含 v1.8/v2.0 参数',
+  );
+
+  const readPostBlock = await request('tools/call', {
+    name: 'edge_read',
+    arguments: { mode: 'fetch', url: 'https://example.test/mutate', method: 'POST' },
+  });
+  assert(
+    readPostBlock?.result?.isError === true && String(readPostBlock?.result?.content?.[0]?.text || '').includes('BAD_REQUEST'),
+    'edge_read(mode="fetch") 拦截 POST 写请求，严格兑现 readOnlyHint: true',
   );
 
   await request('tools/call', { name: 'edge_tabs', arguments: { action: 'detach_all' } });

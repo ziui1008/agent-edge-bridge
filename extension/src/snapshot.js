@@ -1,7 +1,7 @@
 // src/snapshot.js — Snapshot 3.0（增量 diff / 语义 locator / 嵌套 Shadow DOM / 虚拟滚动 / ARIA）与轻量 DOM 读取/等待（零 chrome.* 顶层调用）
 
 import { snapshotRefs, snapshotCache, setSnapshotRefs, setSnapshotCache } from './state.js';
-import { execLight, execLightFrame, execLightFrames, sleep } from './utils.js';
+import { execLight, execLightFrame, execLightFrames, sleep, parseBoundedInt } from './utils.js';
 import { ensureTabAwake } from './tabs.js';
 
 export const SNAPSHOT_METHODS = new Set([
@@ -262,7 +262,12 @@ export function pageReadFunc(selector, maxChars) {
     scroll: { x: Math.round(window.scrollX), y: Math.round(window.scrollY) },
   };
   if (selector) {
-    const el = document.querySelector(selector);
+    let el = null;
+    try {
+      el = document.querySelector(selector);
+    } catch (err) {
+      return { ...base, found: false, invalidSelector: true, error: String((err && err.message) || err || 'invalid selector') };
+    }
     if (!el) return { ...base, found: false };
     const r = el.getBoundingClientRect();
     const attrs = {};
@@ -368,7 +373,10 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
         (el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].textContent : '') ||
         '';
     } else {
-      if (el.childElementCount === 0) {
+      const cec = el.childElementCount;
+      if (cec === 0) {
+        raw = el.textContent || '';
+      } else if (cec === 1 && el.firstElementChild && el.firstElementChild.childElementCount === 0 && !SKIP_SUBTREE[el.firstElementChild.tagName]) {
         raw = el.textContent || '';
       } else if (el.querySelector && el.querySelector('style,script,noscript')) {
         raw = collectTextWithoutHiddenTags(el);
@@ -681,6 +689,8 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
   const INLINE_SCROLL_SKIP = {
     HTML: 1, BODY: 1, SPAN: 1, A: 1, P: 1, B: 1, I: 1, EM: 1, STRONG: 1, SMALL: 1,
     IMG: 1, BR: 1, HR: 1, LABEL: 1, INPUT: 1, BUTTON: 1, CODE: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+    TD: 1, TH: 1, TR: 1, THEAD: 1, TBODY: 1, TFOOT: 1, CAPTION: 1, COLGROUP: 1, COL: 1,
+    FIGCAPTION: 1, LEGEND: 1, SUMMARY: 1, SVG: 1, PATH: 1, G: 1, USE: 1, CIRCLE: 1, RECT: 1, LINE: 1, POLYGON: 1,
   };
   const MAX_WALK_NODES = 15000;
   const WALK_BUDGET_MS = 220;
@@ -694,7 +704,7 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     const sh = Number(node.scrollHeight || 0);
     const ch = Number(node.clientHeight || 0);
     const roleAttr = String((node.getAttribute && node.getAttribute('role')) || '').toLowerCase();
-    const cls = String(node.className || '');
+    const cls = typeof node.className === 'string' ? node.className : '';
     const isVirtualized =
       roleAttr === 'grid' ||
       roleAttr === 'listbox' ||
@@ -755,9 +765,12 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
           if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) continue;
         }
 
+        const role = getImplicitRole(el);
+        if (hasLocator && locator.role != null && locator.role !== '') {
+          if (String(role || '').toLowerCase() !== String(locator.role).trim().toLowerCase()) continue;
+        }
         const rawText = fastText(el);
         const placeholder = (el.getAttribute && el.getAttribute('placeholder')) || '';
-        const role = getImplicitRole(el);
         const assocLabel = getAssociatedLabel(el, root);
         const accName = getAccessibleName(el, root, rawText, assocLabel);
 
@@ -1012,7 +1025,9 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
         (el.selectedOptions && el.selectedOptions[0] ? el.selectedOptions[0].textContent : '') ||
         '';
     } else {
-      if (el.childElementCount === 0) raw = el.textContent || '';
+      const cec = el.childElementCount;
+      if (cec === 0) raw = el.textContent || '';
+      else if (cec === 1 && el.firstElementChild && el.firstElementChild.childElementCount === 0 && !SKIP_SUBTREE[el.firstElementChild.tagName]) raw = el.textContent || '';
       else if (el.querySelector && el.querySelector('style,script,noscript')) raw = collectTextWithoutHiddenTags(el);
       else raw = el.textContent || '';
       if (!raw || !raw.trim()) raw = el.getAttribute('aria-label') || el.getAttribute('title') || '';
@@ -1304,9 +1319,12 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
           const st = window.getComputedStyle(el);
           if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) continue;
         }
+        const role = getImplicitRole(el);
+        if (hasLocator && locator.role != null && locator.role !== '') {
+          if (String(role || '').toLowerCase() !== String(locator.role).trim().toLowerCase()) continue;
+        }
         const rawText = fastText(el);
         const placeholder = (el.getAttribute && el.getAttribute('placeholder')) || '';
-        const role = getImplicitRole(el);
         const assocLabel = getAssociatedLabel(el, root);
         const accName = (assocLabel || rawText || '').slice(0, 80);
 
@@ -1966,6 +1984,14 @@ export function pageLocateFunc(target, mode, clear, locator) {
       el.dispatchEvent(new EvCtor('input', { bubbles: true }));
     }
   }
+  let isDisabled = el.disabled === true;
+  if (!isDisabled && typeof el.matches === 'function') {
+    try {
+      isDisabled = el.matches(':disabled');
+    } catch {
+      /* ignore */
+    }
+  }
   return {
     cx: Math.round(left + r.width / 2),
     cy: Math.round(top + r.height / 2),
@@ -1973,6 +1999,7 @@ export function pageLocateFunc(target, mode, clear, locator) {
     h: Math.round(r.height),
     inFrame,
     inShadow,
+    ...(isDisabled ? { disabled: true } : {}),
     selector: uniqueSelector(el, root),
     ...(shadowPath && shadowPath.length ? { shadowPath } : {}),
     ...(window !== window.top ? { frameUrl: location.href } : {}),
@@ -2453,7 +2480,7 @@ export async function pageWaitFunc(opts) {
           /* ignore */
         }
       }
-      if (pollTimer) clearInterval(pollTimer);
+      if (pollTimer) clearTimeout(pollTimer);
       if (endTimer) clearTimeout(endTimer);
       const ok = !!hit;
       resolve(
@@ -2492,7 +2519,18 @@ export async function pageWaitFunc(opts) {
         characterData: watchText,
       });
     }
-    pollTimer = setInterval(tick, 140);
+    let pollStep = 0;
+    const schedulePoll = () => {
+      if (done) return;
+      const delay = pollStep < 3 ? 30 : pollStep < 8 ? 60 : 120;
+      pollStep++;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        tick();
+        if (!done) schedulePoll();
+      }, delay);
+    };
+    schedulePoll();
     endTimer = setTimeout(() => finish(null), timeoutMs);
   });
 }
@@ -2864,28 +2902,37 @@ export function pageEnsureScrollFunc(x, y) {
 }
 
 export async function pageFetchFunc(url, method, headers, body, maxChars) {
-  const init = {
-    method: method || 'GET',
-    credentials: 'include',
-  };
-  if (headers && typeof headers === 'object' && Object.keys(headers).length) {
-    init.headers = headers;
+  try {
+    const safeMax = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0 ? Math.trunc(Number(maxChars)) : 8000;
+    const init = {
+      method: method || 'GET',
+      credentials: 'include',
+    };
+    if (headers && typeof headers === 'object' && Object.keys(headers).length) {
+      init.headers = headers;
+    }
+    if (body != null && init.method !== 'GET' && init.method !== 'HEAD') {
+      init.body = typeof body === 'string' ? body : JSON.stringify(body);
+    }
+    const resp = await fetch(url, init);
+    const text = await resp.text();
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      statusText: resp.statusText,
+      url: resp.url,
+      contentType: resp.headers.get('content-type') || '',
+      length: text.length,
+      truncated: text.length > safeMax,
+      body: text.slice(0, safeMax),
+    };
+  } catch (err) {
+    return {
+      __execError: true,
+      name: String((err && err.name) || 'Error'),
+      message: String((err && err.message) || err || 'fetch failed'),
+    };
   }
-  if (body != null && init.method !== 'GET' && init.method !== 'HEAD') {
-    init.body = typeof body === 'string' ? body : JSON.stringify(body);
-  }
-  const resp = await fetch(url, init);
-  const text = await resp.text();
-  return {
-    ok: resp.ok,
-    status: resp.status,
-    statusText: resp.statusText,
-    url: resp.url,
-    contentType: resp.headers.get('content-type') || '',
-    length: text.length,
-    truncated: text.length > maxChars,
-    body: text.slice(0, maxChars),
-  };
 }
 
 export function pageStorageGetFunc(area, key, includeValues, maxKeys) {
@@ -2914,13 +2961,21 @@ export function pageStorageGetFunc(area, key, includeValues, maxKeys) {
 }
 
 export function pageStorageSetFunc(area, key, value) {
-  const store = area === 'session' ? window.sessionStorage : window.localStorage;
-  if (value === null) {
-    store.removeItem(String(key));
-    return { area: area === 'session' ? 'session' : 'local', key: String(key), removed: true };
+  try {
+    const store = area === 'session' ? window.sessionStorage : window.localStorage;
+    if (value === null) {
+      store.removeItem(String(key));
+      return { area: area === 'session' ? 'session' : 'local', key: String(key), removed: true };
+    }
+    store.setItem(String(key), String(value));
+    return { area: area === 'session' ? 'session' : 'local', key: String(key), length: String(value).length };
+  } catch (err) {
+    return {
+      __execError: true,
+      name: String((err && err.name) || 'Error'),
+      message: String((err && err.message) || err || 'storage.set failed'),
+    };
   }
-  store.setItem(String(key), String(value));
-  return { area: area === 'session' ? 'session' : 'local', key: String(key), length: String(value).length };
 }
 
 /* --------------------------------------------------------------- RPC 处理器 */
@@ -2931,7 +2986,14 @@ export async function handleSnapshotRpc(method, params) {
   switch (method) {
     case 'dom.read': {
       const selector = params.selector || null;
-      const maxChars = Math.max(100, Math.min(200000, Number(params.maxChars || 4000)));
+      const maxChars = parseBoundedInt(params.maxChars, {
+        defaultVal: 4000,
+        min: 100,
+        max: 200000,
+        zeroAsDefault: true,
+        strict: true,
+        name: 'maxChars',
+      });
       const includeFrames = params.includeFrames !== false;
       if (!includeFrames) {
         return await execLight(params.tabId, pageReadFunc, [selector, maxChars]);
@@ -3024,7 +3086,14 @@ export async function handleSnapshotRpc(method, params) {
     }
 
     case 'dom.snapshot': {
-      const maxItems = Math.max(1, Math.min(500, Number(params.max || 80)));
+      const maxItems = parseBoundedInt(params.max, {
+        defaultVal: 80,
+        min: 1,
+        max: 500,
+        zeroAsDefault: true,
+        strict: true,
+        name: 'max',
+      });
       const viewportOnly = !!params.viewportOnly;
       const filterText = params.filter || '';
       const drawMarks = !!params.drawMarks;
@@ -3323,48 +3392,141 @@ export async function handleSnapshotRpc(method, params) {
       return match;
     }
 
-    case 'dom.wait':
-      return await execLight(
-        params.tabId,
-        pageWaitFunc,
-        [
-          {
-            selector: params.selector || null,
-            shadowPath: params.shadowPath || null,
-            locator: params.locator || null,
-            hidden: !!params.hidden,
-            text: params.text || null,
-            url: params.url || null,
-            anyOf: Array.isArray(params.anyOf) ? params.anyOf.slice(0, 10) : null,
-            timeoutMs: Number(params.timeoutMs || 15000),
-          },
-        ],
-        'ISOLATED',
-      );
+    case 'dom.wait': {
+      const totalTimeoutMs = parseBoundedInt(params.timeoutMs, {
+        defaultVal: 15000,
+        min: 100,
+        max: 120000,
+        strict: true,
+        name: 'timeoutMs',
+      });
+      const startTs = Date.now();
+      const deadline = startTs + totalTimeoutMs;
+      const baseSpec = {
+        selector: params.selector || null,
+        shadowPath: params.shadowPath || null,
+        locator: params.locator || null,
+        hidden: !!params.hidden,
+        text: params.text || null,
+        url: params.url || null,
+        anyOf: Array.isArray(params.anyOf) ? params.anyOf.slice(0, 10) : null,
+      };
+      const isTransientNavErr = (err) => {
+        const m = String((err && err.message) || err || '');
+        return /Frame with ID \d+ was removed|Cannot access contents|Receiving end does not exist|tab was navigated|back\/forward cache|Execution context was destroyed|The frame was removed|__dom_wait_slice_timeout__/i.test(
+          m,
+        );
+      };
+      const anyOfDefault = baseSpec.anyOf && baseSpec.anyOf.length ? { value: false, matchedIndex: -1 } : { value: false };
+      let totalTries = 0;
+      let lastRes = null;
+      for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          return {
+            ...anyOfDefault,
+            ...(lastRes && typeof lastRes === 'object' ? lastRes : {}),
+            ok: false,
+            timedOut: true,
+            ms: Date.now() - startTs,
+            ...(totalTries ? { tries: totalTries } : {}),
+          };
+        }
+        // 分片执行避免导航/重载切帧瞬间 executeScript 永久挂起
+        const sliceMs = Math.min(remaining, 800);
+        try {
+          let guardTimer = null;
+          const res = await Promise.race([
+            execLight(params.tabId, pageWaitFunc, [{ ...baseSpec, timeoutMs: sliceMs }], 'ISOLATED'),
+            new Promise((_, reject) => {
+              guardTimer = setTimeout(() => reject(new Error('__dom_wait_slice_timeout__')), sliceMs + 600);
+            }),
+          ]).finally(() => {
+            if (guardTimer) clearTimeout(guardTimer);
+          });
+          if (res && typeof res === 'object') {
+            totalTries += Number(res.tries || 1);
+            lastRes = res;
+            if (res.ok === true) {
+              return { ...res, ms: Date.now() - startTs, tries: totalTries };
+            }
+            if (Date.now() >= deadline) {
+              return { ...anyOfDefault, ...res, ok: false, ms: Date.now() - startTs, tries: totalTries };
+            }
+            await sleep(Math.min(80, Math.max(10, deadline - Date.now())));
+            continue;
+          }
+          // 导航切帧瞬间 executeScript 可能返回 null，预算内短暂等待重试
+          if (Date.now() >= deadline) {
+            return { ...anyOfDefault, ok: false, timedOut: true, ms: Date.now() - startTs };
+          }
+          await sleep(100);
+        } catch (err) {
+          if (err && String(err.message) === '__dom_wait_slice_timeout__') {
+            if (Date.now() >= deadline) {
+              return {
+                ...anyOfDefault,
+                ...(lastRes && typeof lastRes === 'object' ? lastRes : {}),
+                ok: false,
+                timedOut: true,
+                ms: Date.now() - startTs,
+                ...(totalTries ? { tries: totalTries } : {}),
+              };
+            }
+            await sleep(100);
+            continue;
+          }
+          if (!isTransientNavErr(err) || Date.now() >= deadline) throw err;
+          await sleep(100);
+        }
+      }
+    }
 
-    case 'page.fetch':
-      return await execLight(
+    case 'page.fetch': {
+      const maxChars = parseBoundedInt(params.maxChars, {
+        defaultVal: 8000,
+        min: 1,
+        max: 16_000_000,
+        nonPositiveAsDefault: true,
+        strict: true,
+        name: 'maxChars',
+      });
+      const r = await execLight(
         params.tabId,
         pageFetchFunc,
-        [params.url, params.method || 'GET', params.headers || null, params.body ?? null, params.maxChars || 8000],
+        [params.url, params.method || 'GET', params.headers || null, params.body ?? null, maxChars],
         'MAIN',
       );
+      if (!r) throw new Error('page.fetch 执行失败（网络请求被拦截或页面拒绝执行）');
+      if (r.__execError) throw new Error(`page.fetch failed (${r.name || 'Error'}): ${r.message || 'unknown error'}`);
+      return r;
+    }
 
     case 'storage.get':
       return await execLight(
         params.tabId,
         pageStorageGetFunc,
-        [params.area || 'local', params.key ?? null, !!params.includeValues, params.maxKeys || 100],
+        [params.area || 'local', params.key ?? null, !!params.includeValues, parseBoundedInt(params.maxKeys, { defaultVal: 100, min: 0, max: 1000, zeroAsDefault: true, name: 'maxKeys' })],
         'MAIN',
       );
 
-    case 'storage.set':
-      return await execLight(
+    case 'storage.set': {
+      const r = await execLight(
         params.tabId,
         pageStorageSetFunc,
         [params.area || 'local', params.key, params.value ?? null],
         'MAIN',
       );
+      if (!r) throw new Error('QUOTA_EXCEEDED: storage.set 执行失败（可能超出存储配额或受限页面）');
+      if (r.__execError) {
+        const full = `${r.name || ''} ${r.message || ''}`;
+        if (/quota|exceed/i.test(full)) {
+          throw new Error(`QUOTA_EXCEEDED: ${r.message || r.name || 'storage quota exceeded'}`);
+        }
+        throw new Error(`storage.set failed (${r.name || 'Error'}): ${r.message || 'unknown error'}`);
+      }
+      return r;
+    }
 
     default:
       throw new Error(`unknown method: ${method}`);

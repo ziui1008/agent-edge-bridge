@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.2 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, TOFU extension allowlist, tiered wakeup, Set-of-Mark screenshots/PDF, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.2-alpha — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, TOFU extension allowlist, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.2）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.2-alpha）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。
@@ -21,7 +21,7 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 - 遇到翻页列表、后台导出、批量查数时，**不要反复翻页点 UI**：
   1. `edge_net(tab=T, action="light_net_start")`（零黄条，自动跳过静态资源与 SSE）；
   2. 在页面点一次目标操作或翻一页，调 `edge_net(tab=T, action="light_net_list")` 看清真实 API URL、方法、Header 与响应结构；
-  3. 直接用 `edge_read(tab=T, mode="fetch", url=..., method="POST", headers=..., body=...)` 携带浏览器真实 Cookie / 登录态批量取数，全程零黄条。
+  3. 只读查询直接用 `edge_read(tab=T, mode="fetch", url=..., method="GET", headers=...)`（严格只读无 body，符合 `readOnlyHint: true`），需要 `POST`/`PUT`/`DELETE` 写请求时用 `edge_rpc(method="page.fetch", tab=T, params={ url, method: "POST", headers, body })` 携带浏览器真实 Cookie / 登录态批量交互，全程零黄条。
 
 ### ② Snapshot 3.0 极速省 Token 循环：`snapshot` → `steps[]` 批处理 → `diff: true`
 - **首轮定位**：优先 `edge_read(tab=T, mode="snapshot", viewportOnly=true)`（可用 `rootSelector`、`filter` 或 `locator` 缩窄范围），默认已穿透同源/跨域 `iframe` 与 12 层嵌套 Open Shadow DOM。

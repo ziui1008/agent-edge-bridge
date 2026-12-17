@@ -414,8 +414,9 @@ try {
   c1.sendJson({ type: 'hello', version: '1.2.0-selftest', clientId: 'test1', ua: 'selftest' });
   await sleep(150);
 
+  const PKG_VERSION = JSON.parse(readFileSync(resolve(HERE, '..', 'package.json'), 'utf8')).version;
   let h = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/health')).text);
-  assert(h.extensionConnected === true && h.version === '2.2.2', 'health 在线且版本为 2.2.2');
+  assert(h.extensionConnected === true && h.version === PKG_VERSION, `health 在线且版本为 ${PKG_VERSION}`);
 
   const rpcCall = async (method, params = {}, timeoutMs = 8000, waitConnectMs = 0, clientId = '', agentId = '', browser = '') => {
     const r = await httpReq(HTTP_PORT, 'POST', '/rpc', {
@@ -1254,7 +1255,7 @@ try {
       const netMod = await import('../extension/src/network.js');
 
       assert(
-        stateMod.VERSION === '2.2.2' &&
+        stateMod.VERSION === PKG_VERSION &&
           typeof utilsMod.execLight === 'function' &&
           typeof utilsMod.utf8ToBase64 === 'function' &&
           typeof wsMod.connect === 'function' &&
@@ -2534,14 +2535,46 @@ try {
       const tShot = tools.find((t) => t.name === 'edge_shot');
       const tNet = tools.find((t) => t.name === 'edge_net');
       const tAudio = tools.find((t) => t.name === 'capture_page_audio');
+      const tCleanAudio = tools.find((t) => t.name === 'cleanup_downloaded_audio');
       const tDl = tools.find((t) => t.name === 'edge_download');
       const allStrict = tools.every((t) => t.inputSchema?.additionalProperties === false);
+      const allAnnotationsValid = tools.every(
+        (t) =>
+          t.annotations &&
+          typeof t.annotations.readOnlyHint === 'boolean' &&
+          typeof t.annotations.destructiveHint === 'boolean' &&
+          typeof t.annotations.idempotentHint === 'boolean' &&
+          typeof t.annotations.openWorldHint === 'boolean',
+      );
+      const readPostBlocked = await mcpReq('tools/call', {
+        name: 'edge_read',
+        arguments: { mode: 'fetch', url: 'https://example.test/api', method: 'POST', body: '{"x":1}' },
+      });
+      const readPostText = readPostBlocked?.result?.content?.[0]?.text || '';
       mcpChild.stdin.end();
       const mcpExit = await new Promise((r) => mcpChild.once('exit', r));
       assert(
-        init.result?.serverInfo?.version === '2.2.2' &&
+        init.result?.serverInfo?.version === PKG_VERSION &&
           tools.length === 10 &&
           allStrict &&
+          allAnnotationsValid &&
+          tRead?.annotations?.readOnlyHint === true &&
+          tRead?.annotations?.destructiveHint === false &&
+          tRead?.annotations?.idempotentHint === true &&
+          tRead?.annotations?.openWorldHint === true &&
+          tRead?.inputSchema?.properties?.body === undefined &&
+          Array.isArray(tRead?.inputSchema?.properties?.method?.enum) &&
+          tRead.inputSchema.properties.method.enum.join(',') === 'GET,HEAD' &&
+          readPostBlocked?.result?.isError === true &&
+          readPostText.includes('BAD_REQUEST') &&
+          tShot?.annotations?.readOnlyHint === false &&
+          tShot?.annotations?.destructiveHint === true &&
+          tShot?.annotations?.idempotentHint === true &&
+          tShot?.annotations?.openWorldHint === false &&
+          tAudio?.annotations?.destructiveHint === false &&
+          tCleanAudio?.annotations?.destructiveHint === true &&
+          tCleanAudio?.annotations?.idempotentHint === true &&
+          tCleanAudio?.annotations?.openWorldHint === false &&
           tTabs?.inputSchema?.properties?.action?.enum?.includes('trace') &&
           tRead?.inputSchema?.properties?.wake?.type === 'boolean' &&
           tRead?.inputSchema?.properties?.diff?.type === 'boolean' &&
@@ -2555,7 +2588,7 @@ try {
           tAudio?.inputSchema?.properties?.remux?.type === 'boolean' &&
           tDl?.inputSchema?.properties?.action?.enum?.includes('wait_click') &&
           mcpExit === 0,
-        'mcp-server.mjs 离线暴露 v2.2.2 / 10 工具 / additionalProperties:false 与 light_net/mock/download/trace/remux',
+        'mcp-server.mjs 离线暴露 v2.2.2 / 10 工具 / additionalProperties:false / 10/10 完整显式布尔 annotations 与 edge_read 只读 fetch 守卫',
       );
     } finally {
       try {
@@ -2687,7 +2720,7 @@ try {
     const trErr = JSON.parse((await httpReq(HTTP_PORT, 'GET', '/trace?onlyErrors=1&limit=20')).text);
     assert(
       trAll.ok === true &&
-        trAll.version === '2.2.2' &&
+        trAll.version === PKG_VERSION &&
         trAll.summary?.count > 0 &&
         typeof trAll.summary?.p50Ms === 'number' &&
         typeof trAll.summary?.p95Ms === 'number' &&
@@ -2976,7 +3009,7 @@ try {
         !!v2AuthedH.headers['x-request-id'] &&
         v2AuthedHJ.ok === true &&
         v2AuthedHJ.apiVersion === 'v2' &&
-        v2AuthedHJ.data?.version === '2.2.2' &&
+        v2AuthedHJ.data?.version === PKG_VERSION &&
         v2TraceRes.status === 200 &&
         v2TraceJ.ok === true &&
         typeof v2TraceJ.data?.summary?.p95Ms === 'number',
@@ -3123,7 +3156,7 @@ try {
         cliDryObj.dryRun === true &&
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
-        packRes.version === '2.2.2' &&
+        packRes.version === PKG_VERSION &&
         packRes.manifestVersion === '2.2.2' &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
@@ -4512,7 +4545,7 @@ try {
       const tracedNotActive = (trErrJson.items || []).some((it) => it.method === 'press' && it.code === 'TAB_NOT_ACTIVE');
 
       assert(
-        welcomeMsg?.bridge?.version === '2.2.2' &&
+        welcomeMsg?.bridge?.version === PKG_VERSION &&
           welcomeMsg?.bridge?.isPrimary === true &&
           typeof welcomeMsg?.bridge?.rpcCount === 'number' &&
           statusMsg?.bridge?.clientId === 'cid-beta-17' &&
@@ -5286,10 +5319,1028 @@ try {
       const { runReleaseVerification } = await import(new URL('./verify-release.mjs', import.meta.url).href);
       const rep = runReleaseVerification({ rootDir: resolve(HERE, '..') });
       assert(
-        rep.ok === true && rep.version === '2.2.2' && rep.passed === rep.total && rep.total >= 6,
+        rep.ok === true && rep.version === PKG_VERSION && rep.passed === rep.total && rep.total >= 6,
         `verify-release.mjs 全项发布不变量校验通过 (${rep.passed}/${rep.total}, v${rep.version})`,
         rep.checks.filter((c) => !c.ok).map((c) => `${c.name}:${c.detail}`).join('; '),
       );
+    }
+  }
+
+  console.log('\n[19] H1–H4 高危安全与稳定性回归断言');
+  {
+    const allocFreePort19 = () =>
+      new Promise((resolvePort, rejectPort) => {
+        const s = http.createServer();
+        s.once('error', rejectPort);
+        s.listen(0, '127.0.0.1', () => {
+          const p = s.address().port;
+          s.close((e) => (e ? rejectPort(e) : resolvePort(p)));
+        });
+      });
+
+    const hPort = await allocFreePort19();
+    const hHttp = await allocFreePort19();
+    const hTokFile = join(TEST_STATE_DIR, 'h19.token');
+    const hBridge = await spawnBridge(hPort, hHttp, ['--token-file', hTokFile, '--prefer-browser', 'none'], {
+      BRIDGE_TOKEN_FILE: hTokFile,
+    });
+    let hWs = null;
+    let legacyWs = null;
+    try {
+      const hTok = readFileSync(hTokFile, 'utf8').trim();
+      const authH = { authorization: `Bearer ${hTok}`, 'content-type': 'application/json' };
+      const v2Rpc19 = async (method, params = {}, extra = {}) => {
+        const r = await httpReq(hHttp, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method, params, ...extra },
+        });
+        return { status: r.status, json: JSON.parse(r.text) };
+      };
+
+      const closeCalls = [];
+      const fetchCalls = [];
+      const clickCalls = [];
+      let wsClosed19 = false;
+      hWs = await wsHandshake(hPort, { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', rawOrigin: true });
+      hWs.sock.once('close', () => {
+        wsClosed19 = true;
+      });
+      hWs.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const m = JSON.parse(fr.payload.toString('utf8'));
+        if (m.type === 'ping') {
+          hWs.sendJson({ type: 'pong', t: Date.now() });
+          return;
+        }
+        if (!m.id) return;
+        if (m.method === 'tab.resolveActive') {
+          hWs.sendJson({ id: m.id, ok: true, result: { tabId: 102 } });
+        } else if (m.method === 'tabs.list') {
+          hWs.sendJson({
+            id: m.id,
+            ok: true,
+            result: [
+              { id: 101, windowId: 1, active: true, lastFocusedWindow: false, windowFocused: false, url: 'https://win1.test/' },
+              { id: 102, windowId: 2, active: true, lastFocusedWindow: true, windowFocused: true, url: 'https://win2.test/' },
+            ],
+          });
+        } else if (m.method === 'tab.close') {
+          closeCalls.push(m.params);
+          hWs.sendJson({ id: m.id, ok: true, result: { closed: [102], count: 1 } });
+        } else if (m.method === 'page.fetch') {
+          fetchCalls.push({ method: m.params?.method || 'GET', body: m.params?.body });
+          if (m.params?.url === 'https://big.test/33mb') {
+            setTimeout(() => {
+              hWs.sendJson({ id: m.id, ok: true, result: { ok: true, body: 'x'.repeat(33 * 1024 * 1024) } });
+            }, 80);
+          } else {
+            hWs.sendJson({ id: m.id, ok: true, result: { ok: true, status: 200, body: 'ok' } });
+          }
+        } else if (m.method === 'dom.read') {
+          setTimeout(() => {
+            hWs.sendJson({ id: m.id, ok: true, result: { ok: true, text: 'alive-concurrent' } });
+          }, 260);
+        } else if (m.method === 'dom.click') {
+          clickCalls.push(m.params?.tabId);
+          hWs.sendJson({ id: m.id, ok: true, result: { clicked: true, tabId: m.params?.tabId } });
+        } else {
+          hWs.sendJson({ id: m.id, ok: true, result: { echo: m.method } });
+        }
+      });
+      hWs.sendJson({ type: 'hello', version: PKG_VERSION, clientId: 'cid-h19-modern', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
+      await sleep(90);
+
+      // 19.1 H1: tab.close 'active' / ['active'] 不绕过独占租约，非法 tabId 返回 400，合法 owner 解析为 102 放行
+      const c19 = await v2Rpc19('tab.claim', { tabId: 102, agentId: 'owner-19' }, { agentId: 'owner-19' });
+      const h1Single = await v2Rpc19('tab.close', { tabId: 'active' }, { agentId: 'intruder-19' });
+      const h1Arr = await v2Rpc19('tab.close', { tabIds: ['active'] }, { agentId: 'intruder-19' });
+      const h1Bad = await v2Rpc19('tab.close', { tabId: 'not-a-tab' }, { agentId: 'owner-19' });
+      const h1ForwardedBeforeOwner = closeCalls.length;
+      const h1OwnerOk = await v2Rpc19('tab.close', { tabId: 'active' }, { agentId: 'owner-19' });
+      const leasesAfterH1 = await v2Rpc19('tab.leases', {});
+      assert(
+        c19.status === 200 &&
+          h1Single.status === 409 &&
+          h1Single.json?.error?.code === 'TAB_LOCKED' &&
+          h1Arr.status === 409 &&
+          h1Arr.json?.error?.code === 'TAB_LOCKED' &&
+          h1Bad.status === 400 &&
+          h1Bad.json?.error?.code === 'BAD_REQUEST' &&
+          h1ForwardedBeforeOwner === 0 &&
+          h1OwnerOk.status === 200 &&
+          closeCalls[0]?.tabId === 102 &&
+          (leasesAfterH1.json?.data?.leases || []).length === 0,
+        'H1: tab.close 严格解析 active 并先校租约（intruder 409 零透传、非法 ID 400、owner 解析为数字 ID 关闭并清租约）',
+        `single=${h1Single.status} arr=${h1Arr.status} bad=${h1Bad.status} fwd=${h1ForwardedBeforeOwner} owner=${h1OwnerOk.status}`,
+      );
+
+      // 19.2 H2: allowSharedRead 拦截 page.fetch 写请求（POST/DELETE/带 body），仅放行无 body GET/HEAD
+      await v2Rpc19('tab.claim', { tabId: 102, agentId: 'owner-19' }, { agentId: 'owner-19' });
+      fetchCalls.length = 0;
+      const h2Post = await v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://api.test/mutate', method: 'POST', body: '{"x":1}', allowSharedRead: true },
+        { agentId: 'intruder-19' },
+      );
+      const h2Del = await v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://api.test/item/1', method: 'DELETE', allowSharedRead: true },
+        { agentId: 'intruder-19' },
+      );
+      const h2GetBody = await v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://api.test/q', method: 'GET', body: 'x', allowSharedRead: true },
+        { agentId: 'intruder-19' },
+      );
+      const h2GetOk = await v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://api.test/me', method: 'GET', allowSharedRead: true },
+        { agentId: 'intruder-19' },
+      );
+      const h2HeadOk = await v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://api.test/ping', method: 'HEAD', allowSharedRead: true },
+        { agentId: 'intruder-19' },
+      );
+      assert(
+        h2Post.status === 409 &&
+          h2Post.json?.error?.code === 'TAB_LOCKED' &&
+          h2Del.status === 409 &&
+          h2GetBody.status === 409 &&
+          h2GetOk.status === 200 &&
+          h2HeadOk.status === 200 &&
+          fetchCalls.length === 2 &&
+          fetchCalls.every((c) => c.method === 'GET' || c.method === 'HEAD'),
+        'H2: allowSharedRead 仅放行 page.fetch 无 body GET/HEAD，严格拦截 POST/DELETE/带 body 写请求 (409 TAB_LOCKED)',
+        `post=${h2Post.status} del=${h2Del.status} getBody=${h2GetBody.status} get=${h2GetOk.status} head=${h2HeadOk.status} calls=${fetchCalls.length}`,
+      );
+
+      // 19.3 H3: 单条 33MB WS 响应流式丢弃单点 413 PAYLOAD_TOO_LARGE，不踢断 WS 且并发 dom.read 返回 200；扩展侧 >24MB 出站自拦
+      const pBig = v2Rpc19(
+        'page.fetch',
+        { tabId: 102, url: 'https://big.test/33mb', maxChars: 40_000_000 },
+        { agentId: 'owner-19', timeoutMs: 20_000 },
+      );
+      await sleep(30);
+      const pSmall = v2Rpc19('dom.read', { tabId: 102, selector: 'body' }, { agentId: 'owner-19', timeoutMs: 10_000 });
+      const [rBig, rSmall] = await Promise.all([pBig, pSmall]);
+      const hAfterBig = JSON.parse((await httpReq(hHttp, 'GET', '/v2/health', { headers: { authorization: `Bearer ${hTok}` } })).text);
+      const extStillOnline = (hAfterBig?.data?.extensions || []).some((e) => e.clientId === 'cid-h19-modern');
+
+      const { send: extWsSend } = await import(new URL('../extension/src/ws-client.js', import.meta.url).href);
+      const { wsState: extWsState } = await import(new URL('../extension/src/state.js', import.meta.url).href);
+      const prevSock19 = extWsState.socket;
+      const sentFrames19 = [];
+      const mockSock19 = { readyState: 1, send: (raw) => sentFrames19.push(JSON.parse(raw)) };
+      const prevWSGlobal = globalThis.WebSocket;
+      globalThis.WebSocket = { OPEN: 1 };
+      extWsState.socket = mockSock19;
+      try {
+        extWsSend({ id: 901, ok: true, result: { body: 'z'.repeat(25 * 1024 * 1024) } }, mockSock19);
+      } finally {
+        extWsState.socket = prevSock19;
+        globalThis.WebSocket = prevWSGlobal;
+      }
+      assert(
+        rBig.status === 413 &&
+          rBig.json?.error?.code === 'PAYLOAD_TOO_LARGE' &&
+          rSmall.status === 200 &&
+          rSmall.json?.data?.text === 'alive-concurrent' &&
+          wsClosed19 === false &&
+          extStillOnline === true &&
+          sentFrames19.length === 1 &&
+          sentFrames19[0]?.id === 901 &&
+          sentFrames19[0]?.ok === false &&
+          sentFrames19[0]?.errorCode === 'PAYLOAD_TOO_LARGE',
+        'H3: >32MB WS 响应流式丢弃单点 413 且并发 RPC 200/WS 存活，扩展 ws-client 出站 >24MB 自动降级 PAYLOAD_TOO_LARGE',
+        `big=${rBig.status}/${rBig.json?.error?.code} small=${rSmall.status} closed=${wsClosed19} online=${extStillOnline} extOut=${sentFrames19[0]?.errorCode}`,
+      );
+
+      // 19.4 H4: 多窗口多个 active 同源解析（tab.resolveActive/lastFocusedWindow）+ 无标记多窗 fail-closed
+      clickCalls.length = 0;
+      const h4CaseA = await v2Rpc19('dom.click', { tabId: 'active', selector: '#pay' }, { agentId: 'intruder-19' });
+      await v2Rpc19('tab.release', { tabId: 102, agentId: 'owner-19' }, { agentId: 'owner-19' });
+      await v2Rpc19('tab.claim', { tabId: 101, agentId: 'owner-19' }, { agentId: 'owner-19' });
+      const h4CaseB = await v2Rpc19('dom.click', { tabId: 'active', selector: '#pay' }, { agentId: 'intruder-19' });
+
+      // 连接一台无 tab.resolveActive 且无 lastFocusedWindow 标记的旧版多窗假扩展，验证 fail-closed 绝不绕过锁
+      legacyWs = await wsHandshake(hPort, { origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', rawOrigin: true });
+      legacyWs.setOnFrame((fr) => {
+        if (fr.opcode !== 0x1) return;
+        const m = JSON.parse(fr.payload.toString('utf8'));
+        if (m.type === 'ping') {
+          legacyWs.sendJson({ type: 'pong', t: Date.now() });
+          return;
+        }
+        if (!m.id) return;
+        if (m.method === 'tab.resolveActive') {
+          legacyWs.sendJson({ id: m.id, ok: false, error: 'unknown method: tab.resolveActive' });
+        } else if (m.method === 'tabs.list') {
+          legacyWs.sendJson({
+            id: m.id,
+            ok: true,
+            result: [
+              { id: 201, windowId: 1, active: true, url: 'https://legacy-win1.test/' },
+              { id: 202, windowId: 2, active: true, url: 'https://legacy-win2.test/' },
+            ],
+          });
+        } else {
+          legacyWs.sendJson({ id: m.id, ok: true, result: { clicked: true, tabId: m.params?.tabId } });
+        }
+      });
+      legacyWs.sendJson({ type: 'hello', version: '2.2.0', clientId: 'cid-h19-legacy', ua: 'Mozilla/5.0 Chrome/135.0.0.0' });
+      await sleep(80);
+      await v2Rpc19('tab.claim', { tabId: 202, agentId: 'owner-legacy' }, { agentId: 'owner-legacy', clientId: 'cid-h19-legacy' });
+      const h4LegacyBlocked = await v2Rpc19(
+        'dom.click',
+        { tabId: 'active', selector: '#pay' },
+        { agentId: 'intruder-legacy', clientId: 'cid-h19-legacy' },
+      );
+      assert(
+        h4CaseA.status === 409 &&
+          h4CaseA.json?.error?.code === 'TAB_LOCKED' &&
+          h4CaseB.status === 200 &&
+          clickCalls.length === 1 &&
+          clickCalls[0] === 102 &&
+          h4LegacyBlocked.status === 409 &&
+          h4LegacyBlocked.json?.error?.code === 'TAB_LOCKED',
+        'H4: 多窗口多 active 通过 tab.resolveActive/lastFocusedWindow 精准对齐（102 锁→409、101 锁→放行 102），无标记多窗 fail-closed 拦 409',
+        `caseA=${h4CaseA.status} caseB=${h4CaseB.status} clicks=${JSON.stringify(clickCalls)} legacy=${h4LegacyBlocked.status}`,
+      );
+    } finally {
+      try {
+        hWs?.sock?.destroy();
+      } catch {}
+      try {
+        legacyWs?.sock?.destroy();
+      } catch {}
+      try {
+        hBridge.child.kill('SIGKILL');
+      } catch {}
+    }
+  }
+
+  console.log('\n[20] F1–F20 功能边界、参数校验、协议合规与交互语义回归断言');
+  {
+    const allocFreePort20 = () =>
+      new Promise((resolvePort, rejectPort) => {
+        const s = http.createServer();
+        s.once('error', rejectPort);
+        s.listen(0, '127.0.0.1', () => {
+          const p = s.address().port;
+          s.close((e) => (e ? rejectPort(e) : resolvePort(p)));
+        });
+      });
+
+    const rawTcpProbe = (port, rawHttp) =>
+      new Promise((resolveResp) => {
+        const sock = connect(port, '127.0.0.1');
+        let buf = '';
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          try {
+            sock.destroy();
+          } catch {}
+          resolveResp(buf);
+        };
+        const timer = setTimeout(finish, 1500);
+        sock.once('connect', () => sock.write(rawHttp));
+        sock.on('data', (d) => {
+          buf += d.toString('utf8');
+          if (buf.includes('\r\n\r\n')) finish();
+        });
+        sock.once('end', finish);
+        sock.once('close', finish);
+        sock.once('error', finish);
+      });
+
+    // 20.1 扩展侧 F1/F2/F4/F5-F11/F17/F18/F20 单元测试
+    {
+      const utilsMod20 = await import(new URL('../extension/src/utils.js', import.meta.url).href);
+      const stateMod20 = await import(new URL('../extension/src/state.js', import.meta.url).href);
+      const actMod20 = await import(new URL('../extension/src/actions.js', import.meta.url).href);
+      const snapMod20 = await import(new URL('../extension/src/snapshot.js', import.meta.url).href);
+      const cdpMod20 = await import(new URL('../extension/src/cdp.js', import.meta.url).href);
+      const tabsMod20 = await import(new URL('../extension/src/tabs.js', import.meta.url).href);
+      const netMod20 = await import(new URL('../extension/src/network.js', import.meta.url).href);
+
+      const prevChrome20 = globalThis.chrome;
+      const cdpLog20 = [];
+      let execHandler20 = async () => [{ frameId: 0, result: null }];
+      let cdpHandler20 = async (_tabId, method, params) => {
+        cdpLog20.push({ method, params });
+        return {};
+      };
+      let goBackShouldFail20 = false;
+
+      globalThis.chrome = {
+        tabs: {
+          get: async (tabId) => ({ id: tabId, windowId: 1, active: true, status: 'complete', discarded: false, frozen: false, url: 'https://f20.test/' }),
+          query: async () => [{ id: 2001, windowId: 1, active: true, status: 'complete', url: 'https://f20.test/' }],
+          goBack: async () => {
+            if (goBackShouldFail20) throw new Error('Cannot find a next page in history.');
+          },
+          goForward: async () => {
+            if (goBackShouldFail20) throw new Error('Cannot find a next page in history.');
+          },
+          reload: async () => {},
+        },
+        windows: {
+          get: async (id) => ({ id, state: 'normal', focused: true }),
+          getLastFocused: async () => ({ id: 1 }),
+          getAll: async () => [{ id: 1, focused: true }],
+        },
+        scripting: {
+          executeScript: async (opts) => await execHandler20(opts),
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          getTargets: async () => [{ tabId: 2001, attached: true }],
+          sendCommand: async ({ tabId }, method, params) => await cdpHandler20(tabId, method, params),
+          onEvent: { addListener: () => {} },
+          onDetach: { addListener: () => {} },
+        },
+      };
+
+      try {
+        // F1: type/press/keys FocusEmulation 成对开关 + type 无可编辑焦点返回 typed: 0 + warning
+        cdpLog20.length = 0;
+        execHandler20 = async () => [{ frameId: 0, result: { activeTag: 'body', focusedEditable: false, hasFocus: true } }];
+        const typeNoFocus = await actMod20.handleActionRpc('type', { tabId: 2001, text: 'hello' });
+        const focusSeq1 = cdpLog20.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled').map((c) => c.params?.enabled);
+        execHandler20 = async () => [{ frameId: 0, result: { activeTag: 'input', focusedEditable: true, hasFocus: true } }];
+        const typeWithFocus = await actMod20.handleActionRpc('type', { tabId: 2001, text: 'hello' });
+        cdpLog20.length = 0;
+        await actMod20.handleActionRpc('press', { tabId: 2001, key: 'Enter' });
+        await actMod20.handleActionRpc('keys', { tabId: 2001, keys: [{ type: 'keyDown', key: 'a' }] });
+        const focusSeq2 = cdpLog20.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled').map((c) => c.params?.enabled);
+        assert(
+          typeNoFocus.typed === 0 &&
+            typeNoFocus.warning === 'no_editable_focus' &&
+            typeNoFocus.focusedEditable === false &&
+            typeNoFocus.focusEmulated === true &&
+            typeWithFocus.typed === 5 &&
+            typeWithFocus.focusedEditable === true &&
+            focusSeq1.join(',') === 'true,false' &&
+            focusSeq2.join(',') === 'true,false,true,false',
+          'F1: type/press/keys 成对启用 FocusEmulation，无可编辑焦点时 type 报 typed:0 + no_editable_focus',
+          `noFocus=${JSON.stringify(typeNoFocus)} seq1=${focusSeq1.join(',')} seq2=${focusSeq2.join(',')}`,
+        );
+
+        // F2: dom.fill 拒写 disabled/readonly，CDP 回退后回读校验真值与 maxLength 截断
+        let fillStage = 0;
+        execHandler20 = async (opts) => {
+          const isVerifyOnly = opts.args?.[5] === true;
+          if (fillStage === 1) return [{ frameId: 0, result: { filled: false, found: true, disabled: true, reason: 'disabled' } }];
+          if (fillStage === 2) {
+            if (!isVerifyOnly) return [{ frameId: 0, result: { filled: false, editable: false, found: true, cx: 40, cy: 40, reason: 'value_not_updated', isNativeText: true, tag: 'input' } }];
+            return [{ frameId: 0, result: { found: true, isNativeText: true, value: 'LOCKED', readOnly: false, disabled: false, maxLength: -1 } }];
+          }
+          if (fillStage === 3) {
+            if (!isVerifyOnly) return [{ frameId: 0, result: { filled: false, editable: false, found: true, cx: 40, cy: 40, reason: 'value_not_updated', isNativeText: true, tag: 'input' } }];
+            return [{ frameId: 0, result: { found: true, isNativeText: true, value: 'abc', readOnly: false, disabled: false, maxLength: 3 } }];
+          }
+          return [{ frameId: 0, result: null }];
+        };
+        fillStage = 1;
+        const f2Disabled = await actMod20.handleActionRpc('dom.fill', { tabId: 2001, selector: '#dis', text: 'abc', autoWaitMs: 0 });
+        fillStage = 2;
+        const f2Locked = await actMod20.handleActionRpc('dom.fill', { tabId: 2001, selector: '#lock', text: 'want', autoWaitMs: 0 });
+        fillStage = 3;
+        const f2MaxLen = await actMod20.handleActionRpc('dom.fill', { tabId: 2001, selector: '#max', text: 'abcdef', autoWaitMs: 0 });
+        assert(
+          f2Disabled.filled === false &&
+            f2Disabled.reason === 'disabled' &&
+            f2Locked.filled === false &&
+            f2Locked.reason === 'value_not_updated' &&
+            f2MaxLen.filled === true &&
+            f2MaxLen.truncated === true &&
+            f2MaxLen.length === 3,
+          'F2: dom.fill 拒绝 disabled 假成功，CDP 回退后回读校验拦截拒写并识别合法 maxLength 截断',
+          `dis=${JSON.stringify(f2Disabled)} lock=${JSON.stringify(f2Locked)} max=${JSON.stringify(f2MaxLen)}`,
+        );
+
+        // F4: dom.click / click 命中 disabled 元素抛出 ELEMENT_DISABLED
+        let f4DomErr = '';
+        execHandler20 = async () => [{ frameId: 0, result: { clicked: false, disabled: true, reason: 'disabled', tag: 'button' } }];
+        try {
+          await actMod20.handleActionRpc('dom.click', { tabId: 2001, selector: '#dis-btn', autoWaitMs: 0 });
+        } catch (e) {
+          f4DomErr = String(e.message || e);
+        }
+        let f4ClickErr = '';
+        execHandler20 = async () => [{ frameId: 0, result: { found: true, disabled: true, cx: 20, cy: 20, tag: 'button' } }];
+        try {
+          await actMod20.handleActionRpc('click', { tabId: 2001, selector: '#dis-btn', autoWaitMs: 0 });
+        } catch (e) {
+          f4ClickErr = String(e.message || e);
+        }
+        assert(
+          /^ELEMENT_DISABLED\b/.test(f4DomErr) && /^ELEMENT_DISABLED\b/.test(f4ClickErr),
+          'F4: dom.click 与 click 命中 disabled 控件时明确抛出 ELEMENT_DISABLED 而非静默成功',
+          `dom=${f4DomErr} click=${f4ClickErr}`,
+        );
+
+        // F5/F6/F7/F8/F20: parseBoundedInt + snapshot/cdp/lightNet 数值边界与 mock.add status 严格校验
+        const pbi = utilsMod20.parseBoundedInt;
+        let strictThrew = false;
+        try {
+          pbi('abc', { defaultVal: 10, min: 1, max: 100, strict: true, name: 'x' });
+        } catch (e) {
+          strictThrew = /^BAD_REQUEST\b/.test(String(e.message));
+        }
+        const pbiOk =
+          pbi('abc', { defaultVal: 50, min: 1, max: 100 }) === 50 &&
+          pbi(0, { defaultVal: 200, min: 1, max: 500, zeroAsDefault: true }) === 200 &&
+          pbi(-5, { defaultVal: 200, min: 1, max: 500, nonPositiveAsDefault: true }) === 200 &&
+          pbi(999999, { defaultVal: 50, min: 1, max: 500 }) === 500 &&
+          pbi(12.9, { defaultVal: 50, min: 1, max: 500 }) === 12 &&
+          strictThrew;
+
+        let capturedMaxChars = null;
+        execHandler20 = async (opts) => {
+          capturedMaxChars = opts.args;
+          return [{ frameId: 0, result: { ok: true, items: [], count: 0, text: '', title: '', url: 'https://f20.test/' } }];
+        };
+        let readBadThrew = false;
+        try {
+          await snapMod20.handleSnapshotRpc('dom.read', { tabId: 2001, maxChars: 'abc', includeFrames: false });
+        } catch (e) {
+          readBadThrew = /^BAD_REQUEST\b/.test(String(e.message));
+        }
+        await snapMod20.handleSnapshotRpc('dom.read', { tabId: 2001, maxChars: -5, includeFrames: false });
+        const readMaxUsed = capturedMaxChars?.[1];
+        await snapMod20.handleSnapshotRpc('dom.snapshot', { tabId: 2001, max: 0, includeFrames: false });
+        const snapMaxUsed = capturedMaxChars?.[0];
+        await snapMod20.handleSnapshotRpc('page.fetch', { tabId: 2001, url: 'https://f20.test/big', maxChars: 5_000_000 });
+        const fetch5mUsed = capturedMaxChars?.[4];
+        await snapMod20.handleSnapshotRpc('page.fetch', { tabId: 2001, url: 'https://f20.test/neg', maxChars: -10 });
+        const fetchNegUsed = capturedMaxChars?.[4];
+        await snapMod20.handleSnapshotRpc('storage.get', { tabId: 2001, maxKeys: -1 });
+        const storNegUsed = capturedMaxChars?.[3];
+        await snapMod20.handleSnapshotRpc('storage.get', { tabId: 2001, maxKeys: 0 });
+        const storZeroUsed = capturedMaxChars?.[3];
+
+        // cdp.js net/console 边界 + mock.add 非法 status
+        let netBadThrew = false;
+        try {
+          await cdpMod20.handleCdpRpc('net.start', { tabId: 2001, max: 'bad' });
+        } catch (e) {
+          netBadThrew = /^BAD_REQUEST\b/.test(String(e.message));
+        }
+        const netStartRes = await cdpMod20.handleCdpRpc('net.start', { tabId: 2001, max: 99999 });
+        const conStartRes = await cdpMod20.handleCdpRpc('console.start', { tabId: 2001, max: -999 });
+        const mockBadStatuses = [99, 600, 'abc', 200.5];
+        let mockBadAllRejected = true;
+        for (const stCode of mockBadStatuses) {
+          try {
+            await cdpMod20.handleCdpRpc('mock.add', { tabId: 2001, urlPattern: '*api*', status: stCode });
+            mockBadAllRejected = false;
+          } catch (e) {
+            if (!/^BAD_REQUEST\b/.test(String(e.message))) mockBadAllRejected = false;
+          }
+        }
+        const mockOkRes = await cdpMod20.handleCdpRpc('mock.add', { tabId: 2001, urlPattern: '*api*', status: 201 });
+
+        // network.js net.lightStart (strict) / net.lightList (safe fallback) 边界校验
+        let lightBadThrew = false;
+        try {
+          await netMod20.handleLightNetRpc('net.lightStart', { tabId: 2001, max: 'nan' });
+        } catch (e) {
+          lightBadThrew = /^BAD_REQUEST\b/.test(String(e.message));
+        }
+        execHandler20 = async () => [{ frameId: 0, result: { capturing: true, items: Array.from({ length: 120 }, (_, i) => ({ id: i + 1, url: `https://f20.test/${i}` })) } }];
+        const lightListNan = await netMod20.handleLightNetRpc('net.lightList', { tabId: 2001, limit: 'nan' });
+        execHandler20 = async (opts) => {
+          capturedMaxChars = opts.args;
+          return [{ frameId: 0, result: { capturing: true, zeroYellowBar: true, max: opts.args?.[0]?.max, maxBodyChars: opts.args?.[0]?.maxBodyChars } }];
+        };
+        const lightClamped = await netMod20.handleLightNetRpc('net.lightStart', { tabId: 2001, max: 99999, maxBodyChars: 999999 });
+        assert(
+          pbiOk &&
+            readBadThrew &&
+            Number.isFinite(readMaxUsed) &&
+            readMaxUsed > 0 &&
+            snapMaxUsed === 80 &&
+            fetch5mUsed === 5_000_000 &&
+            fetchNegUsed === 8000 &&
+            storNegUsed === 0 &&
+            storZeroUsed === 100 &&
+            netBadThrew &&
+            netStartRes.max === 1000 &&
+            conStartRes.max === 10 &&
+            mockBadAllRejected &&
+            mockOkRes?.rule?.status === 201 &&
+            lightBadThrew &&
+            lightListNan.count === 100 &&
+            capturedMaxChars?.[0]?.max === 500 &&
+            capturedMaxChars?.[0]?.maxBodyChars === 32000 &&
+            lightClamped?.tabId === 2001,
+          'F5–F8/F20: parseBoundedInt 与 snapshot/cdp/lightNet/mock.add 全链路杜绝 NaN/越界并拦截非法 status',
+          `pbi=${pbiOk} readBad=${readBadThrew} read=${readMaxUsed} snap=${snapMaxUsed} f5m=${fetch5mUsed} stor=${storNegUsed}/${storZeroUsed} netBad=${netBadThrew} net=${netStartRes.max} con=${conStartRes.max} mockBad=${mockBadAllRejected} lightList=${lightListNan.count}`,
+        );
+
+        // F9/F17: page.fetch 与 storage.set __execError 透传 + pageReadFunc 非法 CSS 选择器不返回 null
+        let f9FetchErr = '';
+        execHandler20 = async () => [{ frameId: 0, result: { __execError: true, name: 'TypeError', message: 'Failed to fetch' } }];
+        try {
+          await snapMod20.handleSnapshotRpc('page.fetch', { tabId: 2001, url: 'https://down.invalid/' });
+        } catch (e) {
+          f9FetchErr = String(e.message || e);
+        }
+        let f17QuotaErr = '';
+        execHandler20 = async () => [{ frameId: 0, result: { __execError: true, name: 'QuotaExceededError', message: 'Setting the value exceeded the quota' } }];
+        try {
+          await snapMod20.handleSnapshotRpc('storage.set', { tabId: 2001, key: 'big', value: 'x' });
+        } catch (e) {
+          f17QuotaErr = String(e.message || e);
+        }
+        const prevDoc20 = globalThis.document;
+        const prevLoc20 = globalThis.location;
+        const prevWin20 = globalThis.window;
+        globalThis.window = { devicePixelRatio: 1, innerWidth: 1280, innerHeight: 720, scrollX: 0, scrollY: 0 };
+        globalThis.document = {
+          title: 'BadSelTest',
+          body: { innerText: 'hello' },
+          documentElement: { scrollWidth: 1280, scrollHeight: 720 },
+          querySelector: () => {
+            throw new SyntaxError("Failed to execute 'querySelector': '[[bad' is not a valid selector.");
+          },
+        };
+        globalThis.location = { href: 'https://f20.test/' };
+        let badSelRes = null;
+        try {
+          badSelRes = snapMod20.pageReadFunc('[[bad', 1000, false);
+        } finally {
+          globalThis.window = prevWin20;
+          globalThis.document = prevDoc20;
+          globalThis.location = prevLoc20;
+        }
+        assert(
+          /Failed to fetch/i.test(f9FetchErr) &&
+            /^QUOTA_EXCEEDED\b/.test(f17QuotaErr) &&
+            badSelRes &&
+            badSelRes.found === false &&
+            badSelRes.invalidSelector === true &&
+            typeof badSelRes.error === 'string',
+          'F9/F17: page.fetch/storage.set 异常透传（含 QUOTA_EXCEEDED），pageReadFunc 非法 CSS 不返回 null',
+          `fetchErr=${f9FetchErr} quota=${f17QuotaErr} badSel=${JSON.stringify(badSelRes)}`,
+        );
+
+        // F10: dom.wait 分片重试熬过 Frame removed，且挂起片超时收敛为 timedOut: true 绝不泄漏内部哨兵
+        let waitTries = 0;
+        execHandler20 = async () => {
+          waitTries++;
+          if (waitTries <= 2) throw new Error('Frame with ID 0 was removed.');
+          return [{ frameId: 0, result: { ok: true, matched: true, state: 'visible' } }];
+        };
+        const waitRecovered = await snapMod20.handleSnapshotRpc('dom.wait', {
+          tabId: 2001,
+          selector: '#ready',
+          timeoutMs: 2500,
+          allFrames: false,
+        });
+        execHandler20 = () => new Promise(() => {});
+        const waitHungRes = await snapMod20.handleSnapshotRpc('dom.wait', {
+          tabId: 2001,
+          selector: '#never',
+          timeoutMs: 220,
+          allFrames: false,
+        });
+        assert(
+          waitRecovered?.ok === true &&
+            waitTries === 3 &&
+            waitHungRes?.ok === false &&
+            waitHungRes?.timedOut === true,
+          'F10: dom.wait 分片熬过导航 Frame removed 瞬态错并在挂起超时时平稳收敛为 timedOut: true',
+          `tries=${waitTries} rec=${JSON.stringify(waitRecovered)} hung=${JSON.stringify(waitHungRes)}`,
+        );
+
+        // F11/F18: nav.history CDP 回退 + nav 协议拦截与 NAVIGATION_ERROR
+        goBackShouldFail20 = true;
+        cdpLog20.length = 0;
+        cdpHandler20 = async (_tabId, method, params) => {
+          cdpLog20.push({ method, params });
+          if (method === 'Page.getNavigationHistory') {
+            return { currentIndex: 1, entries: [{ id: 10, url: 'https://a.test/' }, { id: 11, url: 'https://b.test/' }] };
+          }
+          if (method === 'Page.navigate' && params?.url === 'https://nx.invalid/') {
+            return { frameId: 'f1', errorText: 'net::ERR_NAME_NOT_RESOLVED' };
+          }
+          return {};
+        };
+        const histFallback = await tabsMod20.handleTabRpc('nav.history', { tabId: 2001, op: 'back' });
+        let navJsErr = '';
+        try {
+          await cdpMod20.handleCdpRpc('nav', { tabId: 2001, url: 'javascript:alert(1)' });
+        } catch (e) {
+          navJsErr = String(e.message || e);
+        }
+        let navFileErr = '';
+        try {
+          await cdpMod20.handleCdpRpc('nav', { tabId: 2001, url: 'file:///C:/Windows/win.ini' });
+        } catch (e) {
+          navFileErr = String(e.message || e);
+        }
+        let navNetErr = '';
+        try {
+          await cdpMod20.handleCdpRpc('nav', { tabId: 2001, url: 'https://nx.invalid/' });
+        } catch (e) {
+          navNetErr = String(e.message || e);
+        }
+        assert(
+          histFallback?.ok === true &&
+            histFallback?.via === 'cdp-history' &&
+            cdpLog20.some((c) => c.method === 'Page.navigateToHistoryEntry' && c.params?.entryId === 10) &&
+            /^UNSUPPORTED_URL_SCHEME\b/.test(navJsErr) &&
+            /^UNSUPPORTED_URL_SCHEME\b/.test(navFileErr) &&
+            /^NAVIGATION_ERROR\b/.test(navNetErr),
+          'F11/F18: nav.history 触发 CDP 历史回退，nav 拦截 javascript:/file: 并暴露 NAVIGATION_ERROR',
+          `hist=${JSON.stringify(histFallback)} js=${navJsErr} file=${navFileErr} net=${navNetErr}`,
+        );
+      } finally {
+        stateMod20.clearTabState(2001);
+        globalThis.chrome = prevChrome20;
+      }
+    }
+
+    // 20.2 client.mjs F12: evaluate() 超时不重试（即便 retry > 0）
+    {
+      let evalHits = 0;
+      const f12Srv = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          evalHits++;
+          res.writeHead(504, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'RPC_TIMEOUT', error: 'RPC 超时 500ms: eval' }));
+        });
+      });
+      await new Promise((r) => f12Srv.listen(0, '127.0.0.1', r));
+      const f12Port = f12Srv.address().port;
+      try {
+        const clientUrl20 = new URL('./client.mjs', import.meta.url).href;
+        const f12Out = await new Promise((resolveP, rejectP) => {
+          const script = `
+            import { evaluate, closeHttpPool } from ${JSON.stringify(clientUrl20)};
+            try {
+              const res = await evaluate(1, 'window.__sideEffect++', { retry: 2, timeoutMs: 500 });
+              console.log(JSON.stringify({ threw: false, res }));
+            } catch (e) {
+              console.log(JSON.stringify({ threw: true, code: e.code || '', msg: e.message || '' }));
+            } finally {
+              closeHttpPool();
+            }
+          `;
+          const ch = spawn(process.execPath, ['--input-type=module', '-e', script], {
+            cwd: HERE,
+            env: { ...process.env, BRIDGE_HTTP: `http://127.0.0.1:${f12Port}` },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          ch.stdout.on('data', (d) => (out += d.toString()));
+          ch.stderr.on('data', (d) => (err += d.toString()));
+          ch.on('exit', (code) => (code === 0 ? resolveP(JSON.parse(out.trim())) : rejectP(new Error(err || `exit ${code}`))));
+        });
+        assert(
+          evalHits === 1 && f12Out.threw === false && f12Out.res?.ok === false && /RPC 超时/.test(f12Out.res?.err || ''),
+          'F12: client.mjs evaluate() 遇 RPC_TIMEOUT 严格仅执行 1 次不重试，避免非幂等副作用重放',
+          `hits=${evalHits} out=${JSON.stringify(f12Out)}`,
+        );
+      } finally {
+        f12Srv.close();
+      }
+    }
+
+    // 20.3 Bridge/WS 协议层 F3/F13/F14/F15/F16/F19 隔离回归
+    {
+      const fWsPort = await allocFreePort20();
+      const fHttpPort = await allocFreePort20();
+      const fTokFile = join(TEST_STATE_DIR, 'f20.token');
+      const fBridge = await spawnBridge(fWsPort, fHttpPort, ['--token-file', fTokFile, '--prefer-browser', 'none'], {
+        BRIDGE_TOKEN_FILE: fTokFile,
+      });
+      let healthyWs = null;
+      let hungWs = null;
+      try {
+        const fTok = readFileSync(fTokFile, 'utf8').trim();
+        const authH = { authorization: `Bearer ${fTok}`, 'content-type': 'application/json' };
+        const postRaw20 = (path, rawBody) =>
+          httpReq(fHttpPort, 'POST', path, {
+            headers: authH,
+            body: rawBody,
+          });
+
+        // F13 (无扩展): 返回 503 EXTENSION_OFFLINE
+        const f13NoExt = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method: 'tabs.list', params: {} },
+        });
+        const f13NoExtJ = JSON.parse(f13NoExt.text);
+
+        // F15: /rpc 与 /allow-ext 拒绝非对象 JSON 根值 (null/array/primitive) 及非法 method/params
+        const f15Null = await postRaw20('/rpc', 'null');
+        const f15Arr = await postRaw20('/rpc', '[1,2]');
+        const f15Num = await postRaw20('/rpc', '123');
+        const f15EmptyMethod = await postRaw20('/rpc', JSON.stringify({ method: '   ', params: {} }));
+        const f15BadParams = await postRaw20('/rpc', JSON.stringify({ method: 'tabs.list', params: 'oops' }));
+        const f15AllowArr = await postRaw20('/allow-ext', '[]');
+        assert(
+          f15Null.status === 400 &&
+            f15Arr.status === 400 &&
+            f15Num.status === 400 &&
+            f15EmptyMethod.status === 400 &&
+            f15BadParams.status === 400 &&
+            f15AllowArr.status === 400,
+          'F15: /rpc 与 /allow-ext 严格校验 JSON 对象根值与 method/params 类型（全部返回 400 BAD_REQUEST）',
+          `statuses=${[f15Null, f15Arr, f15Num, f15EmptyMethod, f15BadParams, f15AllowArr].map((r) => r.status).join(',')}`,
+        );
+
+        // F16: RFC 6455 WS 握手合规（缺 Key→400、缺 Connection: Upgrade→400、错误 Version→426+头、坏 Origin→403、HTTP 口 Upgrade→426）
+        const wsNoKey = await rawTcpProbe(
+          fWsPort,
+          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        const wsNoConn = await rawTcpProbe(
+          fWsPort,
+          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        const wsBadVer = await rawTcpProbe(
+          fWsPort,
+          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n`,
+        );
+        const wsBadOrigin = await rawTcpProbe(
+          fWsPort,
+          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        const httpUpgrade = await rawTcpProbe(
+          fHttpPort,
+          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${fHttpPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        assert(
+          /^HTTP\/1\.1 400\b/.test(wsNoKey) &&
+            /^HTTP\/1\.1 400\b/.test(wsNoConn) &&
+            /^HTTP\/1\.1 426\b/.test(wsBadVer) &&
+            /Sec-WebSocket-Version:\s*13/i.test(wsBadVer) &&
+            /^HTTP\/1\.1 403\b/.test(wsBadOrigin) &&
+            /^HTTP\/1\.1 426\b/.test(httpUpgrade),
+          'F16: RFC 6455 握手严格校验（缺 Key/Connection→400、旧 Version→426+头、非法 Origin→403、HTTP 端口 Upgrade→426）',
+          `noKey=${wsNoKey.split('\r\n')[0]} noConn=${wsNoConn.split('\r\n')[0]} ver=${wsBadVer.split('\r\n')[0]} orig=${wsBadOrigin.split('\r\n')[0]} httpUp=${httpUpgrade.split('\r\n')[0]}`,
+        );
+
+        // 连接健康扩展 + 挂死扩展，测 F3/F13/F14/F19 及结构化错误映射
+        let uploadForwarded = 0;
+        healthyWs = await wsHandshake(fWsPort, { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', rawOrigin: true });
+        healthyWs.setOnFrame((fr) => {
+          if (fr.opcode !== 0x1) return;
+          const m = JSON.parse(fr.payload.toString('utf8'));
+          if (m.type === 'ping') {
+            healthyWs.sendJson({ type: 'pong', t: Date.now() });
+            return;
+          }
+          if (!m.id) return;
+          if (m.method === 'file.upload') {
+            uploadForwarded++;
+            healthyWs.sendJson({ id: m.id, ok: true, result: { uploaded: true, filesCount: (m.params?.files || []).length } });
+          } else if (m.method === 'dom.click' && m.params?.selector === '#dis') {
+            healthyWs.sendJson({ id: m.id, ok: false, error: 'ELEMENT_DISABLED: disabled button' });
+          } else if (m.method === 'storage.set' && m.params?.key === 'quota') {
+            healthyWs.sendJson({ id: m.id, ok: false, error: 'QUOTA_EXCEEDED: quota exceeded' });
+          } else if (m.method === 'nav' && m.params?.url === 'https://nx.invalid/') {
+            healthyWs.sendJson({ id: m.id, ok: false, error: 'NAVIGATION_ERROR: net::ERR_NAME_NOT_RESOLVED' });
+          } else {
+            healthyWs.sendJson({ id: m.id, ok: true, result: { ok: true, from: 'healthy' } });
+          }
+        });
+        healthyWs.sendJson({ type: 'hello', version: PKG_VERSION, clientId: 'cid-f20-ok', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
+
+        hungWs = await wsHandshake(fWsPort, { origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', rawOrigin: true });
+        hungWs.setOnFrame((fr) => {
+          if (fr.opcode !== 0x1) return;
+          const m = JSON.parse(fr.payload.toString('utf8'));
+          if (m.type === 'ping') hungWs.sendJson({ type: 'pong', t: Date.now() });
+          // 故意不回复任何 RPC，模拟挂死扩展
+        });
+        hungWs.sendJson({ type: 'hello', version: PKG_VERSION, clientId: 'cid-f20-hung', ua: 'Mozilla/5.0 Chrome/135.0.0.0' });
+        await sleep(90);
+
+        // F3: file.upload 缺失文件与目录前置 400 拦回，真实文件放行
+        const realUploadFile = join(TEST_STATE_DIR, 'f3-real.txt');
+        writeFileSync(realUploadFile, 'hello-upload', 'utf8');
+        const f3Missing = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'file.upload', params: { tabId: 1, selector: '#f', files: [join(TEST_STATE_DIR, 'nope.bin')] } },
+        });
+        const f3Dir = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'file.upload', params: { tabId: 1, selector: '#f', files: [TEST_STATE_DIR] } },
+        });
+        const f3ForwardedBeforeValid = uploadForwarded;
+        const f3Valid = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'file.upload', params: { tabId: 1, selector: '#f', files: [realUploadFile] } },
+        });
+        assert(
+          f3Missing.status === 400 &&
+            JSON.parse(f3Missing.text)?.error?.code === 'BAD_REQUEST' &&
+            f3Dir.status === 400 &&
+            JSON.parse(f3Dir.text)?.error?.code === 'BAD_REQUEST' &&
+            f3ForwardedBeforeValid === 0 &&
+            f3Valid.status === 200 &&
+            uploadForwarded === 1,
+          'F3: file.upload 前置校验拦截不存在路径与目录 (400 BAD_REQUEST 零透传)，放行真实文件',
+          `miss=${f3Missing.status} dir=${f3Dir.status} fwd=${f3ForwardedBeforeValid}->${uploadForwarded} valid=${f3Valid.status}`,
+        );
+
+        // F13 (缺失 clientId/browser) + 结构化错误码 (ELEMENT_DISABLED / QUOTA_EXCEEDED / NAVIGATION_ERROR) + F19 RPC_TIMEOUT hint
+        const f13MissingCid = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-nope', method: 'tabs.list', params: {} },
+        });
+        const f4Http = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'dom.click', params: { tabId: 1, selector: '#dis' } },
+        });
+        const f17Http = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'storage.set', params: { tabId: 1, key: 'quota', value: 'x' } },
+        });
+        const f18Http = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'nav', params: { tabId: 1, url: 'https://nx.invalid/' } },
+        });
+        const f19Timeout = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-hung', method: 'eval', params: { tabId: 1, code: 'while(1){}' }, timeoutMs: 250 },
+        });
+        const f19J = JSON.parse(f19Timeout.text);
+        assert(
+          f13NoExt.status === 503 &&
+            f13NoExtJ?.error?.code === 'EXTENSION_OFFLINE' &&
+            f13MissingCid.status === 503 &&
+            JSON.parse(f13MissingCid.text)?.error?.code === 'EXTENSION_OFFLINE' &&
+            f4Http.status === 400 &&
+            JSON.parse(f4Http.text)?.error?.code === 'ELEMENT_DISABLED' &&
+            f17Http.status === 400 &&
+            JSON.parse(f17Http.text)?.error?.code === 'QUOTA_EXCEEDED' &&
+            f18Http.status === 400 &&
+            JSON.parse(f18Http.text)?.error?.code === 'NAVIGATION_ERROR' &&
+            f19Timeout.status === 500 &&
+            f19J?.error?.code === 'RPC_TIMEOUT' &&
+            typeof f19J?.error?.hint === 'string' &&
+            f19J.error.hint.length > 0,
+          'F13/F19 与新增结构化错误码映射正确 (EXTENSION_OFFLINE 503 / ELEMENT_DISABLED / QUOTA_EXCEEDED / NAVIGATION_ERROR / RPC_TIMEOUT+hint)',
+          `noExt=${f13NoExt.status} missCid=${f13MissingCid.status} f19=${f19Timeout.status}/${f19J?.error?.code}`,
+        );
+
+        // F14: 单连接 512 上限打满 cid-f20-hung 后第 513 个立即返回 503 RPC_QUEUE_FULL，且健康备扩展 cid-f20-ok 并发 200 不受饿死
+        const floodPromises = [];
+        for (let i = 0; i < 512; i++) {
+          floodPromises.push(
+            httpReq(fHttpPort, 'POST', '/v2/rpc', {
+              headers: authH,
+              body: { clientId: 'cid-f20-hung', method: 'tabs.list', params: {}, timeoutMs: 15000 },
+            }).catch(() => ({ status: 0, text: '' })),
+          );
+        }
+        await sleep(160);
+        const f14Overflow = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-hung', method: 'tabs.list', params: {}, timeoutMs: 3000 },
+        });
+        const f14Healthy = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { clientId: 'cid-f20-ok', method: 'tabs.list', params: {}, timeoutMs: 3000 },
+        });
+        hungWs.sock.destroy();
+        await Promise.allSettled(floodPromises);
+        assert(
+          f14Overflow.status === 503 &&
+            JSON.parse(f14Overflow.text)?.error?.code === 'RPC_QUEUE_FULL' &&
+            f14Healthy.status === 200 &&
+            JSON.parse(f14Healthy.text)?.data?.from === 'healthy',
+          'F14: 单扩展挂死打满 512 队列立即熔断 503 RPC_QUEUE_FULL，绝不饿死健康备扩展并发 200',
+          `overflow=${f14Overflow.status}/${JSON.parse(f14Overflow.text)?.error?.code} healthy=${f14Healthy.status}`,
+        );
+      } finally {
+        try {
+          healthyWs?.sock?.destroy();
+        } catch {}
+        try {
+          hungWs?.sock?.destroy();
+        } catch {}
+        try {
+          fBridge.child.kill('SIGKILL');
+        } catch {}
+      }
+    }
+
+    // 20.4 性能与稳定性加固回归（FocusEmulation 并发引用计数、O(1) 环形缓冲、预编码 Mock、WS 握手看门狗）
+    {
+      const stateMod20 = await import(new URL('../extension/src/state.js', import.meta.url).href);
+      const actMod20 = await import(new URL('../extension/src/actions.js', import.meta.url).href);
+      const cdpMod20 = await import(new URL('../extension/src/cdp.js', import.meta.url).href);
+      const wsMod20 = await import(new URL('../extension/src/ws-client.js', import.meta.url).href);
+
+      const prevChrome20b = globalThis.chrome;
+      const cdpSeq = [];
+      let evtCb = null;
+      let fulfillCaptured = null;
+      globalThis.chrome = {
+        tabs: {
+          get: async (id) => ({ id, windowId: 1, active: true, status: 'complete', discarded: false, frozen: false }),
+        },
+        scripting: {
+          executeScript: async () => [{ frameId: 0, result: { activeTag: 'input', focusedEditable: true, hasFocus: true } }],
+        },
+        debugger: {
+          attach: async () => {},
+          detach: async () => {},
+          getTargets: async () => [{ tabId: 2099, attached: true }],
+          sendCommand: async ({ tabId }, method, params) => {
+            cdpSeq.push({ tabId, method, params });
+            if (method === 'Input.insertText') await sleep(25);
+            if (method === 'Fetch.fulfillRequest') fulfillCaptured = params;
+            return {};
+          },
+          onEvent: { addListener: (fn) => (evtCb = fn) },
+          onDetach: { addListener: () => {} },
+        },
+      };
+      try {
+        // 并发重叠 type + press 同 Tab：FocusEmulation 仅在 0->1 开启一次、1->0 关闭一次，绝不过早失焦
+        await Promise.all([
+          actMod20.handleActionRpc('type', { tabId: 2099, text: 'hi' }),
+          actMod20.handleActionRpc('press', { tabId: 2099, key: 'Enter' }),
+        ]);
+        const emuCalls = cdpSeq.filter((c) => c.method === 'Emulation.setFocusEmulationEnabled').map((c) => c.params?.enabled);
+        const refCleared = !stateMod20.focusEmulationRefCount.has(2099);
+
+        // O(1) head 游标环形缓冲（netState / consoleState）压满 3 倍容量后读取严格保序、无残留并可清空
+        cdpMod20.registerDebuggerListeners();
+        await cdpMod20.handleCdpRpc('net.start', { tabId: 2099, max: 20 });
+        await cdpMod20.handleCdpRpc('console.start', { tabId: 2099, max: 20 });
+        for (let i = 1; i <= 65; i++) {
+          evtCb({ tabId: 2099 }, 'Network.requestWillBeSent', {
+            requestId: `req-${i}`,
+            request: { url: `https://ring.test/${i}`, method: 'GET' },
+            type: 'Fetch',
+          });
+          evtCb({ tabId: 2099 }, 'Runtime.consoleAPICalled', {
+            type: 'log',
+            args: [{ value: `log-${i}` }],
+          });
+        }
+        const netList = await cdpMod20.handleCdpRpc('net.list', { tabId: 2099, limit: 50 });
+        const conList = await cdpMod20.handleCdpRpc('console.list', { tabId: 2099, limit: 50 });
+        const ns2099 = stateMod20.netState.get(2099);
+        const netCleared = await cdpMod20.handleCdpRpc('net.list', { tabId: 2099, clear: true });
+        const netAfterClear = await cdpMod20.handleCdpRpc('net.list', { tabId: 2099 });
+
+        // 预编码 Mock 规则命中直接透传预编码 Base64 与状态码
+        await cdpMod20.handleCdpRpc('mock.add', {
+          tabId: 2099,
+          urlPattern: '*ring.test/mock*',
+          status: 202,
+          headers: { 'x-mock': 'pre' },
+          body: 'hello-预编码',
+        });
+        evtCb({ tabId: 2099 }, 'Fetch.requestPaused', {
+          requestId: 'fp-2099',
+          request: { url: 'https://ring.test/mock/1', method: 'GET', headers: {} },
+        });
+        const decodedMockBody = fulfillCaptured?.body ? Buffer.from(fulfillCaptured.body, 'base64').toString('utf8') : '';
+
+        // ws-client connectTimer 握手看门狗在 clearTimers 时可靠清理
+        wsMod20.clearTimers();
+        const noDanglingConnectTimer = stateMod20.wsState.connectTimer === null;
+
+        assert(
+          emuCalls.join(',') === 'true,false' &&
+            refCleared &&
+            netList.items.length === 20 &&
+            netList.items[0].requestId === 'req-46' &&
+            netList.items[19].requestId === 'req-65' &&
+            ns2099.byId.size === 0 &&
+            netCleared.count === 20 &&
+            netAfterClear.items.length === 0 &&
+            conList.items.length === 20 &&
+            conList.items[0].text === 'log-46' &&
+            conList.items[19].text === 'log-65' &&
+            fulfillCaptured?.responseCode === 202 &&
+            decodedMockBody === 'hello-预编码' &&
+            noDanglingConnectTimer,
+          '性能与稳定性回归：FocusEmulation 并发引用计数、O(1) 环形淘汰保序、Mock 预编码与 WS 看门狗全部通过',
+          `emu=${emuCalls.join(',')} net=${netList.items[0]?.requestId}..${netList.items[19]?.requestId} con=${conList.items[0]?.text}..${conList.items[19]?.text} mock=${fulfillCaptured?.responseCode}/${decodedMockBody}`,
+        );
+      } finally {
+        stateMod20.clearTabState(2099);
+        globalThis.chrome = prevChrome20b;
+      }
     }
   }
 

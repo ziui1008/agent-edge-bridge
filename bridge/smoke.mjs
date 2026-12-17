@@ -77,7 +77,7 @@ const main = async () => {
   const extV16Plus = verAtLeast(extVer, 1, 6);
   const extV17 = verAtLeast(extVer, 1, 7);
   const extV18Plus = verAtLeast(extVer, 1, 8);
-  check('桥在线', h.ok === true && h.version === '2.2.2' && /^2\./.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
+  check('桥在线', h.ok === true && /^2\.\d+\.\d+/.test(h.version || ''), `bridge v${h.version} node ${h.node}`);
   check('扩展已连接', h.extensionConnected === true, `ext v${extVer}${h.extensionCount > 1 ? ` (共${h.extensionCount}实例)` : ''}`);
 
   const tabs = await listTabs();

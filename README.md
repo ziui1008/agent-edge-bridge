@@ -25,7 +25,7 @@ Traditional browser automation (Playwright, Puppeteer, headless Chromium) spawns
 
 **Agent Edge Bridge** connects directly to your **running Microsoft Edge and Google Chrome** via a lightweight native MV3 extension and a pure Node.js (`>=18`) loopback bridge (`127.0.0.1`). Your cookies, SSO sessions, extensions, and tabs stay untouched — and multiple AI agents can work in parallel across separate tabs in the same window.
 
-| Capability | Headless / Playwright | Agent Edge Bridge (`v2.2.2`) |
+| Capability | Headless / Playwright | Agent Edge Bridge (`v2.2.2-alpha`) |
 | --- | --- | --- |
 | Uses your real, already-logged-in browser | No (fresh profile / restart required) | **Yes — zero restart, zero re-login** |
 | Avoids Chrome's yellow "debugging this browser" bar | No (always CDP-attached) | **Yes — 90% of read/fill/sniff ops run zero-bar (`chrome.scripting`)** |
@@ -115,10 +115,12 @@ flowchart LR
 - **Multi-Agent Concurrency, Dual-Browser Routing & Tiered Tab Wakeup**
   - **Composite Leases (`${clientId}:${tabId}`)**: `tab.claim` locks a background tab (`autoDiscardable: false`, `409` conflict protection including `tabId="active"` bypass prevention) while distinct tabs execute 100% in parallel.
   - **Tiered Tab Wakeup**: `frozen` tabs auto-wake losslessly without reload; `discarded` tabs fail fast (`<500 ms`, `TAB_DISCARDED`) unless `wake: true` is passed.
-- **Security-First & Hardened Performance (`v2.0.1`–`v2.2.2`)**
-  - **Loopback-Only, Default HTTP Bearer Auth, TOFU Allowlist & Anti-Hijack**: Auto-generates `~/.agent-edge-bridge/token` (`0600`, atomic `flag: 'wx'`); **all HTTP control endpoints (`/rpc`, `/tabs`, `/shot`, `/trace`, `/allow-ext`, `/shutdown`, `/v2/*`) require Bearer / `X-Bridge-Token` by default** (query `?token=` disabled by default, unauthenticated `/health` sanitized, opt-in `--compat-v1-no-auth` for legacy clients). Supports Trust-On-First-Use extension pinning (`--tofu-allow-ext`, `edge-ctl allow-ext add|list|remove|pin-connected|tofu`), strict trust-rank primary anti-hijack protection, hardened `Host` validation, and `download.start` URL scheme allowlist.
-  - **Element-Driven Interactions & Structured Errors (`v2.2.1`–`v2.2.2`)**: `drag` supports `fromSelector`/`toSelector`, `fromRef`/`toRef`, and semantic locators with auto-scroll; `file.upload` pierces Open Shadow DOM (`>>>` / `shadowPath`) and cross-origin iframes via CDP `backendNodeId`; `dom.wait` supports composite `anyOf` branches; structured `{ code, retryable, hint }` errors propagate cleanly across Bridge v1/v2, `/trace`, `client.mjs`, and MCP; Windows file relocation retries transient `EBUSY`/`EPERM` locks and falls back on cross-volume `EXDEV`. Also includes `click` `strict: true` + instant modal resolution, background `press`/`type` focus lock, `mock_add` glob/regex validation, exact-first `select`, and `richMode: 'html'`.
-  - **Sub-Millisecond Hot Path**: Word-aligned `Uint32Array` WebSocket XOR unmasking (~12 GB/s, 8 MB frame in `0.62 ms`), in-memory token cache (`0.28 ms/req` on `/v2/health`), 5 s Pong dead-peer failover, O(N) MCP stdio framing, and non-blocking async `ffmpeg` remux.
+- **Security-First & Hardened Performance (`v2.0.1`–`v2.2.2-alpha`)**
+  - **Loopback-Only, Default HTTP Bearer Auth, TOFU Allowlist & Anti-Hijack**: Auto-generates `~/.agent-edge-bridge/token` (`0600`, atomic `flag: 'wx'`); **all HTTP control endpoints (`/rpc`, `/tabs`, `/shot`, `/trace`, `/allow-ext`, `/shutdown`, `/v2/*`) require Bearer / `X-Bridge-Token` by default** (query `?token=` disabled by default, unauthenticated `/health` sanitized, opt-in `--compat-v1-no-auth` for legacy clients). Supports Trust-On-First-Use extension pinning (`--tofu-allow-ext`, `edge-ctl allow-ext add|list|remove|pin-connected|tofu`), strict trust-rank primary anti-hijack protection, hardened `Host` validation, RFC 6455 WebSocket handshake compliance, strict JSON root validation, and `download.start` / `nav` URL scheme allowlists.
+  - **H1–H4 & F1–F20 Deep Hardening (`v2.2.2-alpha`)**: `tab.close active` and multi-window active routing resolve via `tab.resolveActive` / `lastFocusedWindow` with fail-closed `409 TAB_LOCKED` enforcement; `allowSharedRead` restricts `page.fetch` strictly to read-only bodyless `GET`/`HEAD`; oversized `>32 MB` WS frames stream-drop cleanly with per-RPC `413 PAYLOAD_TOO_LARGE` while keeping WS and concurrent RPCs alive (plus extension `>24 MB` outbound cap); per-connection `512` RPC queue isolation (`503 RPC_QUEUE_FULL`) prevents a hung extension from starving a healthy standby; `file.upload` pre-validates file paths, `click`/`dom.click` throw `ELEMENT_DISABLED`, `dom.fill` verifies CDP fallback read-back, `type`/`press`/`keys` use single-flight refcounted `FocusEmulation`, `dom.wait` uses frame-swap-resilient slice polling, `nav.history` falls back to CDP history entries, and `evaluate()` never retries non-idempotent timeouts.
+  - **Element-Driven Interactions & Structured Errors (`v2.2.1`–`v2.2.2-alpha`)**: `drag` supports `fromSelector`/`toSelector`, `fromRef`/`toRef`, and semantic locators with auto-scroll; `file.upload` pierces Open Shadow DOM (`>>>` / `shadowPath`) and cross-origin iframes via CDP `backendNodeId`; `dom.wait` supports composite `anyOf` branches; structured `{ code, retryable, hint }` errors propagate cleanly across Bridge v1/v2, `/trace`, `client.mjs`, and MCP; Windows file relocation retries transient `EBUSY`/`EPERM` locks and falls back on cross-volume `EXDEV`. Also includes `click` `strict: true` + instant modal resolution, background `press`/`type` focus lock, `mock_add` glob/regex + status validation, exact-first `select`, and `richMode: 'html'`.
+  - **Sub-Millisecond Hot Path & Extreme Stability (`v2.2.2-alpha`)**: Word-aligned `Uint32Array` WebSocket XOR unmasking (~12 GB/s, 8 MB frame in `0.62 ms`), O(1) fixed-size ring buffers (`rpcTrace`, `netState`, `consoleState`, `lightNet`), pre-encoded CDP Fetch mock responses (~500× faster burst), zero post-win `captureWithPrimer` drain stall (consecutive screenshots ~28–104 ms with zero 1.5s spikes), fast-path Snapshot `fastText` & `locator.role` short-circuiting, adaptive `dom.wait` polling (`30 → 60 → 120 ms`), 10 s WS handshake watchdog, 5 s Pong dead-peer failover, O(N) MCP stdio framing, and non-blocking async `ffmpeg` remux.
+  - **MCP 2025-03-26+ Tool Annotations (`10/10` Tools)**: Every MCP tool exposes explicit boolean `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` annotations (plus `title`) matching worst-case handler behavior; `edge_read(mode="fetch")` strictly enforces read-only bodyless `GET`/`HEAD` (`readOnlyHint: true`), routing write fetches to `edge_rpc(method="page.fetch")` or `edge_eval`.
   - **Built-In AI Agent Skill Playbook**: Ships [skill/edge-browser-control/SKILL.md](./skill/edge-browser-control/SKILL.md) + progressive [references/cli-and-mcp-reference.md](./skill/edge-browser-control/references/cli-and-mcp-reference.md) so AI agents automatically follow L1→L2 escalation, `light_net → fetch`, `diff: true`, and batched `steps[]`.
 
 ---
@@ -128,7 +130,7 @@ flowchart LR
 | Tool | What It Does |
 | --- | --- |
 | `edge_tabs` | `list` (`discarded`/`frozen`/`autoDiscardable`), `health`, `trace` (p50/p95 RPC stats), `open`/`close`/`close_blanks`, `activate`/`focus`/`back`/`forward`/`reload`, `claim`/`release`/`leases`, `detach`/`detach_all` |
-| `edge_read` | Zero-bar `read`, `snapshot` (`diff`, `locator`, `viewportOnly`, `rootSelector`, Shadow DOM & iframes), logged-in `fetch`, `storage`, `cookies` |
+| `edge_read` | Zero-bar read-only `read`, `snapshot` (`diff`, `locator`, `viewportOnly`, `rootSelector`, Shadow DOM & iframes), logged-in `fetch` (`GET`/`HEAD`, no body), `storage`, `cookies` (`readOnlyHint: true`) |
 | `edge_act` | Single step or batched `steps[]` (`autoWaitMs`, `locator`, `wake`): `nav`, `fill`/`fill_ref`, `select`, `dom_click`, `click*`/`hover*`, `drag`, `upload`, `type`, `press`, `scroll`, `wait`, `dialog_*`, `storage_set`, `detach` |
 | `edge_shot` | Primer-stabilized screenshots (`mark: true` Set-of-Mark, `ref`/`selector`/`clip`, `fullPage`, `jpeg`/`png`) or PDF export (`format: "pdf"`) |
 | `edge_net` | Zero-bar `light_net_*`, CDP `net_*`, CDP Fetch `mock_add`/`mock_list`/`mock_clear`, and `console_*` |
@@ -159,7 +161,7 @@ edge-ctl detach --all
 ```
 
 ```bash
-npm test           # Isolated offline security, MV3 ESM, CLI/MCP & packaging suite (102 assertions)
+npm test           # Isolated offline security, MV3 ESM, H1-H4/F1-F20, CLI/MCP & packaging suite (Sections [1]-[20])
 npm run mcp-test   # Live Stdio MCP end-to-end test
 npm run smoke      # Live browser smoke test
 npm run pack:extension  # Build store-ready deterministic MV3 ZIP + SHA256SUMS.txt
@@ -212,7 +214,10 @@ agent-edge-bridge/
 - **Snapshot 3.0 增量省 Token**：支持 `diff: true`（仅返回 `added`/`changed`/`removed`，交互后立省 80–95% Token）、语义 `locator`（`role/name/label/text`）、12 层嵌套 Shadow DOM（`>>>` 穿透）、跨域 `iframe` 与虚拟滚动容器提示；`edge_act` 支持 `steps[]` 多步合批与智能自愈降级（富文本编辑器自动切 CDP、遮挡自动回退 DOM 点击）。
 - **接口捷径流、CDP Fetch Mock 与媒体/下载闭环**：先用零黄条 `light_net_*` 探明页面 API，再用 `edge_read(fetch)` 携带 Cookie 毫秒直取；支持 `mock_add` 拦截伪造 JSON/屏蔽埋点；支持静默抓取音频与 HLS `.m3u8`（AES-128 解密 + 异步 `ffmpeg` 无损转封）及受登录态保护的文件下载（严格隔离清理）。
 - **双浏览器确定性路由 & 同窗口多 Agent 并发**：Edge（`edge-bridge`）与 Chrome（`chrome-bridge`）共桥在线零串台；`${clientId}:${tabId}` 复合租约（`409` 越权拦截）+ 同 Tab 串行/跨 Tab 全并发；`frozen` 标签页无损瞬切唤醒、`discarded` 标签页快速失败或按需 `--wake` 重载。
-- **性能与安全双加固（`v2.0.1`–`v2.2.2`）**：4 字节对齐 `Uint32Array` WebSocket 解掩码（~12 GB/s，8 MB 帧仅 `0.62 ms`）、内存令牌缓存（`/v2/health` `0.31 ms/req`）、默认对全部 HTTP 控制端点（含 v1 `/rpc`/`/tabs`/`/shot`/`/trace`/`/allow-ext`/`/shutdown` 与 `/v2/*`）强制 Bearer 令牌鉴权；支持 TOFU 扩展白名单钉住（`--tofu-allow-ext` / `edge-ctl allow-ext`）与信任分级主通道防劫持；支持元素驱动 `drag`、Shadow DOM / 跨源 iframe 穿透 `upload`、复合 `wait` `anyOf`、全链路结构化错误（`code`/`retryable`/`hint`）、Windows `EBUSY`/`EXDEV` 文件迁移容错与 `npm run verify:release` 发布门禁，内置实战级 AI Agent Skill 手册（[SKILL.md](./skill/edge-browser-control/SKILL.md)）。
+- **性能、安全与 MCP 规范全维加固（`v2.0.1`–`v2.2.2-alpha`）**：
+  - **安全与协议合规**：默认全 HTTP 控制端点强制 Bearer 鉴权、TOFU 扩展白名单钉住（`--tofu-allow-ext` / `edge-ctl allow-ext`）与信任分级主通道防劫持；补齐 `tab.close active` / 多窗 `tab.resolveActive` 租约对齐（fail-closed `409`）、`allowSharedRead` 严控只读 `page.fetch`、超 32 MB WS 帧流式丢弃单点 `413` 不踢断连接（扩展侧 >24 MB 主动拦截）、单连接 512 队列熔断（`503 RPC_QUEUE_FULL`）隔离挂死扩展、RFC 6455 握手与 JSON 根对象严格校验、全链路参数边界校验与结构化错误（`code`/`retryable`/`hint`）。
+  - **极致性能与稳定性**：4 字节对齐 `Uint32Array` 解掩码（~12 GB/s）、`rpcTrace`/`netState`/`consoleState`/`lightNet` 全 O(1) 环形缓冲、CDP Fetch Mock 预编码（3,000 次突发提速 ~500×）、`captureWithPrimer` 消除赢家后 150ms 尾延迟（实机 5 连截低至 `28–104 ms` 零尖刺）、`FocusEmulation` 并发单飞引用计数、`Snapshot 3.0` 节点快速路径与 `locator.role` 剪枝、`dom.wait` 抗导航切帧分片与自适应轮询、`ws-client` 10s 握手超时看门狗。
+  - **MCP 2025-03-26+ 工具注解（10/10 全覆盖）**：全部 10 个 MCP 工具均显式声明布尔型 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint` 与 `title`，其中 `edge_read(mode="fetch")` 严格限定只读无 body `GET`/`HEAD`（写请求走 `edge_rpc(method="page.fetch")` 或 `edge_eval`），内置实战级 AI Agent Skill 手册（[SKILL.md](./skill/edge-browser-control/SKILL.md)）。
 
 ### 30 秒快速上手
 

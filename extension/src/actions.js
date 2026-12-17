@@ -1,6 +1,6 @@
 // src/actions.js — R5 动作引擎自愈（autoWaitMs / CDP↔DOM 智能回退）、后台连截稳态 captureWithPrimer 与交互 RPC（零 chrome.* 顶层调用）
 
-import { shotState, dialogWaiters, snapshotRefs } from './state.js';
+import { shotState, dialogWaiters, snapshotRefs, focusEmulationRefCount } from './state.js';
 import { sleep, execLight, execLightFrame, execLightFrames } from './utils.js';
 import { cdp, ensureAttached, ensureDomain } from './cdp.js';
 import { withWindowFocusLock, ensureTabAwake } from './tabs.js';
@@ -9,20 +9,45 @@ import { pageGetIframeOffsetFunc, pageLocateFunc, waitForInteractive } from './s
 /**
  * 在不抢占用户 OS 窗口焦点的前提下，通过 CDP Emulation.setFocusEmulationEnabled
  * 激活目标页面的渲染合成与输入分发，根治 Edge/Chrome 后台窗口 Input.dispatchMouseEvent 挂死。
+ * 使用按 tabId 引用计数：嵌套或重叠调用复用同一模拟态，仅在 0->1 开启、1->0 关闭，消除重复往返与过早失焦。
  */
 async function withFocusEmulation(tabId, fn) {
   let emulated = false;
-  try {
-    await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
-    emulated = true;
-  } catch {
-    emulated = false;
+  let entry = focusEmulationRefCount.get(tabId);
+  if (entry) {
+    entry.count++;
+    emulated = await entry.enablePromise;
+    if (!emulated) {
+      entry.count--;
+      if (entry.count <= 0 && focusEmulationRefCount.get(tabId) === entry) {
+        focusEmulationRefCount.delete(tabId);
+      }
+    }
+  } else {
+    entry = { count: 1, enablePromise: null };
+    entry.enablePromise = cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+      .then(() => true)
+      .catch(() => false);
+    focusEmulationRefCount.set(tabId, entry);
+    emulated = await entry.enablePromise;
+    if (!emulated) {
+      entry.count--;
+      if (entry.count <= 0 && focusEmulationRefCount.get(tabId) === entry) {
+        focusEmulationRefCount.delete(tabId);
+      }
+    }
   }
   try {
     return await fn(emulated);
   } finally {
     if (emulated) {
-      await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+      entry.count--;
+      if (entry.count <= 0) {
+        if (focusEmulationRefCount.get(tabId) === entry) {
+          focusEmulationRefCount.delete(tabId);
+        }
+        await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+      }
     }
   }
 }
@@ -177,12 +202,12 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 220, 
   }
 
   if (st.pendingDrain) {
-    await Promise.race([st.pendingDrain, sleep(150)]);
+    await Promise.race([st.pendingDrain, sleep(25)]);
   }
 
   const now = Date.now();
   const warm = st.lastSuccessAt > 0 && now - st.lastSuccessAt < 4000 && st.consecutiveSlow === 0;
-  const effectivePrimerMs = warm ? Math.max(primerMs, 360) : primerMs;
+  const effectivePrimerMs = warm ? Math.max(primerMs, 180) : primerMs;
 
   const t0 = Date.now();
   let err1 = null;
@@ -251,7 +276,7 @@ export async function captureWithPrimer(tabId, captureParams, { primerMs = 220, 
         raceTimer = setTimeout(() => reject(new Error(`captureWithPrimer 超时 ${timeoutMs}ms`)), timeoutMs);
       }),
     ]);
-    await Promise.race([drainRef, sleep(150)]);
+    // 赢家帧已返回时不再阻塞等待败者收尾，由后台 drainRef 异步自清 pendingDrain，消除每次引子加速额外的 150ms 尾延迟
     succeeded = true;
     st.lastSuccessAt = Date.now();
     return winRes;
@@ -845,6 +870,17 @@ export function pageDomClickFunc(target, locator) {
   }
   if (!found) return { clicked: false, notFound: true };
   const { el, win, inFrame, inShadow } = found;
+  let elDisabled = el.disabled === true;
+  if (!elDisabled && typeof el.matches === 'function') {
+    try {
+      elDisabled = el.matches(':disabled');
+    } catch {
+      /* ignore */
+    }
+  }
+  if (elDisabled) {
+    return { clicked: false, disabled: true, reason: 'disabled', tag: el.tagName.toLowerCase() };
+  }
   try {
     el.scrollIntoView({ block: 'center', inline: 'center' });
   } catch {
@@ -962,6 +998,17 @@ export function pageDomClickAtFunc(x, y) {
   }
 
   if (!el) return { clicked: false };
+  let elDisabled = el.disabled === true;
+  if (!elDisabled && typeof el.matches === 'function') {
+    try {
+      elDisabled = el.matches(':disabled');
+    } catch {
+      /* ignore */
+    }
+  }
+  if (elDisabled) {
+    return { clicked: false, disabled: true, reason: 'disabled', tag: el.tagName.toLowerCase() };
+  }
   try {
     if (typeof el.focus === 'function') el.focus({ preventScroll: true });
   } catch {
@@ -1263,7 +1310,7 @@ export function pageCheckIframeHostOcclusionFunc(px, py) {
   return { checked: true, occluded: hit.tagName !== 'IFRAME', hitTag: hit.tagName ? hit.tagName.toLowerCase() : '' };
 }
 
-export function pageDomFillFunc(target, text, clear, locator, richMode = 'text') {
+export function pageDomFillFunc(target, text, clear, locator, richMode = 'text', verifyOnly = false) {
   const MAX_DEPTH = 12;
   const SKIP_SUBTREE = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, SVG: 1, MATH: 1, HEAD: 1, OPTION: 1, OPTGROUP: 1 };
 
@@ -1511,6 +1558,25 @@ export function pageDomFillFunc(target, text, clear, locator, richMode = 'text')
     return false;
   }
 
+  const nonTextInput = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden']);
+  const isNativeText =
+    el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !nonTextInput.has(String(el.type || 'text').toLowerCase()));
+
+  if (verifyOnly === true) {
+    const curVal = isNativeText ? String(el.value ?? '') : String(el.textContent ?? '');
+    return {
+      found: true,
+      tag,
+      value: curVal,
+      length: curVal.length,
+      readOnly: !!el.readOnly,
+      disabled: !!el.disabled,
+      maxLength: typeof el.maxLength === 'number' ? el.maxLength : -1,
+      isContentEditable: !!el.isContentEditable,
+      isNativeText,
+    };
+  }
+
   if (isCustomEditor(el)) {
     const { cx, cy } = computeFallbackCoords();
     return {
@@ -1526,11 +1592,33 @@ export function pageDomFillFunc(target, text, clear, locator, richMode = 'text')
     };
   }
 
-  const nonTextInput = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden']);
-  const isNativeText =
-    el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !nonTextInput.has(String(el.type || 'text').toLowerCase()));
-
   if (isNativeText) {
+    if (el.disabled === true) {
+      return {
+        found: true,
+        filled: false,
+        disabled: true,
+        reason: 'disabled',
+        tag,
+        length: String(el.value ?? '').length,
+        inFrame: !!inFrame,
+        inShadow: !!inShadow,
+        ...(window !== window.top ? { frameUrl: location.href } : {}),
+      };
+    }
+    if (el.readOnly === true) {
+      return {
+        found: true,
+        filled: false,
+        readOnly: true,
+        reason: 'readonly',
+        tag,
+        length: String(el.value ?? '').length,
+        inFrame: !!inFrame,
+        inShadow: !!inShadow,
+        ...(window !== window.top ? { frameUrl: location.href } : {}),
+      };
+    }
     try {
       if (typeof el.focus === 'function') el.focus({ preventScroll: true });
       el.dispatchEvent(new win.FocusEvent('focus', { bubbles: false, composed: true }));
@@ -1718,6 +1806,19 @@ export async function handleActionRpc(method, params) {
       if (!res || res.found === false || res.notFound === true) {
         throw new Error(`找不到元素: ${params.selector || JSON.stringify(params.locator)}`);
       }
+      if (res.filled === false && res.editable !== false) {
+        return {
+          filled: false,
+          reason: res.reason || 'not_editable',
+          via: 'dom',
+          tag: res.tag,
+          length: res.length ?? 0,
+          inFrame: !!res.inFrame,
+          inShadow: !!res.inShadow,
+          ...(res.frameId != null ? { frameId: res.frameId } : {}),
+          ...(res.frameUrl ? { frameUrl: res.frameUrl } : {}),
+        };
+      }
       if (res.editable === false) {
         let cx = res.cx;
         let cy = res.cy;
@@ -1730,66 +1831,115 @@ export async function handleActionRpc(method, params) {
         }
         const doCdpFill = async (_switched, abortState) => {
           if (abortState?.aborted) throw new Error('dom.fill CDP 焦点锁已超时中止');
-          await cdp(params.tabId, 'Input.dispatchMouseEvent', {
-            type: 'mousePressed',
-            x: Math.round(cx),
-            y: Math.round(cy),
-            button: 'left',
-            clickCount: 1,
-            buttons: 1,
+          await withFocusEmulation(params.tabId, async () => {
+            await cdp(params.tabId, 'Input.dispatchMouseEvent', {
+              type: 'mousePressed',
+              x: Math.round(cx),
+              y: Math.round(cy),
+              button: 'left',
+              clickCount: 1,
+              buttons: 1,
+            });
+            await cdp(params.tabId, 'Input.dispatchMouseEvent', {
+              type: 'mouseReleased',
+              x: Math.round(cx),
+              y: Math.round(cy),
+              button: 'left',
+              clickCount: 1,
+              buttons: 0,
+            });
+            if (abortState?.aborted) throw new Error('dom.fill CDP 焦点锁已超时中止');
+            if (clear !== false) {
+              await cdp(params.tabId, 'Input.dispatchKeyEvent', {
+                type: 'keyDown',
+                key: 'a',
+                code: 'KeyA',
+                windowsVirtualKeyCode: 65,
+                nativeVirtualKeyCode: 65,
+                modifiers: 2,
+              });
+              await cdp(params.tabId, 'Input.dispatchKeyEvent', {
+                type: 'keyUp',
+                key: 'a',
+                code: 'KeyA',
+                windowsVirtualKeyCode: 65,
+                nativeVirtualKeyCode: 65,
+                modifiers: 2,
+              });
+              await cdp(params.tabId, 'Input.dispatchKeyEvent', {
+                type: 'keyDown',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+                nativeVirtualKeyCode: 8,
+                modifiers: 0,
+              });
+              await cdp(params.tabId, 'Input.dispatchKeyEvent', {
+                type: 'keyUp',
+                key: 'Backspace',
+                code: 'Backspace',
+                windowsVirtualKeyCode: 8,
+                nativeVirtualKeyCode: 8,
+                modifiers: 0,
+              });
+            }
+            if (text) {
+              await cdp(params.tabId, 'Input.insertText', { text });
+            }
           });
-          await cdp(params.tabId, 'Input.dispatchMouseEvent', {
-            type: 'mouseReleased',
-            x: Math.round(cx),
-            y: Math.round(cy),
-            button: 'left',
-            clickCount: 1,
-            buttons: 0,
-          });
-          if (abortState?.aborted) throw new Error('dom.fill CDP 焦点锁已超时中止');
-          if (clear !== false) {
-            await cdp(params.tabId, 'Input.dispatchKeyEvent', {
-              type: 'keyDown',
-              key: 'a',
-              code: 'KeyA',
-              windowsVirtualKeyCode: 65,
-              nativeVirtualKeyCode: 65,
-              modifiers: 2,
-            });
-            await cdp(params.tabId, 'Input.dispatchKeyEvent', {
-              type: 'keyUp',
-              key: 'a',
-              code: 'KeyA',
-              windowsVirtualKeyCode: 65,
-              nativeVirtualKeyCode: 65,
-              modifiers: 2,
-            });
-            await cdp(params.tabId, 'Input.dispatchKeyEvent', {
-              type: 'keyDown',
-              key: 'Backspace',
-              code: 'Backspace',
-              windowsVirtualKeyCode: 8,
-              nativeVirtualKeyCode: 8,
-              modifiers: 0,
-            });
-            await cdp(params.tabId, 'Input.dispatchKeyEvent', {
-              type: 'keyUp',
-              key: 'Backspace',
-              code: 'Backspace',
-              windowsVirtualKeyCode: 8,
-              nativeVirtualKeyCode: 8,
-              modifiers: 0,
-            });
-          }
-          if (text) {
-            await cdp(params.tabId, 'Input.insertText', { text });
-          }
         };
         const t = await chrome.tabs.get(params.tabId).catch(() => null);
         if (t && !t.active) {
           await withWindowFocusLock(params.tabId, doCdpFill, { restoreFocus: true, timeoutMs: 12000 });
         } else {
           await doCdpFill();
+        }
+        // 回读校验实际值，防止 readonly / type=number 非法值 / 顽固受控框被拒写后误报 filled: true
+        const after = await execLightFrames(
+          params.tabId,
+          pageDomFillFunc,
+          [target, text, clear, params.locator || null, richMode, true],
+          {
+            world: 'MAIN',
+            frameId: res.frameId ?? params.frameId ?? null,
+            allFrames: params.allFrames !== false,
+          },
+        ).catch(() => null);
+        if (after && after.found && (after.isNativeText || after.isContentEditable)) {
+          const actual = String(after.value ?? '');
+          const truncatedByMaxLen =
+            clear !== false &&
+            after.maxLength > 0 &&
+            text.length > after.maxLength &&
+            actual === text.slice(0, after.maxLength);
+          const matched = clear !== false ? actual === text || truncatedByMaxLen : text === '' || actual.includes(text);
+          if (!matched) {
+            return {
+              filled: false,
+              reason: after.readOnly ? 'readonly' : after.disabled ? 'disabled' : 'value_not_updated',
+              via: 'cdp',
+              fallbackReason: res.reason || 'non_standard_element',
+              tag: res.tag,
+              length: actual.length,
+              actualLength: actual.length,
+              inFrame: !!res.inFrame,
+              inShadow: !!res.inShadow,
+              ...(res.frameId != null ? { frameId: res.frameId } : {}),
+              ...(res.frameUrl ? { frameUrl: res.frameUrl } : {}),
+            };
+          }
+          return {
+            filled: true,
+            via: 'cdp',
+            fallbackReason: res.reason || 'non_standard_element',
+            tag: res.tag,
+            length: actual.length,
+            ...(truncatedByMaxLen ? { truncated: true } : {}),
+            inFrame: !!res.inFrame,
+            inShadow: !!res.inShadow,
+            ...(res.frameId != null ? { frameId: res.frameId } : {}),
+            ...(res.frameUrl ? { frameUrl: res.frameUrl } : {}),
+          };
         }
         return {
           filled: true,
@@ -1875,6 +2025,9 @@ export async function handleActionRpc(method, params) {
         frameId: params.frameId ?? null,
         allFrames: params.allFrames !== false,
       });
+      if (res && res.disabled) {
+        throw new Error(`ELEMENT_DISABLED: 目标元素处于 disabled 状态，无法点击 (${params.selector || JSON.stringify(params.locator)})`);
+      }
       if (!res || !res.clicked) throw new Error(`找不到元素: ${params.selector || JSON.stringify(params.locator)}`);
       return { ...res, via: res.via || 'dom', trusted: false };
     }
@@ -1912,7 +2065,7 @@ export async function handleActionRpc(method, params) {
       try {
         const r = await captureWithPrimer(params.tabId, captureParams, {
           primerMs,
-          timeoutMs: params.fullPage ? 3000 : 1500,
+          timeoutMs: params.fullPage ? 3200 : 2200,
         });
         return { data: r.data, format, switchedFocus: false };
       } catch (e) {
@@ -2006,6 +2159,9 @@ export async function handleActionRpc(method, params) {
           allFrames: true,
         });
         if (!loc) throw new Error(`找不到元素: ${selector || JSON.stringify(locator)}`);
+        if (loc.disabled) {
+          throw new Error(`ELEMENT_DISABLED: 目标元素处于 disabled 状态，无法点击 (${selector || JSON.stringify(locator)})`);
+        }
         px = loc.cx;
         py = loc.cy;
         if (loc.frameId != null && loc.frameId !== 0) {
@@ -2273,16 +2429,19 @@ export async function handleActionRpc(method, params) {
             frameId: resolvedFrameId ?? null,
             allFrames: true,
           });
+          if (res && res.disabled) throw new Error(`ELEMENT_DISABLED: 目标元素处于 disabled 状态，无法点击 (${selector || JSON.stringify(locator)})`);
           if (!res || !res.clicked) throw new Error(`找不到元素: ${selector || JSON.stringify(locator)}`);
           return { ...res, via: res.via || 'dom', trusted: false };
         }
         if (resolvedFrameId != null && resolvedFrameId !== 0) {
           const off = await getFrameOff();
           const res = await execLightFrame(tabId, resolvedFrameId, pageDomClickAtFunc, [px - off.left, py - off.top], 'MAIN');
+          if (res && res.disabled) throw new Error(`ELEMENT_DISABLED: 坐标 (${px}, ${py}) 命中的元素处于 disabled 状态`);
           if (!res || !res.clicked) throw new Error(`坐标 (${px}, ${py}) 未命中可点击元素`);
           return { ...res, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: res.via || 'dom-bg', trusted: false };
         }
         const res = await execLight(tabId, pageDomClickAtFunc, [px, py], 'MAIN');
+        if (res && res.disabled) throw new Error(`ELEMENT_DISABLED: 坐标 (${px}, ${py}) 命中的元素处于 disabled 状态`);
         if (!res || !res.clicked) throw new Error(`坐标 (${px}, ${py}) 未命中可点击元素`);
         return { ...res, via: res.via || 'dom-bg', trusted: false };
       }
@@ -2311,6 +2470,7 @@ export async function handleActionRpc(method, params) {
       if (resolvedFrameId != null && resolvedFrameId !== 0) {
         if (selector || locator) {
           const domRes = await execLightFrame(tabId, resolvedFrameId, pageDomClickFunc, [target, locator || null], 'MAIN').catch(() => null);
+          if (domRes && domRes.disabled) throw new Error(`ELEMENT_DISABLED: 目标元素处于 disabled 状态，无法点击 (${selector || JSON.stringify(locator)})`);
           if (domRes && domRes.clicked) {
             return { ...domRes, frameId: resolvedFrameId, inFrame: true, via: 'dom-bg', trusted: false };
           }
@@ -2323,11 +2483,13 @@ export async function handleActionRpc(method, params) {
           [px - off.left, py - off.top],
           'MAIN',
         ).catch(() => null);
+        if (domRes && domRes.disabled) throw new Error(`ELEMENT_DISABLED: 坐标 (${px}, ${py}) 命中的元素处于 disabled 状态`);
         if (domRes && domRes.clicked) {
           return { ...domRes, x: px, y: py, frameId: resolvedFrameId, inFrame: true, via: domRes.via || 'dom-bg', trusted: false };
         }
       } else {
         const domRes = await execLight(tabId, pageDomClickAtFunc, [px, py], 'MAIN').catch(() => null);
+        if (domRes && domRes.disabled) throw new Error(`ELEMENT_DISABLED: 坐标 (${px}, ${py}) 命中的元素处于 disabled 状态`);
         if (domRes && domRes.clicked) return { ...domRes, via: domRes.via || 'dom-bg', trusted: false };
       }
 
@@ -2789,10 +2951,40 @@ export async function handleActionRpc(method, params) {
     }
 
     case 'type': {
+      const inspectFocus = async () => {
+        return await execLight(
+          params.tabId,
+          () => {
+            let el = document.activeElement;
+            while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+            const tag = el && el.tagName ? el.tagName.toLowerCase() : '';
+            const nonText = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'hidden']);
+            const isEditable = !!(
+              el &&
+              ((el.tagName === 'TEXTAREA' && !el.disabled && !el.readOnly) ||
+                (el.tagName === 'INPUT' && !nonText.has(String(el.type || 'text').toLowerCase()) && !el.disabled && !el.readOnly) ||
+                el.isContentEditable)
+            );
+            return { activeTag: tag, focusedEditable: isEditable, hasFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : true };
+          },
+          [],
+          'MAIN',
+        ).catch(() => null);
+      };
       const runType = async (switched = false, abortState = null) => {
         if (abortState?.aborted) throw new Error('type 焦点锁已超时中止');
-        await cdp(params.tabId, 'Input.insertText', { text: params.text });
-        return { typed: params.text.length, ...(switched ? { activated: true } : {}) };
+        return await withFocusEmulation(params.tabId, async (emulated) => {
+          const focusInfo = await inspectFocus();
+          await cdp(params.tabId, 'Input.insertText', { text: params.text });
+          const noEditableFocus = !!(focusInfo && !focusInfo.focusedEditable);
+          return {
+            typed: noEditableFocus ? 0 : params.text.length,
+            ...(noEditableFocus ? { warning: 'no_editable_focus', focusedEditable: false } : focusInfo ? { focusedEditable: true } : {}),
+            ...(focusInfo && focusInfo.activeTag ? { activeTag: focusInfo.activeTag } : {}),
+            ...(emulated ? { focusEmulated: true } : {}),
+            ...(switched ? { activated: true } : {}),
+          };
+        });
       };
       const t = await chrome.tabs.get(params.tabId).catch(() => null);
       if (t && !t.active) {
@@ -2811,9 +3003,16 @@ export async function handleActionRpc(method, params) {
       const spec = parseKeyCombo(params.key);
       const runPress = async (switched = false, abortState = null) => {
         if (abortState?.aborted) throw new Error('press 焦点锁已超时中止');
-        await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...spec });
-        await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...spec });
-        return { pressed: params.key, trusted: true, ...(switched ? { activated: true } : {}) };
+        return await withFocusEmulation(params.tabId, async (emulated) => {
+          await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyDown', ...spec });
+          await cdp(params.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', ...spec });
+          return {
+            pressed: params.key,
+            trusted: true,
+            ...(emulated ? { focusEmulated: true } : {}),
+            ...(switched ? { activated: true } : {}),
+          };
+        });
       };
       const t = await chrome.tabs.get(params.tabId).catch(() => null);
       if (t && !t.active) {
@@ -2831,11 +3030,18 @@ export async function handleActionRpc(method, params) {
     case 'keys': {
       const list = params.specs || params.keys || [];
       const runKeys = async (switched = false, abortState = null) => {
-        for (const k of list) {
-          if (abortState?.aborted) throw new Error('keys 焦点锁已超时中止');
-          await cdp(params.tabId, 'Input.dispatchKeyEvent', k);
-        }
-        return { sent: list.length, trusted: true, ...(switched ? { activated: true } : {}) };
+        return await withFocusEmulation(params.tabId, async (emulated) => {
+          for (const k of list) {
+            if (abortState?.aborted) throw new Error('keys 焦点锁已超时中止');
+            await cdp(params.tabId, 'Input.dispatchKeyEvent', k);
+          }
+          return {
+            sent: list.length,
+            trusted: true,
+            ...(emulated ? { focusEmulated: true } : {}),
+            ...(switched ? { activated: true } : {}),
+          };
+        });
       };
       const t = await chrome.tabs.get(params.tabId).catch(() => null);
       if (t && !t.active) {

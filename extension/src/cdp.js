@@ -13,7 +13,7 @@ import {
   dialogWaiters,
   clearTabState,
 } from './state.js';
-import { safeMatches, compileUrlPattern, utf8ToBase64 } from './utils.js';
+import { safeMatches, compileUrlPattern, utf8ToBase64, parseBoundedInt } from './utils.js';
 
 export const CDP_METHODS = new Set([
   'tab.attach',
@@ -206,11 +206,19 @@ export function registerDebuggerListeners() {
           };
           ns.byId.set(entry.requestId, entry);
           ns.items.push(entry);
-          while (ns.items.length > ns.max) {
-            const old = ns.items.shift();
+          let head = ns.head || 0;
+          while (ns.items.length - head > ns.max) {
+            const old = ns.items[head];
+            ns.items[head] = undefined;
+            head++;
             // 仅当 byId 仍指向被淘汰对象时删除，避免重定向复用同 requestId 时误删新条目
             if (old && ns.byId.get(old.requestId) === old) ns.byId.delete(old.requestId);
           }
+          if (head >= ns.max && head * 2 >= ns.items.length) {
+            ns.items = ns.items.slice(head);
+            head = 0;
+          }
+          ns.head = head;
         } else if (method === 'Network.responseReceived') {
           const entry = ns.byId.get(params.requestId);
           if (entry && params.response) {
@@ -228,18 +236,36 @@ export function registerDebuggerListeners() {
         }
       }
 
-      // 2) Console / 异常缓冲
+      // 2) Console / 异常缓冲（O(1) 游标淘汰，避免高频日志下 Array.shift() 退化为 O(N²)）
       const cs = consoleState.get(tabId);
       if (cs && cs.enabled) {
         if (method === 'Runtime.consoleAPICalled') {
           const text = (params.args || []).map(formatRemoteObject).join(' ').slice(0, 1000);
           cs.items.push({ kind: 'console', level: params.type || 'log', text, ts: Date.now() });
-          while (cs.items.length > cs.max) cs.items.shift();
+          let head = cs.head || 0;
+          while (cs.items.length - head > cs.max) {
+            cs.items[head] = undefined;
+            head++;
+          }
+          if (head >= cs.max && head * 2 >= cs.items.length) {
+            cs.items = cs.items.slice(head);
+            head = 0;
+          }
+          cs.head = head;
         } else if (method === 'Runtime.exceptionThrown') {
           const det = params.exceptionDetails || {};
           const msg = det.exception?.description || det.text || 'uncaught exception';
           cs.items.push({ kind: 'exception', level: 'error', text: String(msg).slice(0, 1000), ts: Date.now() });
-          while (cs.items.length > cs.max) cs.items.shift();
+          let head = cs.head || 0;
+          while (cs.items.length - head > cs.max) {
+            cs.items[head] = undefined;
+            head++;
+          }
+          if (head >= cs.max && head * 2 >= cs.items.length) {
+            cs.items = cs.items.slice(head);
+            head = 0;
+          }
+          cs.head = head;
         }
       }
 
@@ -339,13 +365,14 @@ export function registerDebuggerListeners() {
                 })
                 .catch(fallbackContinue);
             } else {
-              const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({
-                name,
-                value: String(value),
-              }));
-              const statusNum = Number(matched.status);
-              const responseCode = Number.isInteger(statusNum) && statusNum >= 100 && statusNum <= 599 ? statusNum : 200;
-              const bodyB64 = matched.isBase64 ? String(matched.body || '') : utf8ToBase64(matched.body ?? '');
+              const responseHeaders =
+                matched._responseHeaders ||
+                Object.entries(matched.headers || {}).map(([name, value]) => ({
+                  name,
+                  value: String(value),
+                }));
+              const responseCode = matched._responseCode ?? (Number.isInteger(Number(matched.status)) && Number(matched.status) >= 100 && Number(matched.status) <= 599 ? Number(matched.status) : 200);
+              const bodyB64 = matched._bodyB64 ?? (matched.isBase64 ? String(matched.body || '') : utf8ToBase64(matched.body ?? ''));
               chrome.debugger
                 .sendCommand({ tabId }, 'Fetch.fulfillRequest', {
                   requestId,
@@ -404,9 +431,26 @@ export async function handleCdpRpc(method, params) {
       return r.result?.value !== undefined ? r.result.value : (r.result?.description ?? null);
     }
 
-    case 'nav':
+    case 'nav': {
+      const rawUrl = String(params.url || '').trim();
+      if (!rawUrl) throw new Error('BAD_REQUEST: nav 需要提供非空 url');
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(rawUrl);
+      } catch {
+        throw new Error(`BAD_REQUEST: nav url 非法: ${rawUrl}`);
+      }
+      const proto = parsedUrl.protocol.toLowerCase();
+      if (proto === 'javascript:' || proto === 'vbscript:' || proto === 'file:') {
+        throw new Error(`UNSUPPORTED_URL_SCHEME: nav 禁止导航至危险协议 (${proto})`);
+      }
       await ensureDomain(params.tabId, 'Page');
-      return await cdp(params.tabId, 'Page.navigate', { url: params.url });
+      const navRes = await cdp(params.tabId, 'Page.navigate', { url: rawUrl });
+      if (navRes && navRes.errorText) {
+        throw new Error(`NAVIGATION_ERROR: 导航失败 (${navRes.errorText})`);
+      }
+      return navRes;
+    }
 
     case 'page.pdf': {
       await ensureDomain(params.tabId, 'Page');
@@ -454,7 +498,7 @@ export async function handleCdpRpc(method, params) {
     }
 
     case 'net.start': {
-      const max = Math.max(10, Math.min(1000, Number(params.max || 200)));
+      const max = parseBoundedInt(params.max, { defaultVal: 200, min: 10, max: 1000, strict: true, name: 'max' });
       await ensureDomain(
         params.tabId,
         'Network',
@@ -464,7 +508,7 @@ export async function handleCdpRpc(method, params) {
         },
         { forceReenable: true },
       );
-      netState.set(params.tabId, { enabled: true, max, items: [], byId: new Map() });
+      netState.set(params.tabId, { enabled: true, max, items: [], head: 0, byId: new Map() });
       return { capturing: true, tabId: params.tabId, max };
     }
 
@@ -482,7 +526,7 @@ export async function handleCdpRpc(method, params) {
     case 'net.list': {
       const ns = netState.get(params.tabId);
       if (!ns) return { capturing: false, items: [] };
-      let items = ns.items;
+      let items = ns.head ? ns.items.slice(ns.head) : ns.items;
       if (params.filter) {
         items = items.filter((x) => safeMatches(x.url, params.filter));
       }
@@ -493,14 +537,22 @@ export async function handleCdpRpc(method, params) {
       if (params.clear) {
         const out = items.slice();
         ns.items = [];
+        ns.head = 0;
         ns.byId.clear();
         return { capturing: ns.enabled, count: out.length, items: out };
       }
-      return { capturing: ns.enabled, count: items.length, items: items.slice(-Number(params.limit || 100)) };
+      const limit = parseBoundedInt(params.limit, { defaultVal: 100, min: 1, max: 1000, zeroAsDefault: true, name: 'limit' });
+      return { capturing: ns.enabled, count: items.length, items: items.slice(-limit) };
     }
 
     case 'net.body': {
-      const maxChars = Number(params.maxChars || 16000);
+      const maxChars = parseBoundedInt(params.maxChars, {
+        defaultVal: 16000,
+        min: 1,
+        max: 16_000_000,
+        nonPositiveAsDefault: true,
+        name: 'maxChars',
+      });
       const r = await cdp(params.tabId, 'Network.getResponseBody', { requestId: params.requestId });
       const body = String(r.body || '');
       return {
@@ -551,6 +603,20 @@ export async function handleCdpRpc(method, params) {
         body = '';
       }
 
+      let statusCode = 200;
+      if (params.status !== undefined && params.status !== null && params.status !== '') {
+        const sNum = Number(params.status);
+        if (!Number.isInteger(sNum) || sNum < 100 || sNum > 599) {
+          throw new Error(`BAD_REQUEST: mock.add status 必须是 100-599 的整数（收到 ${JSON.stringify(params.status)}）`);
+        }
+        statusCode = sNum;
+      }
+
+      const preEncodedHeaders = Object.entries(headers || {}).map(([name, value]) => ({
+        name,
+        value: String(value),
+      }));
+      const preEncodedBodyB64 = action === 'fulfill' ? (isBase64 ? String(body || '') : utf8ToBase64(body ?? '')) : '';
       const rule = {
         id: `m${ms.nextRuleId++}`,
         urlPattern,
@@ -558,10 +624,13 @@ export async function handleCdpRpc(method, params) {
         compiledRe: compiled.regex,
         method: params.method ? String(params.method).toUpperCase() : '',
         action,
-        status: Number(params.status || 200),
+        status: statusCode,
         headers,
         body,
         isBase64,
+        _responseCode: statusCode,
+        _responseHeaders: preEncodedHeaders,
+        _bodyB64: preEncodedBodyB64,
         errorReason: params.errorReason ? String(params.errorReason) : 'BlockedByClient',
         requestHeaders: params.requestHeaders && typeof params.requestHeaders === 'object' ? { ...params.requestHeaders } : null,
         ...(params.overrideUrl ? { overrideUrl: String(params.overrideUrl) } : {}),
@@ -635,9 +704,9 @@ export async function handleCdpRpc(method, params) {
     }
 
     case 'console.start': {
-      const max = Math.max(10, Math.min(1000, Number(params.max || 200)));
+      const max = parseBoundedInt(params.max, { defaultVal: 200, min: 10, max: 1000, strict: true, name: 'max' });
       await ensureDomain(params.tabId, 'Runtime');
-      consoleState.set(params.tabId, { enabled: true, max, items: [] });
+      consoleState.set(params.tabId, { enabled: true, max, items: [], head: 0 });
       return { capturing: true, tabId: params.tabId, max };
     }
 
@@ -655,7 +724,7 @@ export async function handleCdpRpc(method, params) {
     case 'console.list': {
       const cs = consoleState.get(params.tabId);
       if (!cs) return { capturing: false, items: [] };
-      let items = cs.items;
+      let items = cs.head ? cs.items.slice(cs.head) : cs.items;
       if (params.level) {
         const lv = String(params.level).toLowerCase();
         items = items.filter((x) => String(x.level || '').toLowerCase() === lv);
@@ -663,9 +732,11 @@ export async function handleCdpRpc(method, params) {
       if (params.clear) {
         const out = items.slice();
         cs.items = [];
+        cs.head = 0;
         return { capturing: cs.enabled, count: out.length, items: out };
       }
-      return { capturing: cs.enabled, count: items.length, items: items.slice(-Number(params.limit || 100)) };
+      const limit = parseBoundedInt(params.limit, { defaultVal: 100, min: 1, max: 1000, zeroAsDefault: true, name: 'limit' });
+      return { capturing: cs.enabled, count: items.length, items: items.slice(-limit) };
     }
 
     case 'dialog.config': {

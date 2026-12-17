@@ -1,6 +1,6 @@
 {
   "name": "agent-edge-bridge",
-  "version": "2.2.2",
+  "version": "2.2.2-alpha",
   "description": "Zero-dependency local browser bridge (WebSocket + HTTP RPC + Stdio MCP Server + MV3 Extension) for controlling a real, already-logged-in Chromium/Edge browser.",
   "type": "module",
   "license": "MIT",

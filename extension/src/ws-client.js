@@ -16,7 +16,22 @@ import { log } from './utils.js';
 
 let rpcHandler = null;
 let configPromise = null;
+let cachedManifestVersion = '';
+const CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const summaryWaiters = new Set();
+
+function getManifestVersion() {
+  if (cachedManifestVersion) return cachedManifestVersion;
+  let manifestVer = VERSION;
+  try {
+    const m = chrome.runtime.getManifest();
+    manifestVer = m.version_name || m.version || VERSION;
+  } catch {
+    /* ignore */
+  }
+  cachedManifestVersion = manifestVer;
+  return manifestVer;
+}
 
 function resolveSummaryWaiters(summary) {
   if (!summaryWaiters.size) return;
@@ -82,13 +97,34 @@ export function clearTimers() {
     clearTimeout(wsState.wakeProbeTimer);
     wsState.wakeProbeTimer = null;
   }
+  if (wsState.connectTimer) {
+    clearTimeout(wsState.connectTimer);
+    wsState.connectTimer = null;
+  }
 }
+
+const MAX_OUTGOING_WS_CHARS = 24 * 1024 * 1024;
 
 export function send(obj, targetSock = null) {
   const sock = targetSock || wsState.socket;
   if (!sock || sock !== wsState.socket || sock.readyState !== WebSocket.OPEN) return false;
   try {
-    sock.send(JSON.stringify(obj));
+    const raw = JSON.stringify(obj);
+    if (raw.length > MAX_OUTGOING_WS_CHARS) {
+      if (obj && obj.id != null) {
+        sock.send(
+          JSON.stringify({
+            id: obj.id,
+            ok: false,
+            error: `PAYLOAD_TOO_LARGE: 扩展响应体 (${(raw.length / 1024 / 1024).toFixed(1)} MB) 超过 24MB 安全上限，请缩小 maxChars 或筛选范围`,
+            errorCode: 'PAYLOAD_TOO_LARGE',
+          }),
+        );
+        return true;
+      }
+      return false;
+    }
+    sock.send(raw);
     return true;
   } catch {
     return false;
@@ -184,8 +220,19 @@ export function connect() {
     return;
   }
 
+  // 握手超时看门狗：防止半开 TCP / 系统休眠导致 connecting 永久卡死
+  wsState.connectTimer = setTimeout(() => {
+    wsState.connectTimer = null;
+    if (wsState.socket !== sock || sock.readyState === WebSocket.OPEN) return;
+    forceReconnect('WebSocket 握手超时，强制重连');
+  }, CONNECT_HANDSHAKE_TIMEOUT_MS);
+
   sock.onopen = () => {
     if (wsState.socket !== sock) return;
+    if (wsState.connectTimer) {
+      clearTimeout(wsState.connectTimer);
+      wsState.connectTimer = null;
+    }
     wsState.connecting = false;
     wsState.reconnectAttempt = 0;
     wsState.lastError = '';
@@ -194,13 +241,7 @@ export function connect() {
     wsState.lastPongAt = now;
     wsState.lastTickAt = now;
     log('connected to bridge at', wsState.wsUrl);
-    let manifestVer = VERSION;
-    try {
-      const m = chrome.runtime.getManifest();
-      manifestVer = m.version_name || m.version || VERSION;
-    } catch {
-      /* ignore */
-    }
+    const manifestVer = getManifestVersion();
     send(
       {
         type: 'hello',
@@ -310,13 +351,7 @@ export function connect() {
 }
 
 export function getStatusSnapshot() {
-  let manifestVer = VERSION;
-  try {
-    const m = chrome.runtime.getManifest();
-    manifestVer = m.version_name || m.version || VERSION;
-  } catch {
-    /* ignore */
-  }
+  const manifestVer = getManifestVersion();
   return {
     version: manifestVer,
     clientId: wsState.clientId || 'ext',

@@ -1,6 +1,6 @@
 // src/network.js — 零黄条页面级 Fetch/XHR 轻嗅探（v1.8.0，不挂 chrome.debugger，零 chrome.* 顶层调用）
 
-import { execLight, safeMatches } from './utils.js';
+import { execLight, safeMatches, parseBoundedInt } from './utils.js';
 import { ensureTabAwake } from './tabs.js';
 
 export const LIGHT_NET_METHODS = new Set([
@@ -10,8 +10,10 @@ export const LIGHT_NET_METHODS = new Set([
 ]);
 
 function pageLightNetInstallFunc(opts) {
-  const max = Math.max(10, Math.min(500, Number(opts.max || 200)));
-  const maxBodyChars = Math.max(200, Math.min(32000, Number(opts.maxBodyChars || 4000)));
+  const rawMax = Number(opts.max);
+  const rawBody = Number(opts.maxBodyChars);
+  const max = Math.max(10, Math.min(500, Number.isFinite(rawMax) && rawMax > 0 ? Math.trunc(rawMax) : 200));
+  const maxBodyChars = Math.max(200, Math.min(32000, Number.isFinite(rawBody) && rawBody > 0 ? Math.trunc(rawBody) : 4000));
   const includeStatic = opts.includeStatic === true;
   const urlPattern = opts.filter ? String(opts.filter) : '';
   const staticRe = /\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|css|map)(?:\?|#|$)/i;
@@ -26,6 +28,7 @@ function pageLightNetInstallFunc(opts) {
       xhrSendInstalled: false,
       seq: 0,
       items: [],
+      head: 0,
       max,
       maxBodyChars,
       includeStatic,
@@ -57,6 +60,7 @@ function pageLightNetInstallFunc(opts) {
   }
   if (opts.clear !== false) {
     st.items = [];
+    st.head = 0;
   }
 
   const shouldCapture = (url) => {
@@ -75,7 +79,16 @@ function pageLightNetInstallFunc(opts) {
 
   const pushItem = (item) => {
     st.items.push(item);
-    while (st.items.length > st.max) st.items.shift();
+    let head = st.head || 0;
+    while (st.items.length - head > st.max) {
+      st.items[head] = undefined;
+      head++;
+    }
+    if (head >= st.max && head * 2 >= st.items.length) {
+      st.items = st.items.slice(head);
+      head = 0;
+    }
+    st.head = head;
   };
 
   const previewBody = (body) => {
@@ -302,16 +315,23 @@ function pageLightNetStopFunc(opts) {
   } catch {
     /* keep individual flags accurate */
   }
-  const count = Array.isArray(st.items) ? st.items.length : 0;
-  if (opts && opts.clear === true) st.items = [];
+  const count = Array.isArray(st.items) ? Math.max(0, st.items.length - (st.head || 0)) : 0;
+  if (opts && opts.clear === true) {
+    st.items = [];
+    st.head = 0;
+  }
   return { capturing: false, zeroYellowBar: true, count };
 }
 
 function pageLightNetReadFunc(opts) {
   const st = window.__agentEdgeLightNet;
   if (!st) return { capturing: false, zeroYellowBar: true, count: 0, items: [] };
-  const raw = Array.isArray(st.items) ? st.items.slice() : [];
-  if (opts && opts.clear === true) st.items = [];
+  const head = st.head || 0;
+  const raw = Array.isArray(st.items) ? st.items.slice(head) : [];
+  if (opts && opts.clear === true) {
+    st.items = [];
+    st.head = 0;
+  }
   return { capturing: !!st.enabled, zeroYellowBar: true, items: raw };
 }
 
@@ -321,13 +341,21 @@ export async function handleLightNetRpc(method, params) {
 
   switch (method) {
     case 'net.lightStart': {
+      const max = parseBoundedInt(params.max, { defaultVal: 200, min: 10, max: 500, strict: true, name: 'max' });
+      const maxBodyChars = parseBoundedInt(params.maxBodyChars, {
+        defaultVal: 4000,
+        min: 200,
+        max: 32000,
+        strict: true,
+        name: 'maxBodyChars',
+      });
       const r = await execLight(
         tabId,
         pageLightNetInstallFunc,
         [
           {
-            max: params.max || 200,
-            maxBodyChars: params.maxBodyChars || 4000,
+            max,
+            maxBodyChars,
             includeStatic: params.includeStatic === true,
             filter: params.filter || '',
             clear: params.clear !== false,
@@ -335,7 +363,7 @@ export async function handleLightNetRpc(method, params) {
         ],
         'MAIN',
       );
-      return { tabId, ...(r || { capturing: true, zeroYellowBar: true }) };
+      return { tabId, ...(r || { capturing: true, zeroYellowBar: true, max, maxBodyChars, includeStatic: params.includeStatic === true }) };
     }
 
     case 'net.lightStop': {
@@ -361,7 +389,7 @@ export async function handleLightNetRpc(method, params) {
         const k = String(params.kind).toLowerCase();
         items = items.filter((x) => String(x.kind || '').toLowerCase() === k);
       }
-      const limit = Math.max(1, Math.min(500, Number(params.limit || 100)));
+      const limit = parseBoundedInt(params.limit, { defaultVal: 100, min: 1, max: 500, zeroAsDefault: true, name: 'limit' });
       const sliced = items.slice(-limit).map((it) =>
         params.includeBodies === false
           ? {

@@ -46,11 +46,15 @@ function buildFrameHeader(opcode, len) {
 }
 
 const SMALL_TEXT_FAST_CHARS = 16384;
+const CLOSE_EMPTY_FRAME = Buffer.from([0x80 | OP.CLOSE, 0x00]);
+const PONG_EMPTY_FRAME = Buffer.from([0x80 | OP.PONG, 0x00]);
 
 function writeFrame(socket, opcode, payload) {
   const len = payload.length;
   if (len === 0) {
-    socket.write(buildFrameHeader(opcode, 0));
+    if (opcode === OP.CLOSE) socket.write(CLOSE_EMPTY_FRAME);
+    else if (opcode === OP.PONG) socket.write(PONG_EMPTY_FRAME);
+    else socket.write(buildFrameHeader(opcode, 0));
     return;
   }
   if (len <= 16384) {
@@ -140,6 +144,9 @@ export class WsConnection {
     this._closeSent = false;
     this._onMessage = [];
     this._onClose = [];
+    this._onOversized = [];
+    this._skip = null;
+    this.fragDrop = null;
     socket.setNoDelay(true);
     socket.on('data', (d) => this._feed(d));
 
@@ -173,6 +180,11 @@ export class WsConnection {
 
   onClose(fn) {
     this._onClose.push(fn);
+    return this;
+  }
+
+  onOversized(fn) {
+    this._onOversized.push(fn);
     return this;
   }
 
@@ -213,6 +225,7 @@ export class WsConnection {
         }
       }, 1000);
       killer.unref?.();
+      sock.once('close', () => clearTimeout(killer));
     }
     this._fireClose();
   }
@@ -246,7 +259,10 @@ export class WsConnection {
     this.frag.length = 0;
     this.fragBytes = 0;
     this.fragOp = 0;
+    this._skip = null;
+    this.fragDrop = null;
     this._onMessage.length = 0;
+    this._onOversized.length = 0;
     const closeListeners = this._onClose.splice(0);
     for (const fn of closeListeners) {
       try {
@@ -257,8 +273,56 @@ export class WsConnection {
     }
   }
 
+  _emitOversized(info) {
+    for (const fn of this._onOversized) {
+      try {
+        fn(info);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   _feed(chunk) {
     if (this.closed || !chunk.length) return;
+    while (this._skip && chunk.length > 0) {
+      const sk = this._skip;
+      const take = Math.min(chunk.length, sk.remaining);
+      if (sk.peekLen < 512) {
+        const pLen = Math.min(take, 512 - sk.peekLen);
+        const slice = Buffer.from(chunk.subarray(0, pLen));
+        if (sk.maskKey) {
+          for (let i = 0; i < slice.length; i++) {
+            slice[i] ^= sk.maskKey[(sk.maskOff + i) & 3];
+          }
+        }
+        sk.peekChunks.push(slice);
+        sk.peekLen += pLen;
+      }
+      sk.maskOff = (sk.maskOff + take) & 3;
+      sk.remaining -= take;
+      chunk = chunk.subarray(take);
+      if (sk.remaining === 0) {
+        const headText = sk.peekChunks.length ? Buffer.concat(sk.peekChunks, sk.peekLen).toString('utf8') : '';
+        this._skip = null;
+        if (sk.opcode === OP.CONT) {
+          if (this.fragDrop) {
+            this.fragDrop.length += sk.totalLen;
+            if (sk.fin) {
+              const dropped = this.fragDrop;
+              this.fragDrop = null;
+              this._emitOversized(dropped);
+            }
+          }
+        } else if (sk.fin) {
+          this._emitOversized({ length: sk.totalLen, headText, opcode: sk.opcode });
+        } else {
+          this.fragDrop = { length: sk.totalLen, headText, opcode: sk.opcode };
+        }
+        if (this.closed) return;
+      }
+    }
+    if (!chunk.length) return;
     this.chunks.push(chunk);
     this.bufferedBytes += chunk.length;
     if (this.bufferedBytes > this.maxPayload + 65536) {
@@ -316,12 +380,38 @@ export class WsConnection {
         off += 8;
       }
 
-      if (!Number.isSafeInteger(len) || len < 0 || len > this.maxPayload) {
+      const maskLen = masked ? 4 : 0;
+      const hardAbortLimit = Math.max(this.maxPayload * 8, 256 * 1024 * 1024);
+      if (!Number.isSafeInteger(len) || len < 0 || len > hardAbortLimit) {
         this._abort();
         return;
       }
 
-      const maskLen = masked ? 4 : 0;
+      // 单帧超过 maxPayload 但未达到恶意洪泛硬上限时，流式丢弃该帧并保持 WS 存活，避免连带打断同连接其它并发 RPC
+      if (len > this.maxPayload) {
+        if (avail < off + maskLen) {
+          this.neededBytes = off + maskLen;
+          break;
+        }
+        const maskKey = masked ? Buffer.from(b.subarray(pos + off, pos + off + 4)) : null;
+        const tail = b.subarray(pos + off + maskLen);
+        this.chunks.length = 0;
+        this.bufferedBytes = 0;
+        this.neededBytes = 2;
+        this._skip = {
+          remaining: len,
+          maskKey,
+          maskOff: 0,
+          peekChunks: [],
+          peekLen: 0,
+          opcode,
+          fin,
+          totalLen: len,
+        };
+        if (tail.length > 0) this._feed(tail);
+        return;
+      }
+
       const frameLen = off + maskLen + len;
       if (avail < frameLen) {
         this.neededBytes = frameLen;
@@ -379,6 +469,15 @@ export class WsConnection {
     }
 
     if (opcode === OP.CONT) {
+      if (this.fragDrop) {
+        this.fragDrop.length += payload.length;
+        if (fin) {
+          const dropped = this.fragDrop;
+          this.fragDrop = null;
+          this._emitOversized(dropped);
+        }
+        return;
+      }
       if (!this.fragOp) return;
       if (this.fragOp === OP.BIN) {
         if (fin) this.fragOp = 0;
@@ -386,7 +485,14 @@ export class WsConnection {
       }
       this.fragBytes += payload.length;
       if (this.fragBytes > this.maxPayload) {
-        this._abort();
+        const headBuf = this.frag.length ? this.frag[0].subarray(0, 512) : payload.subarray(0, 512);
+        const headText = headBuf.toString('utf8');
+        const info = { length: this.fragBytes, headText, opcode: this.fragOp };
+        this.frag = [];
+        this.fragBytes = 0;
+        this.fragOp = 0;
+        if (fin) this._emitOversized(info);
+        else this.fragDrop = info;
         return;
       }
       this.frag.push(payload);
@@ -432,6 +538,11 @@ export function createWsServer({
   onConnection,
 } = {}) {
   const server = createServer((req, res) => {
+    if (String(req.headers.upgrade || '').trim().toLowerCase() === 'websocket') {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
+      res.end('Invalid WebSocket upgrade headers: Connection: Upgrade required\n');
+      return;
+    }
     res.writeHead(426, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('这是 WebSocket 端口，HTTP 接口在另一个端口（默认 9224）。\n');
   });
@@ -446,20 +557,49 @@ export function createWsServer({
     };
     socket.on('error', preErr);
 
+    const rejectUpgrade = (statusLine, bodyText, extraHeaders = '') => {
+      try {
+        socket.end(
+          `HTTP/1.1 ${statusLine}\r\n${extraHeaders}Content-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n${bodyText}\n`,
+        );
+      } catch {
+        try {
+          socket.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+      const t = setTimeout(() => {
+        try {
+          if (!socket.destroyed) socket.destroy();
+        } catch {
+          /* ignore */
+        }
+      }, 200);
+      if (typeof t.unref === 'function') t.unref();
+      socket.once('close', () => clearTimeout(t));
+    };
+
     const origin = req.headers.origin;
     if (typeof allowOrigin === 'function' && !allowOrigin(origin, req)) {
-      try {
-        socket.write('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nForbidden WS origin\n');
-      } catch {
-        /* ignore */
-      }
-      socket.destroy();
+      rejectUpgrade('403 Forbidden', 'Forbidden WS origin');
       return;
     }
 
-    const key = req.headers['sec-websocket-key'];
-    if (!key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
-      socket.destroy();
+    const upgradeHdr = String(req.headers.upgrade || '').trim().toLowerCase();
+    const connTokens = String(req.headers.connection || '')
+      .toLowerCase()
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const key = String(req.headers['sec-websocket-key'] || '').trim();
+    if (upgradeHdr !== 'websocket' || !connTokens.includes('upgrade') || !key) {
+      rejectUpgrade('400 Bad Request', 'Invalid WebSocket upgrade headers');
+      return;
+    }
+    const wsVersion = String(req.headers['sec-websocket-version'] || '').trim();
+    if (wsVersion !== '13') {
+      rejectUpgrade('426 Upgrade Required', 'Sec-WebSocket-Version 13 required', 'Sec-WebSocket-Version: 13\r\n');
       return;
     }
     try {

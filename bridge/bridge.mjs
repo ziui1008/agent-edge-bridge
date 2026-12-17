@@ -102,7 +102,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.2';
+const VERSION = '2.2.2-alpha';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -117,6 +117,7 @@ const MAX_TRACE_ENTRIES = 200;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const BODY_READ_TIMEOUT_MS = 30_000;
 const MAX_PENDING_RPCS = 512;
+const MAX_TOTAL_PENDING_RPCS = 2048;
 const MAX_CONNECT_WAITERS = 128;
 const MAX_CAPTURED_RECORDS = 500;
 const CAPTURED_RECORD_TTL_MS = 24 * 60 * 60 * 1000;
@@ -296,7 +297,9 @@ const tabLeases = new Map(); // `${clientId}:${tabId}` -> { leaseKey, tabId, age
 const tabQueues = new Map(); // `${clientId}:${tabId}` -> Promise
 const capturedAudioFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, audioUrl, mime, fileSize, capturedAt }
 const capturedDownloadFiles = new Map(); // normalizedResolvedPath -> { filePath, downloadId, url, mime, fileSize, capturedAt }
-const rpcTrace = []; // ring buffer (max MAX_TRACE_ENTRIES)
+const rpcTraceRing = new Array(MAX_TRACE_ENTRIES); // O(1) 固定容量环形缓冲，零 splice 搬移
+let rpcTraceHead = 0;
+let rpcTraceCount = 0;
 let nextTraceId = 1;
 const SHARED_READ_METHODS = new Set(['dom.read', 'page.fetch', 'storage.get', 'cookies.get', 'net.list', 'net.lightList', 'mock.list', 'console.list', 'dialog.status']);
 const SERIALIZED_METHODS = new Set([
@@ -309,23 +312,39 @@ const SERIALIZED_METHODS = new Set([
 ]);
 
 function recordRpcTrace({ method, tabId = null, clientId = '', browser = '', agentId = '', durationMs = 0, ok = true, error = null, code = '', retryable }) {
-  rpcTrace.push({
+  const rec = {
     id: nextTraceId++,
     ts: Date.now(),
     method: String(method || ''),
-    ...(tabId != null ? { tabId } : {}),
-    ...(clientId ? { clientId } : {}),
-    ...(browser ? { browser } : {}),
-    ...(agentId ? { agentId } : {}),
     durationMs: Math.max(0, Math.round(durationMs)),
     ok: !!ok,
-    ...(error ? { error: String(error).slice(0, 240) } : {}),
-    ...(code ? { code: String(code).slice(0, 64) } : {}),
-    ...(typeof retryable === 'boolean' ? { retryable } : {}),
-  });
-  if (rpcTrace.length >= MAX_TRACE_ENTRIES * 2) {
-    rpcTrace.splice(0, rpcTrace.length - MAX_TRACE_ENTRIES);
+  };
+  if (tabId != null) rec.tabId = tabId;
+  if (clientId) rec.clientId = clientId;
+  if (browser) rec.browser = browser;
+  if (agentId) rec.agentId = agentId;
+  if (error) rec.error = String(error).slice(0, 240);
+  if (code) rec.code = String(code).slice(0, 64);
+  if (typeof retryable === 'boolean') rec.retryable = retryable;
+  rpcTraceRing[rpcTraceHead] = rec;
+  rpcTraceHead = (rpcTraceHead + 1) % MAX_TRACE_ENTRIES;
+  if (rpcTraceCount < MAX_TRACE_ENTRIES) rpcTraceCount++;
+}
+
+function getRpcTraceSnapshot() {
+  if (rpcTraceCount === 0) return [];
+  const out = new Array(rpcTraceCount);
+  const start = rpcTraceCount === MAX_TRACE_ENTRIES ? rpcTraceHead : 0;
+  for (let i = 0; i < rpcTraceCount; i++) {
+    out[i] = rpcTraceRing[(start + i) % MAX_TRACE_ENTRIES];
   }
+  return out;
+}
+
+function clearRpcTrace() {
+  rpcTraceRing.fill(undefined);
+  rpcTraceHead = 0;
+  rpcTraceCount = 0;
 }
 
 function computeTraceSummary(items) {
@@ -458,15 +477,36 @@ function waitForExtension(waitConnectMs, targetSpec = {}) {
         resolve(!!resolveTargetClient(targetSpec));
       }, waitConnectMs),
     };
+    entry.timer.unref?.();
     connectWaiters.push(entry);
   });
 }
 
-function failPendingForConn(conn, reason) {
+function failPendingForConn(conn, reason, knownEntry = null) {
+  if (conn) {
+    const entry = knownEntry || clients.get(conn);
+    const ids = entry && entry.pendingIds ? [...entry.pendingIds] : null;
+    if (ids) {
+      entry.pendingIds.clear();
+      entry.pendingCount = 0;
+      for (const id of ids) {
+        const p = pending.get(id);
+        if (!p) continue;
+        clearTimeout(p.timer);
+        pending.delete(id);
+        p.reject(new Error(reason));
+      }
+      return;
+    }
+  }
   for (const [id, p] of pending) {
     if (conn && p.conn !== conn) continue;
     clearTimeout(p.timer);
     pending.delete(id);
+    if (p.entry) {
+      p.entry.pendingIds?.delete(id);
+      if (p.entry.pendingCount > 0) p.entry.pendingCount--;
+    }
     p.reject(new Error(reason));
   }
 }
@@ -489,7 +529,7 @@ function evictDeadEntry(entry, reason) {
   } catch {
     /* ignore */
   }
-  failPendingForConn(entry.conn, reason);
+  failPendingForConn(entry.conn, reason, entry);
   if (primary && primary.conn === entry.conn) {
     primary = null;
     const promoted = pickPrimary();
@@ -545,41 +585,63 @@ async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, t
     if (!target) {
       rpcErrorCount++;
       if (targetClientId) {
-        reject(new Error(`找不到在线的指定扩展实例: clientId=${targetClientId}`));
+        reject(new HttpError(503, `找不到在线的指定扩展实例: clientId=${targetClientId}`, 'EXTENSION_OFFLINE'));
         return;
       }
       if (normBrowser && normBrowser !== 'any' && normBrowser !== 'auto') {
         const online = getAliveEntries()
           .map((e) => `${e.browser || 'unknown'}[${e.clientId || 'unknown'}]`)
           .join(', ');
-        reject(new Error(`找不到在线的指定浏览器扩展: browser=${normBrowser}（当前在线: ${online || '无'}）`));
+        reject(
+          new HttpError(
+            503,
+            `找不到在线的指定浏览器扩展: browser=${normBrowser}（当前在线: ${online || '无'}）`,
+            'EXTENSION_OFFLINE',
+          ),
+        );
         return;
       }
       const hadAny = clients.size > 0;
       reject(
-        new Error(
+        new HttpError(
+          503,
           hadAny
             ? '扩展心跳超时（无响应）：可能浏览器刚休眠或扩展被停用'
             : '扩展未连接：请在 Edge 里确认「Agent Edge Bridge」已加载并启用，且没被停用',
+          'EXTENSION_OFFLINE',
         ),
       );
       return;
     }
-    if (pending.size >= MAX_PENDING_RPCS) {
+    const connPending = target.pendingCount || 0;
+    if (connPending >= MAX_PENDING_RPCS || pending.size >= MAX_TOTAL_PENDING_RPCS) {
       rpcErrorCount++;
-      reject(new HttpError(503, `桥接并发 RPC 队列已满 (>= ${MAX_PENDING_RPCS})，请稍后重试`));
+      reject(
+        new HttpError(
+          503,
+          `桥接并发 RPC 队列已满 (conn=${connPending}/${MAX_PENDING_RPCS}, total=${pending.size}/${MAX_TOTAL_PENDING_RPCS})，请稍后重试`,
+          'RPC_QUEUE_FULL',
+        ),
+      );
       return;
     }
     const id = nextId++;
+    target.pendingCount = connPending + 1;
+    target.pendingIds?.add(id);
     const timer = setTimeout(() => {
       pending.delete(id);
+      target.pendingIds?.delete(id);
+      if (target.pendingCount > 0) target.pendingCount--;
       rpcErrorCount++;
       reject(new Error(`RPC 超时 ${safeTimeout}ms: ${method}`));
     }, safeTimeout);
-    pending.set(id, { resolve, reject, timer, conn: target.conn });
+    timer.unref?.();
+    pending.set(id, { resolve, reject, timer, conn: target.conn, entry: target });
     if (!target.conn.send(JSON.stringify({ id, method, params }))) {
       clearTimeout(timer);
       pending.delete(id);
+      target.pendingIds?.delete(id);
+      if (target.pendingCount > 0) target.pendingCount--;
       rpcErrorCount++;
       reject(new Error('发送失败：扩展连接已断开'));
     }
@@ -656,6 +718,8 @@ const ws = createWsServer({
       lastSeen: now,
       standbyLogged: false,
       pingTimer: null,
+      pendingCount: 0,
+      pendingIds: new Set(),
     };
     if (entry.extId && TOFU_ALLOW_EXT && ALLOWED_EXT_IDS.size === 0) {
       pinExtensionIdOnFirstUse(entry.extId);
@@ -721,7 +785,7 @@ const ws = createWsServer({
             clearEntryPingTimer(oldEntry);
             clients.delete(oldConn);
             if (wasPrimary) primary = entry;
-            failPendingForConn(oldConn, '扩展已重连替换旧连接');
+            failPendingForConn(oldConn, '扩展已重连替换旧连接', oldEntry);
             try {
               if (typeof oldConn.terminate === 'function') oldConn.terminate();
               else oldConn.close();
@@ -814,6 +878,10 @@ const ws = createWsServer({
       if (!p) return;
       clearTimeout(p.timer);
       pending.delete(msg.id);
+      if (p.entry) {
+        p.entry.pendingIds?.delete(msg.id);
+        if (p.entry.pendingCount > 0) p.entry.pendingCount--;
+      }
       if (msg.ok) p.resolve(msg.result);
       else {
         rpcErrorCount++;
@@ -824,13 +892,40 @@ const ws = createWsServer({
       }
     });
 
+    if (typeof conn.onOversized === 'function') {
+      conn.onOversized(({ length, headText }) => {
+        const m = typeof headText === 'string' ? headText.match(/"id"\s*:\s*(\d+)/) : null;
+        const rpcId = m ? Number(m[1]) : null;
+        log(`ws oversized payload skipped (${length} B, rpcId=${rpcId ?? 'unknown'})`, entry.clientId || 'unknown');
+        if (rpcId != null && pending.has(rpcId)) {
+          const p = pending.get(rpcId);
+          if (p && p.conn === conn) {
+            clearTimeout(p.timer);
+            pending.delete(rpcId);
+            if (p.entry) {
+              p.entry.pendingIds?.delete(rpcId);
+              if (p.entry.pendingCount > 0) p.entry.pendingCount--;
+            }
+            rpcErrorCount++;
+            p.reject(
+              new HttpError(
+                413,
+                `扩展响应体超过上限 (${(length / 1024 / 1024).toFixed(1)} MB > ${(MAX_BODY_BYTES / 1024 / 1024).toFixed(0)} MB)，已拒绝单条 RPC（WS 连接保持存活）`,
+                'PAYLOAD_TOO_LARGE',
+              ),
+            );
+          }
+        }
+      });
+    }
+
     conn.onClose(() => {
       clearEntryPingTimer(entry);
       const existed = clients.delete(conn);
       if (existed) {
         log('extension disconnected', entry.clientId ? `[${entry.clientId}]` : '');
       }
-      failPendingForConn(conn, '扩展连接已断开');
+      failPendingForConn(conn, '扩展连接已断开', entry);
       if (primary && primary.conn === conn) {
         primary = null;
         const promoted = pickPrimary();
@@ -856,21 +951,27 @@ ws.server.on('error', (e) => {
 let httpConnectionCount = 0;
 let httpRequestCount = 0;
 
+const REQ_ID_PREFIX = `req_${randomUUID().slice(0, 6)}`;
+let reqIdSeq = 0;
+
 const json = (res, code, body, pretty = false, extraHeaders = null) => {
   if (res.headersSent || res.writableEnded || res.destroyed) return;
   const buf = Buffer.from(pretty ? JSON.stringify(body, null, 2) : JSON.stringify(body), 'utf8');
-  res.writeHead(code, {
+  const headers = {
     'content-type': 'application/json; charset=utf-8',
     'content-length': buf.length,
     'cache-control': 'no-store',
     'keep-alive': 'timeout=65',
-    ...(extraHeaders || {}),
-  });
+  };
+  if (extraHeaders) {
+    for (const k in extraHeaders) headers[k] = extraHeaders[k];
+  }
+  res.writeHead(code, headers);
   res.end(buf);
 };
 
 function makeRequestId() {
-  return `req_${randomUUID().slice(0, 12)}`;
+  return `${REQ_ID_PREFIX}_${(++reqIdSeq).toString(36)}`;
 }
 
 function mapV2ErrorCode(status, err) {
@@ -955,9 +1056,29 @@ const ERROR_METADATA_BY_CODE = {
     retryable: true,
     hint: 'Ensure Edge/Chrome is open with the Agent Edge Bridge extension connected, or pass waitConnectMs.',
   },
+  RPC_QUEUE_FULL: {
+    retryable: true,
+    hint: 'Too many concurrent RPCs on this browser connection; retry shortly or close stalled tabs.',
+  },
+  PAYLOAD_TOO_LARGE: {
+    retryable: false,
+    hint: 'Reduce maxChars or narrow selector/filter so the RPC response stays below 32MB.',
+  },
+  ELEMENT_DISABLED: {
+    retryable: false,
+    hint: 'Wait until the target control becomes enabled before clicking.',
+  },
+  QUOTA_EXCEEDED: {
+    retryable: false,
+    hint: 'Reduce stored value size or clear unused storage keys.',
+  },
+  NAVIGATION_ERROR: {
+    retryable: false,
+    hint: 'Verify the destination URL is reachable and uses an allowed http/https scheme.',
+  },
   RPC_TIMEOUT: {
     retryable: true,
-    hint: 'Increase timeoutMs or inspect /trace for slow browser actions.',
+    hint: 'Increase timeoutMs or inspect /trace; if the page is stuck in an infinite JS loop, close and recreate the tab.',
   },
   BAD_REQUEST: {
     retryable: false,
@@ -1008,6 +1129,21 @@ function inferRpcErrorStatusAndCode(err) {
     } else if (/^UNSUPPORTED_URL_SCHEME\b/i.test(msg)) {
       status = 400;
       code = 'UNSUPPORTED_URL_SCHEME';
+    } else if (/^BAD_REQUEST\b/i.test(msg)) {
+      status = 400;
+      code = 'BAD_REQUEST';
+    } else if (/^PAYLOAD_TOO_LARGE\b/i.test(msg)) {
+      status = 413;
+      code = 'PAYLOAD_TOO_LARGE';
+    } else if (/^ELEMENT_DISABLED\b/i.test(msg)) {
+      status = 400;
+      code = 'ELEMENT_DISABLED';
+    } else if (/^QUOTA_EXCEEDED\b/i.test(msg)) {
+      status = 400;
+      code = 'QUOTA_EXCEEDED';
+    } else if (/^NAVIGATION_ERROR\b/i.test(msg)) {
+      status = 400;
+      code = 'NAVIGATION_ERROR';
     } else if (/^NOT_VISIBLE\b/i.test(msg)) {
       status = 400;
       code = 'NOT_VISIBLE';
@@ -1588,7 +1724,17 @@ function assertTabAccess(tabId, agentId, method, params, clientId = '') {
   }
   if (params && params.allowSharedRead === true && SHARED_READ_METHODS.has(method)) {
     if (params.wake === true) {
-      throw new HttpError(409, `Tab ${id} 已被 agent "${lease.agentId}" 独占锁定（只读共享访问不允许 wake=true reload）`);
+      throw new HttpError(409, `Tab ${id} 已被 agent "${lease.agentId}" 独占锁定（只读共享访问不允许 wake=true reload）`, 'TAB_LOCKED');
+    }
+    if (method === 'page.fetch') {
+      const httpMethod = String(params.method || 'GET').trim().toUpperCase();
+      if ((httpMethod !== 'GET' && httpMethod !== 'HEAD') || (params.body !== undefined && params.body !== null)) {
+        throw new HttpError(
+          409,
+          `Tab ${id} 已被 agent "${lease.agentId}" 独占锁定（allowSharedRead 仅允许 page.fetch 的无 body GET/HEAD 只读请求，拒绝 ${httpMethod}）`,
+          'TAB_LOCKED',
+        );
+      }
     }
     return;
   }
@@ -1599,7 +1745,55 @@ function assertTabAccess(tabId, agentId, method, params, clientId = '') {
   );
 }
 
+async function resolveActiveTabForLease({ waitConnectMs = 0, clientId = '', browser = '', effAgent = '', effLeaseCid = '', method = '', params = {} } = {}) {
+  // 优先调用扩展侧 tab.resolveActive（直接走 chrome.tabs.query({ active: true, lastFocusedWindow: true })），保证与扩展 100% 同源
+  const direct = await rpc('tab.resolveActive', {}, 5_000, waitConnectMs, clientId, browser).catch(() => null);
+  const directId = direct && typeof direct === 'object' ? Number(direct.tabId) : NaN;
+  if (Number.isInteger(directId) && directId > 0) {
+    return directId;
+  }
+  // 兼容旧版或测试用假扩展：回退到 tabs.list
+  const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
+  if (!Array.isArray(tabs) || !tabs.length) return null;
+  const focused = tabs.find((t) => t && t.active && (t.lastFocusedWindow === true || t.windowFocused === true));
+  if (focused && Number.isInteger(Number(focused.id)) && Number(focused.id) > 0) {
+    return Number(focused.id);
+  }
+  const actives = tabs.filter((t) => t && t.active && Number.isInteger(Number(t.id)) && Number(t.id) > 0);
+  if (actives.length === 1) return Number(actives[0].id);
+  if (actives.length > 1) {
+    // 多窗口多个 active 且扩展未提供 lastFocusedWindow 标识时，逐一校验租约（fail-closed，防止绕过他人窗口独占锁）
+    for (const t of actives) {
+      assertTabAccess(Number(t.id), effAgent, method, params, effLeaseCid);
+    }
+    return Number(actives[actives.length - 1].id);
+  }
+  const fallback = tabs[0];
+  return fallback && Number.isInteger(Number(fallback.id)) && Number(fallback.id) > 0 ? Number(fallback.id) : null;
+}
+
 async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitConnectMs = 0, clientId = '', browser = '', agentId = '' } = {}) {
+  if (method === 'file.upload') {
+    const files = params?.files;
+    if (!Array.isArray(files) || !files.length) {
+      throw new HttpError(400, 'file.upload 需要非空 files[] 路径数组', 'BAD_REQUEST');
+    }
+    for (const rawPath of files) {
+      if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.includes('\0')) {
+        throw new HttpError(400, `file.upload 包含非法文件路径: ${String(rawPath)}`, 'BAD_REQUEST');
+      }
+      let st;
+      try {
+        st = statSync(rawPath);
+      } catch {
+        throw new HttpError(400, `file.upload 文件不存在: ${rawPath}`, 'BAD_REQUEST');
+      }
+      if (!st.isFile()) {
+        throw new HttpError(400, `file.upload 路径不是常规文件（不能上传目录）: ${rawPath}`, 'BAD_REQUEST');
+      }
+    }
+  }
+
   if (method === 'download.start') {
     const rawUrl = String(params.url || '').trim();
     if (!rawUrl) {
@@ -1668,10 +1862,17 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       created = true;
       createdUrl = (r && r.url) || params.url;
     } else {
-      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-      const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-      if (!hit || !hit.id) throw new Error('浏览器当前没有任何标签页');
-      tabId = Number(hit.id);
+      const resolvedId = await resolveActiveTabForLease({
+        waitConnectMs,
+        clientId,
+        browser,
+        effAgent: owner,
+        effLeaseCid: effClientId,
+        method: 'tab.claim',
+        params,
+      });
+      if (!resolvedId) throw new Error('浏览器当前没有任何标签页');
+      tabId = resolvedId;
     }
 
     const leaseKey = makeLeaseKey(effClientId, tabId);
@@ -1716,10 +1917,17 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     const owner = String(params.agentId || agentId || '').trim();
     let rawTabId = params.tabId;
     if (rawTabId === 'active' || rawTabId === '--active') {
-      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-      const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-      if (!hit) throw new HttpError(404, '浏览器当前没有任何标签页');
-      rawTabId = Number(hit.id);
+      const resolvedId = await resolveActiveTabForLease({
+        waitConnectMs,
+        clientId,
+        browser,
+        effAgent: owner,
+        effLeaseCid: resolveLeaseClientId(targetSpec),
+        method: 'tab.renew',
+        params,
+      });
+      if (!resolvedId) throw new HttpError(404, '浏览器当前没有任何标签页');
+      rawTabId = resolvedId;
     }
     const tabId = Number(rawTabId);
     const effCid = resolveLeaseClientId(targetSpec);
@@ -1770,10 +1978,17 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     } else if (params.tabId != null && !params.all) {
       let rawTabId = params.tabId;
       if (rawTabId === 'active' || rawTabId === '--active') {
-        const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-        const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-        if (!hit) throw new HttpError(404, '浏览器当前没有任何标签页');
-        rawTabId = Number(hit.id);
+        const resolvedId = await resolveActiveTabForLease({
+          waitConnectMs,
+          clientId,
+          browser,
+          effAgent: owner,
+          effLeaseCid: effCid,
+          method: 'tab.release',
+          params,
+        });
+        if (!resolvedId) throw new HttpError(404, '浏览器当前没有任何标签页');
+        rawTabId = resolvedId;
       }
       const tabId = Number(rawTabId);
       if (!Number.isFinite(tabId) || tabId <= 0) throw new HttpError(400, `无效 tabId: ${params.tabId}`);
@@ -2145,31 +2360,70 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
   }
   const effLeaseCid = resolveLeaseClientId(targetSpec);
   if (method === 'tab.close') {
-    const ids = Array.isArray(params.tabIds)
-      ? params.tabIds.map(Number).filter((n) => Number.isFinite(n) && n > 0)
+    const rawList = Array.isArray(params.tabIds)
+      ? params.tabIds
       : params.tabId != null
-        ? [Number(params.tabId)].filter((n) => Number.isFinite(n) && n > 0)
+        ? [params.tabId]
         : [];
-    for (const id of ids) assertTabAccess(id, effAgent, method, params, effLeaseCid);
+    if (!rawList.length) {
+      throw new HttpError(400, 'tab.close 需要提供 tabId 或 tabIds', 'BAD_REQUEST');
+    }
+    const ids = [];
+    let hadActive = false;
+    for (const raw of rawList) {
+      if (raw === 'active' || raw === '--active') {
+        hadActive = true;
+        const resolvedId = await resolveActiveTabForLease({
+          waitConnectMs,
+          clientId,
+          browser,
+          effAgent,
+          effLeaseCid,
+          method,
+          params,
+        });
+        if (!resolvedId) {
+          if (hasForeignActiveLeaseForClient(effAgent, effLeaseCid)) {
+            throw new HttpError(
+              409,
+              '存在其他 agent 的活跃标签页租约且无法确认 active 归属，拒绝通过 active 关闭标签页',
+              'TAB_LOCKED',
+            );
+          }
+          throw new HttpError(400, 'tab.close 无法解析 active 标签页', 'BAD_REQUEST');
+        }
+        ids.push(resolvedId);
+      } else {
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n <= 0) {
+          throw new HttpError(400, `tab.close 包含非法 tabId: ${String(raw)}`, 'BAD_REQUEST');
+        }
+        ids.push(n);
+      }
+    }
+    const uniqueIds = [...new Set(ids)];
+    for (const id of uniqueIds) assertTabAccess(id, effAgent, method, params, effLeaseCid);
+    const closeParams = hadActive
+      ? Array.isArray(params.tabIds)
+        ? { ...params, tabIds: uniqueIds }
+        : { ...params, tabId: uniqueIds[0] }
+      : params;
     const runClose = async () => {
       const curCid = resolveLeaseClientId(targetSpec);
-      for (const id of ids) assertTabAccess(id, effAgent, method, params, curCid);
-      const res = await rpc(method, params, timeoutMs, waitConnectMs, clientId, browser);
-      for (const id of ids) {
+      for (const id of uniqueIds) assertTabAccess(id, effAgent, method, closeParams, curCid);
+      const res = await rpc(method, closeParams, timeoutMs, waitConnectMs, clientId, browser);
+      for (const id of uniqueIds) {
         const lease = findLeaseEntry(id, curCid);
         if (lease) tabLeases.delete(lease.leaseKey || makeLeaseKey(lease.clientId, id));
       }
       return res;
     };
-    if (ids.length === 1) {
-      return await enqueueTabOp(ids[0], runClose, effLeaseCid);
+    if (uniqueIds.length === 1) {
+      return await enqueueTabOp(uniqueIds[0], runClose, effLeaseCid);
     }
-    if (ids.length > 1) {
-      // 多标签页关闭前等待各标签页在途串行任务收尾，避免并发竞态
-      const tails = ids.map((id) => tabQueues.get(makeLeaseKey(effLeaseCid || 'default', id))).filter(Boolean);
-      if (tails.length) await Promise.allSettled(tails);
-      return await runClose();
-    }
+    // 多标签页关闭前等待各标签页在途串行任务收尾，避免并发竞态
+    const tails = uniqueIds.map((id) => tabQueues.get(makeLeaseKey(effLeaseCid || 'default', id))).filter(Boolean);
+    if (tails.length) await Promise.allSettled(tails);
     return await runClose();
   }
 
@@ -2179,10 +2433,17 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     let effectiveParams = params;
     // 仅当目标为 'active' 且存在其他 agent 活跃租约时，解析真实 active tabId 防止绕过独占锁
     if ((effectiveTabId === 'active' || effectiveTabId === '--active') && hasForeignActiveLeaseForClient(effAgent, effLeaseCid)) {
-      const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-      const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-      if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) {
-        effectiveTabId = Number(hit.id);
+      const resolvedId = await resolveActiveTabForLease({
+        waitConnectMs,
+        clientId,
+        browser,
+        effAgent,
+        effLeaseCid,
+        method,
+        params,
+      });
+      if (resolvedId) {
+        effectiveTabId = resolvedId;
         effectiveParams = { ...params, tabId: effectiveTabId };
       }
     }
@@ -2196,10 +2457,17 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
           let runTabId = effectiveTabId;
           let runParams = effectiveParams;
           if ((runTabId === 'active' || runTabId === '--active') && hasForeignActiveLeaseForClient(effAgent, curCid)) {
-            const tabs = await rpc('tabs.list', {}, 10_000, waitConnectMs, clientId, browser);
-            const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-            if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) {
-              runTabId = Number(hit.id);
+            const resolvedId = await resolveActiveTabForLease({
+              waitConnectMs,
+              clientId,
+              browser,
+              effAgent,
+              effLeaseCid: curCid,
+              method,
+              params: effectiveParams,
+            });
+            if (resolvedId) {
+              runTabId = resolvedId;
               runParams = { ...effectiveParams, tabId: runTabId };
             }
           }
@@ -2237,43 +2505,61 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
   return res;
 }
 
-async function readBody(req, maxBytes = MAX_BODY_BYTES) {
+function readBody(req, maxBytes = MAX_BODY_BYTES) {
   const clHeader = req.headers['content-length'];
   if (clHeader !== undefined) {
     const cl = Number(clHeader);
     if (Number.isFinite(cl) && cl > maxBytes) {
-      throw new HttpError(413, `request body too large (> ${maxBytes} bytes)`);
+      return Promise.reject(new HttpError(413, `request body too large (> ${maxBytes} bytes)`));
     }
   }
-  const chunks = [];
-  let total = 0;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      req.destroy(new HttpError(408, `request body read timeout (${BODY_READ_TIMEOUT_MS}ms)`));
-    } catch {
-      /* ignore */
-    }
-  }, BODY_READ_TIMEOUT_MS);
-  timer.unref?.();
-  try {
-    for await (const c of req) {
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onErr);
+      req.removeListener('aborted', onAborted);
+      if (err) rejectBody(err);
+      else resolveBody(val);
+    };
+    const timer = setTimeout(() => {
+      const err = new HttpError(408, `request body read timeout (${BODY_READ_TIMEOUT_MS}ms)`);
+      done(err);
+      try {
+        req.destroy(err);
+      } catch {
+        /* ignore */
+      }
+    }, BODY_READ_TIMEOUT_MS);
+    timer.unref?.();
+
+    const onData = (c) => {
       total += c.length;
       if (total > maxBytes) {
-        throw new HttpError(413, `request body too large (> ${maxBytes} bytes)`);
+        done(new HttpError(413, `request body too large (> ${maxBytes} bytes)`));
+        return;
       }
       chunks.push(c);
-    }
-  } catch (e) {
-    if (timedOut) throw new HttpError(408, `request body read timeout (${BODY_READ_TIMEOUT_MS}ms)`);
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
-  if (chunks.length === 0) return '';
-  if (chunks.length === 1) return chunks[0].toString('utf8');
-  return Buffer.concat(chunks, total).toString('utf8');
+    };
+    const onEnd = () => {
+      if (chunks.length === 0) done(null, '');
+      else if (chunks.length === 1) done(null, chunks[0].toString('utf8'));
+      else done(null, Buffer.concat(chunks, total).toString('utf8'));
+    };
+    const onErr = (e) => done(e);
+    const onAborted = () => done(new HttpError(408, 'request body aborted'));
+
+    req.on('data', onData);
+    req.once('end', onEnd);
+    req.once('error', onErr);
+    req.once('aborted', onAborted);
+  });
 }
 
 function parseClipParam(raw) {
@@ -2348,7 +2634,7 @@ function buildTracePayload(url) {
   const clientFilter = String(url.searchParams.get('clientId') || '').trim();
   const shouldClear = url.searchParams.get('clear') === '1' || url.searchParams.get('clear') === 'true';
 
-  let items = rpcTrace.length > MAX_TRACE_ENTRIES ? rpcTrace.slice(-MAX_TRACE_ENTRIES) : rpcTrace.slice();
+  let items = getRpcTraceSnapshot();
   if (onlyErrors) items = items.filter((it) => !it.ok);
   if (methodFilter) items = items.filter((it) => it.method.toLowerCase().includes(methodFilter));
   if (browserFilter) items = items.filter((it) => normalizeBrowser(it.browser) === browserFilter);
@@ -2356,12 +2642,12 @@ function buildTracePayload(url) {
 
   const summary = computeTraceSummary(items);
   const sliced = items.slice(-limit);
-  if (shouldClear) rpcTrace.length = 0;
+  if (shouldClear) clearRpcTrace();
 
   return {
     ok: true,
     version: VERSION,
-    totalBuffered: Math.min(rpcTrace.length, MAX_TRACE_ENTRIES),
+    totalBuffered: rpcTraceCount,
     summary,
     items: sliced,
   };
@@ -2466,6 +2752,11 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           ? v2Err(res, 400, requestId, 'invalid json', 'BAD_REQUEST')
           : json(res, 400, { ok: false, error: 'invalid json', code: 'BAD_REQUEST', retryable: false });
       }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return isV2
+          ? v2Err(res, 400, requestId, 'request body must be a JSON object', 'BAD_REQUEST')
+          : json(res, 400, { ok: false, error: 'request body must be a JSON object', code: 'BAD_REQUEST', retryable: false }, false, v1Headers);
+      }
       const addIds = Array.isArray(body.add) ? [...body.add] : [];
       if (body.pinConnected) {
         for (const e of getAliveEntries()) {
@@ -2546,9 +2837,16 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       let r;
       try {
         if (tabId === 'active' && hasForeignActiveLeaseForClient(agentId, effCid)) {
-          const tabs = await rpc('tabs.list', {}, 10_000, 0, clientId, browser);
-          const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-          if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) tabId = Number(hit.id);
+          const resolvedId = await resolveActiveTabForLease({
+            waitConnectMs: 0,
+            clientId,
+            browser,
+            effAgent: agentId,
+            effLeaseCid: effCid,
+            method: 'screenshot',
+            params: {},
+          });
+          if (resolvedId) tabId = resolvedId;
         }
         assertTabAccess(tabId, agentId, 'screenshot', {}, effCid);
 
@@ -2558,9 +2856,16 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
             const curCid = resolveLeaseClientId({ clientId, browser });
             let runTabId = tabId;
             if (runTabId === 'active' && hasForeignActiveLeaseForClient(agentId, curCid)) {
-              const tabs = await rpc('tabs.list', {}, 10_000, 0, clientId, browser);
-              const hit = Array.isArray(tabs) ? tabs.find((t) => t.active) || tabs[0] : null;
-              if (hit && Number.isFinite(Number(hit.id)) && Number(hit.id) > 0) runTabId = Number(hit.id);
+              const resolvedId = await resolveActiveTabForLease({
+                waitConnectMs: 0,
+                clientId,
+                browser,
+                effAgent: agentId,
+                effLeaseCid: curCid,
+                method: 'screenshot',
+                params: {},
+              });
+              if (resolvedId) runTabId = resolvedId;
             }
             assertTabAccess(runTabId, agentId, 'screenshot', {}, curCid);
             return rpc(
@@ -2656,12 +2961,23 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
         }
         return isV2 ? v2Err(res, 400, requestId, 'bad json', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'bad json' });
       }
-      const { method, params, timeoutMs, waitConnectMs } = body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return isV2
+          ? v2Err(res, 400, requestId, 'request body must be a JSON object', 'BAD_REQUEST')
+          : json(res, 400, { ok: false, error: 'request body must be a JSON object', code: 'BAD_REQUEST', retryable: false }, false, v1Headers);
+      }
+      const method = typeof body.method === 'string' ? body.method.trim() : '';
+      const { params, timeoutMs, waitConnectMs } = body;
       const clientId = String(body.clientId || req.headers['x-bridge-client-id'] || '').trim();
       const browser = String(body.browser || req.headers['x-bridge-browser'] || '').trim();
       const agentId = String(body.agentId || req.headers['x-agent-id'] || '').trim();
       if (!method) {
-        return isV2 ? v2Err(res, 400, requestId, 'method required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'method required' });
+        return isV2 ? v2Err(res, 400, requestId, 'method required', 'BAD_REQUEST') : json(res, 400, { ok: false, error: 'method required', code: 'BAD_REQUEST', retryable: false });
+      }
+      if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+        return isV2
+          ? v2Err(res, 400, requestId, 'params must be a JSON object', 'BAD_REQUEST')
+          : json(res, 400, { ok: false, error: 'params must be a JSON object', code: 'BAD_REQUEST', retryable: false });
       }
       const traceStart = Date.now();
       const traceTabId = params && params.tabId !== undefined ? params.tabId : null;
@@ -2774,6 +3090,26 @@ server.on('clientError', (err, socket) => {
   } else {
     socket.destroy();
   }
+});
+server.on('upgrade', (_req, socket) => {
+  try {
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nHTTP control port does not accept WebSocket upgrades; connect to the WS port instead.\n');
+  } catch {
+    try {
+      socket.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+  const t = setTimeout(() => {
+    try {
+      if (!socket.destroyed) socket.destroy();
+    } catch {
+      /* ignore */
+    }
+  }, 200);
+  t.unref?.();
+  socket.once('close', () => clearTimeout(t));
 });
 
 server.listen(HTTP_PORT, HOST, () => {

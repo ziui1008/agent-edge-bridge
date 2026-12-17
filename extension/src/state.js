@@ -1,6 +1,6 @@
 // src/state.js — 扩展全局共享常量、状态 Map 与 LRU 清理工具（零 chrome.* 顶层调用）
 
-export const VERSION = '2.2.2';
+export const VERSION = '2.2.2-alpha';
 export const DEFAULT_WS = 'ws://127.0.0.1:9223';
 export const RECONNECT_MIN_MS = 1000;
 export const RECONNECT_MAX_MS = 20000; // 严格低于 MV3 30s SW 休眠窗口
@@ -17,6 +17,7 @@ export const wsState = {
   connecting: false,
   reconnectTimer: null,
   reconnectAttempt: 0,
+  connectTimer: null,
   wakeProbeTimer: null,
   pingTimer: null,
   lastError: '',
@@ -32,6 +33,7 @@ export const tabGenerations = new Map(); // tabId -> monotonic generation counte
 export const enabledDomains = new Map(); // tabId -> Set<string>
 export const enablingDomains = new Map(); // "${tabId}:${domain}" -> Promise
 export const windowFocusStates = new Map(); // windowId -> { tail, waiters, savedActiveTabId, shouldRestore }
+export const focusEmulationRefCount = new Map(); // tabId -> active focus-emulation nesting count
 export const shotState = new Map(); // tabId -> { lastSuccessAt, pendingDrain, consecutiveSlow }
 
 export const netState = new Map(); // tabId -> { enabled, max, items, byId }
@@ -105,6 +107,8 @@ export function clearTabState(tabId, { keepRefs = false } = {}) {
   dialogState.delete(tabId);
   dialogWaiters.delete(tabId);
   shotState.delete(tabId);
+  focusEmulationRefCount.delete(tabId);
+  tabMuteLocks.delete(tabId);
   if (!keepRefs) {
     snapshotRefs.delete(tabId);
     snapshotCache.delete(tabId);

@@ -191,8 +191,8 @@ function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeade
         }
         done(err);
       });
-      if (payload) req.write(payload);
-      req.end();
+      if (payload) req.end(payload);
+      else req.end();
     };
     sendOnce(0);
   });
@@ -626,6 +626,11 @@ export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000
     const msg = String((e && e.message) || e || '');
     return /No tab with|TAB_LOCKED|TAB_DISCARDED|401|403|409|unauthorized|forbidden|独占锁定|ECONNREFUSED|扩展未连接|找不到在线的指定|bridge shutting down/i.test(msg);
   };
+  const isTimeoutErr = (e) => {
+    if (e && String(e.code || '') === 'RPC_TIMEOUT') return true;
+    const msg = String((e && e.message) || e || '');
+    return /RPC 超时|timed?\s*out|AbortError/i.test(msg);
+  };
   for (let a = 0; a <= retry; a++) {
     try {
       const value = await rpc(
@@ -645,7 +650,8 @@ export async function evaluate(tabId, expression, { retry = 2, timeoutMs = 20000
       return { value: value && value.result ? value.result.value : null };
     } catch (e) {
       if (isFatalInfraErr(e)) throw e;
-      if (a === retry) {
+      // 超时意味着表达式已派发至页面并可能仍在执行，绝不能自动重试非幂等求值
+      if (isTimeoutErr(e) || a === retry) {
         if (throwOnError) throw e;
         return { ok: false, err: String(e.message || e) };
       }

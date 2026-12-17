@@ -3,6 +3,24 @@
 export const log = (...a) => console.log('[agent-bridge]', ...a);
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+export function parseBoundedInt(
+  raw,
+  { defaultVal, min, max, zeroAsDefault = false, nonPositiveAsDefault = false, strict = false, name = 'param' } = {},
+) {
+  if (raw === undefined || raw === null || raw === '') return defaultVal;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    if (strict) {
+      throw new Error(`BAD_REQUEST: 参数 ${name} 必须为有效数字（收到 ${JSON.stringify(raw)}）`);
+    }
+    return defaultVal;
+  }
+  if (zeroAsDefault && n === 0) return defaultVal;
+  if (nonPositiveAsDefault && n <= 0) return defaultVal;
+  const iv = Math.trunc(n);
+  return Math.max(min, Math.min(max, iv));
+}
+
 export function safeMatches(text, pattern) {
   try {
     return new RegExp(pattern, 'i').test(text);

@@ -81,7 +81,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.2' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.2-alpha' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -139,6 +139,13 @@ const TOOLS = [
     name: 'edge_tabs',
     description:
       'Manage real, logged-in Microsoft Edge/Chrome tabs (including discarded/frozen/autoDiscardable states on list), history (back/forward/reload), and bridge status. Automatically starts the local bridge if offline (except action="health" with autoStart=false).',
+    annotations: {
+      title: 'Manage Browser Tabs & Bridge',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -168,7 +175,14 @@ const TOOLS = [
   {
     name: 'edge_read',
     description:
-      'Zero-yellow-bar inspection in a live Edge tab: "read" page/element text (with cross-origin iframe aggregation), "snapshot" interactive elements (Snapshot 3.0: incremental diff=true, semantic locator, nested Shadow DOM, virtual scroll hints, aria-* states, ref e1/e2...), "fetch" logged-in same-origin URL, "storage", or "cookies". Supports wake=true to reload discarded tabs.',
+      'Zero-yellow-bar read-only inspection in a live Edge tab: "read" page/element text (with cross-origin iframe aggregation), "snapshot" interactive elements (Snapshot 3.0: incremental diff=true, semantic locator, nested Shadow DOM, virtual scroll hints, aria-* states, ref e1/e2...), "fetch" logged-in same-origin URL (read-only GET/HEAD without body; use edge_rpc method="page.fetch" for POST/write requests), "storage", or "cookies". Supports wake=true to reload discarded tabs.',
+    annotations: {
+      title: 'Read Live Page, Snapshot & Storage',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -187,9 +201,12 @@ const TOOLS = [
         url: { type: 'string', description: 'Target URL for mode="fetch" or mode="cookies".' },
         domain: { type: 'string', description: 'Optional domain substring filter for mode="cookies".' },
         all: { type: 'boolean', description: 'Return all browser cookies instead of active tab URL when mode="cookies".' },
-        method: { type: 'string', description: 'HTTP method for mode="fetch" (default GET).' },
+        method: {
+          type: 'string',
+          enum: ['GET', 'HEAD'],
+          description: 'Read-only HTTP method for mode="fetch" (default GET; only GET/HEAD allowed — use edge_rpc method="page.fetch" for write requests).',
+        },
         headers: { type: 'object', description: 'Optional request headers for mode="fetch".' },
-        body: { type: ['string', 'object'], description: 'Optional request body for mode="fetch".' },
         area: { type: 'string', enum: ['local', 'session'], description: 'Storage area for mode="storage" (default local).' },
         key: { type: 'string', description: 'Optional specific key for mode="storage".' },
         includeValues: { type: 'boolean', description: 'Include truncated values when listing storage keys (default false).' },
@@ -201,6 +218,13 @@ const TOOLS = [
   {
     name: 'edge_eval',
     description: 'Evaluate JavaScript in a live Edge tab with real user session cookies (no PowerShell quoting issues).',
+    annotations: {
+      title: 'Evaluate JavaScript in Page',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -216,6 +240,13 @@ const TOOLS = [
     name: 'edge_act',
     description:
       'Perform one interaction or a sequential batch (steps[]) in a live Edge tab with self-healing autoWaitMs, semantic locator ({ role, name, label, text, exact, nth }), CDP/DOM smart fallbacks (via/fallbackReason), and optional wake=true for discarded tabs: nav, hover, hover_ref, hover_sel, click, click_ref, click_sel, click_text, dom_click, fill, fill_ref, select, upload, drag, type, press, scroll, wait, sleep, dialog_config, dialog_status, dialog_handle, storage_set, detach.',
+    annotations: {
+      title: 'Interact with Page Elements',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -296,6 +327,13 @@ const TOOLS = [
     name: 'edge_shot',
     description:
       'Capture a primer-accelerated screenshot (png/jpeg, optional Set-of-Mark ref badges via mark=true, optional wake=true for discarded tabs) OR export the page as PDF (format="pdf") to outputPath.',
+    annotations: {
+      title: 'Capture Screenshot or Export PDF',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -337,6 +375,13 @@ const TOOLS = [
     name: 'edge_net',
     description:
       'Capture and intercept network traffic and console logs: CDP Network capture (net_*), zero-yellow-bar page Fetch/XHR sniffer (light_net_*), CDP Fetch request interception/mocking (mock_*), and console/exception logs (console_*).',
+    annotations: {
+      title: 'Capture & Intercept Network/Console',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -396,6 +441,13 @@ const TOOLS = [
   {
     name: 'edge_rpc',
     description: 'Low-level escape hatch to call any bridge RPC method or raw CDP command.',
+    annotations: {
+      title: 'Call Raw Bridge RPC / CDP',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -413,6 +465,13 @@ const TOOLS = [
     name: 'capture_page_audio',
     description:
       'Silently capture page audio (mutes tab/media, sniffs iframes & Shadow DOM, optionally triggers lazy-load play & pauses) and download via Edge into Downloads/agent_edge_audio/, returning local filePath & metadata without Base64. Workflow: capture_page_audio -> inspect/transcribe local filePath -> answer via edge_read/edge_act -> cleanup_downloaded_audio.',
+    annotations: {
+      title: 'Capture Page Audio to Downloads',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -436,6 +495,13 @@ const TOOLS = [
     name: 'cleanup_downloaded_audio',
     description:
       'Delete downloaded audio files strictly inside Downloads/agent_edge_audio/ and erase Edge download history entries after finishing a listening task.',
+    annotations: {
+      title: 'Clean Up Downloaded Audio Files',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -451,6 +517,13 @@ const TOOLS = [
     name: 'edge_download',
     description:
       'Download files with browser session cookies (direct URL or click-triggered) into confined Downloads/agent_edge_downloads/, list tracked downloads, and safely clean them up.',
+    annotations: {
+      title: 'Download & Manage Browser Files',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -796,9 +869,22 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'edge_read': {
+      const mode = args.mode || 'read';
+      if (mode === 'fetch') {
+        if (!args.url) throw new Error('mode="fetch" 需要 url');
+        const fetchMethod = String(args.method || 'GET').trim().toUpperCase();
+        if ((fetchMethod !== 'GET' && fetchMethod !== 'HEAD') || (args.body !== undefined && args.body !== null)) {
+          const err = new Error(
+            `BAD_REQUEST: edge_read(mode="fetch") 仅允许无 body 的只读 GET/HEAD 请求（收到 method=${fetchMethod}）；写请求请使用 edge_rpc(method="page.fetch") 或 edge_eval`,
+          );
+          err.code = 'BAD_REQUEST';
+          err.retryable = false;
+          err.hint = 'Use edge_rpc with method="page.fetch" or edge_eval for POST/PUT/DELETE requests.';
+          throw err;
+        }
+      }
       await ensureReadyFast();
       const tabId = await resolveTabFast(args.tab);
-      const mode = args.mode || 'read';
       const wake = !!args.wake;
       if (mode === 'snapshot') {
         return await snapshot(tabId, {
@@ -820,11 +906,11 @@ async function handleToolCall(name, args = {}) {
         });
       }
       if (mode === 'fetch') {
-        if (!args.url) throw new Error('mode="fetch" 需要 url');
+        const fetchMethod = String(args.method || 'GET').trim().toUpperCase();
         return await pageFetch(tabId, args.url, {
-          method: args.method || 'GET',
+          method: fetchMethod,
           headers: args.headers || null,
-          body: args.body ?? null,
+          body: null,
           maxChars: Number(args.maxChars || 8000),
           wake,
         });
@@ -1244,14 +1330,20 @@ process.stdin.on('data', (chunk) => {
   if (closing) return;
   const prevLen = buf.length;
   buf += chunk;
+  let lineStart = 0;
   let nl;
-  while ((nl = buf.indexOf('\n', searchPos)) !== -1) {
-    const line = nl > 0 && buf.charCodeAt(nl - 1) === 13 ? buf.slice(0, nl - 1) : buf.slice(0, nl);
-    buf = buf.slice(nl + 1);
-    searchPos = 0;
+  while ((nl = buf.indexOf('\n', lineStart === 0 ? searchPos : lineStart)) !== -1) {
+    const end = nl > lineStart && buf.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const line = buf.slice(lineStart, end);
+    lineStart = nl + 1;
     handleLine(line);
   }
-  searchPos = buf.length > prevLen ? buf.length : searchPos;
+  if (lineStart > 0) {
+    buf = lineStart < buf.length ? buf.slice(lineStart) : '';
+    searchPos = buf.length;
+  } else {
+    searchPos = buf.length > prevLen ? buf.length : searchPos;
+  }
   if (buf.length > MAX_STDIN_LINE_BYTES) {
     buf = '';
     searchPos = 0;

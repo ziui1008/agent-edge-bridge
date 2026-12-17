@@ -2,9 +2,11 @@
 
 import { windowFocusStates, tabMuteLocks, snapshotRefs, snapshotCache, clearTabState } from './state.js';
 import { sleep } from './utils.js';
+import { cdp, ensureDomain } from './cdp.js';
 
 export const TAB_METHODS = new Set([
   'tabs.list',
+  'tab.resolveActive',
   'tab.create',
   'tab.keepAwake',
   'tab.close',
@@ -13,13 +15,21 @@ export const TAB_METHODS = new Set([
 ]);
 
 export async function listTabs() {
-  const tabs = await chrome.tabs.query({});
+  const [tabs, lastWin, allWins] = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.windows && chrome.windows.getLastFocused ? chrome.windows.getLastFocused({ populate: false }).catch(() => null) : Promise.resolve(null),
+    chrome.windows && chrome.windows.getAll ? chrome.windows.getAll({ populate: false }).catch(() => []) : Promise.resolve([]),
+  ]);
+  const focusedWinIds = new Set((allWins || []).filter((w) => w && w.focused).map((w) => w.id));
+  const lastFocusedId = lastWin ? lastWin.id : null;
   return tabs.map((t) => {
     const fav = t.favIconUrl && !(t.favIconUrl.startsWith('data:') && t.favIconUrl.length > 200) ? t.favIconUrl : undefined;
     return {
       id: t.id,
       windowId: t.windowId,
       active: !!t.active,
+      ...(lastFocusedId != null ? { lastFocusedWindow: t.windowId === lastFocusedId } : {}),
+      ...(focusedWinIds.size ? { windowFocused: focusedWinIds.has(t.windowId) } : {}),
       title: t.title,
       url: t.url,
       status: t.status,
@@ -380,6 +390,11 @@ export async function handleTabRpc(method, params) {
     case 'tabs.list':
       return await listTabs();
 
+    case 'tab.resolveActive': {
+      const tabId = await resolveTabId('active');
+      return { tabId };
+    }
+
     case 'tab.create': {
       const targetUrl = params.url || 'about:blank';
       const active = params.active !== false;
@@ -432,13 +447,29 @@ export async function handleTabRpc(method, params) {
 
     case 'nav.history': {
       const op = params.op;
-      if (op === 'back') {
-        await chrome.tabs.goBack(params.tabId);
-        return { ok: true, op };
-      }
-      if (op === 'forward') {
-        await chrome.tabs.goForward(params.tabId);
-        return { ok: true, op };
+      if (op === 'back' || op === 'forward') {
+        try {
+          if (op === 'back') await chrome.tabs.goBack(params.tabId);
+          else await chrome.tabs.goForward(params.tabId);
+          return { ok: true, op };
+        } catch (err) {
+          // Chromium History Manipulation Intervention 会导致 chrome.tabs.goBack 跳过无用户手势的 Page.navigate 历史项；
+          // 回退至 CDP Page.getNavigationHistory + Page.navigateToHistoryEntry 精准跳转相邻历史条目
+          try {
+            await ensureDomain(params.tabId, 'Page');
+            const hist = await cdp(params.tabId, 'Page.getNavigationHistory', {});
+            const entries = Array.isArray(hist?.entries) ? hist.entries : [];
+            const curIdx = Number(hist?.currentIndex);
+            const targetIdx = op === 'back' ? curIdx - 1 : curIdx + 1;
+            if (Number.isInteger(curIdx) && targetIdx >= 0 && targetIdx < entries.length && entries[targetIdx]?.id != null) {
+              await cdp(params.tabId, 'Page.navigateToHistoryEntry', { entryId: entries[targetIdx].id });
+              return { ok: true, op, via: 'cdp-history' };
+            }
+          } catch {
+            /* fall through and rethrow original error */
+          }
+          throw err;
+        }
       }
       if (op === 'reload') {
         await chrome.tabs.reload(params.tabId, { bypassCache: !!params.ignoreCache });
