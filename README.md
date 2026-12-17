@@ -9,6 +9,7 @@
 [![Node.js >=18](https://img.shields.io/badge/node-%3E%3D18-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-10b981)](./package.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6366f1.svg)](./LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/ziui1008-agent-edge-bridge-cja242?v=6ef327ad63496afcee7a422be24cfa43)](https://m8ven.ai/mcp/ziui1008-agent-edge-bridge-cja242?s=readme)
 
 [English](#english) · [中文文档](#中文) · [Releases](https://github.com/ziui1008/agent-edge-bridge/releases) · [Privacy Policy](./docs/PRIVACY.md) · [Store Submission Guide](./docs/STORE_LISTING.md)
 
@@ -245,3 +246,4 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ## License
 
 [MIT](./LICENSE) © 2026 [ziui1008](https://github.com/ziui1008/agent-edge-bridge)
+
