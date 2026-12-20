@@ -11,6 +11,7 @@ import {
   consoleState,
   dialogState,
   dialogWaiters,
+  focusEmulationRefCount,
   clearTabState,
 } from './state.js';
 import { safeMatches, compileUrlPattern, utf8ToBase64, parseBoundedInt } from './utils.js';
@@ -53,6 +54,8 @@ export async function ensureAttached(tabId) {
         throw new Error(`Tab ${tabId} debugger detached during attach`);
       }
       attached.add(tabId);
+      const curEmu = focusEmulationRefCount.get(tabId);
+      if (curEmu && curEmu.gen !== gen) focusEmulationRefCount.delete(tabId);
     } catch (e) {
       const msg = String((e && e.message) || e);
       if (/already attached/i.test(msg)) {
@@ -64,6 +67,8 @@ export async function ensureAttached(tabId) {
             throw new Error(`Tab ${tabId} debugger detached during attach`);
           }
           attached.add(tabId);
+          const curEmu = focusEmulationRefCount.get(tabId);
+          if (curEmu && curEmu.gen !== gen) focusEmulationRefCount.delete(tabId);
           return;
         } catch (probeErr) {
           const pMsg = String((probeErr && probeErr.message) || probeErr);
@@ -152,7 +157,7 @@ export async function detachAllTabs() {
     } catch {
       /* already detached */
     }
-    clearTabState(tabId);
+    clearTabState(tabId, { keepRefs: true });
   }
   return { detached, count: detached.length };
 }

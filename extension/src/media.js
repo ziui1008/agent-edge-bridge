@@ -1173,6 +1173,7 @@ export async function capturePageAudio(params) {
         frameUrl: cand.frameUrl,
         frameId: cand.frameId,
         ...(hlsMeta || {}),
+        ...(params.remux ? { remuxRequested: true, remuxFormat: String(params.remuxFormat || 'mp4') } : {}),
         ...(needsRelocate ? { needsRelocate: true, targetFilename } : {}),
         candidates: candidates.map(({ url, source, mime, frameId, frameUrl }) => ({
           url,

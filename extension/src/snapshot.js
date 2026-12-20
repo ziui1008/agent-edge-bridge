@@ -1,6 +1,13 @@
 // src/snapshot.js — Snapshot 3.0（增量 diff / 语义 locator / 嵌套 Shadow DOM / 虚拟滚动 / ARIA）与轻量 DOM 读取/等待（零 chrome.* 顶层调用）
 
-import { snapshotRefs, snapshotCache, setSnapshotRefs, setSnapshotCache } from './state.js';
+import {
+  snapshotRefs,
+  snapshotCache,
+  setSnapshotRefs,
+  setSnapshotCache,
+  persistSnapshotSession,
+  hydrateSnapshotSession,
+} from './state.js';
 import { execLight, execLightFrame, execLightFrames, sleep, parseBoundedInt } from './utils.js';
 import { ensureTabAwake } from './tabs.js';
 
@@ -44,12 +51,11 @@ export function computeElementFingerprint(item) {
     item.expanded ?? null,
     item.selected ?? null,
     !!item.inViewport,
-    item.x ?? 0,
-    item.y ?? 0,
-    item.w ?? 0,
-    item.h ?? 0,
   ]);
 }
+
+const GEOM_DIFF_TOLERANCE_PX = 3;
+const GEOM_DIFF_FIELDS = new Set(['x', 'y', 'w', 'h']);
 
 function buildItemsByKey(items) {
   const itemsByKey = new Map();
@@ -106,6 +112,8 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
 
   let prevMap = null;
   let baselineMatches = false;
+  let baselineReason = 'no-cache';
+  const changedParams = [];
   if (prevSnapOrEntry && typeof prevSnapOrEntry === 'object') {
     const prevUrl = prevSnapOrEntry.url || '';
     const prevRoot = prevSnapOrEntry.rootSelector ?? null;
@@ -115,26 +123,30 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
       prevSnapOrEntry.locatorKey || (prevSnapOrEntry.locator ? JSON.stringify(prevSnapOrEntry.locator) : '');
     const prevMaxItems = prevSnapOrEntry.maxItems != null ? Number(prevSnapOrEntry.maxItems) : null;
     const prevIncludeFrames = prevSnapOrEntry.includeFrames !== undefined ? (prevSnapOrEntry.includeFrames === null ? null : !!prevSnapOrEntry.includeFrames) : null;
-    baselineMatches =
-      prevUrl === curUrl &&
-      prevRoot === curRoot &&
-      prevVp === curVp &&
-      prevFilter === curFilter &&
-      prevLocKey === curLocKey &&
-      (prevMaxItems === null || curMaxItems === null || prevMaxItems === curMaxItems) &&
-      (prevIncludeFrames === null || curIncludeFrames === null || prevIncludeFrames === curIncludeFrames);
+    if (prevUrl !== curUrl) changedParams.push('url');
+    if (prevRoot !== curRoot) changedParams.push('rootSelector');
+    if (prevVp !== curVp) changedParams.push('viewportOnly');
+    if (prevFilter !== curFilter) changedParams.push('filter');
+    if (prevLocKey !== curLocKey) changedParams.push('locator');
+    if (prevMaxItems !== null && curMaxItems !== null && prevMaxItems !== curMaxItems) changedParams.push('maxItems');
+    if (prevIncludeFrames !== null && curIncludeFrames !== null && prevIncludeFrames !== curIncludeFrames) changedParams.push('includeFrames');
+    baselineMatches = changedParams.length === 0;
     if (baselineMatches) {
       if (prevSnapOrEntry.itemsByKey instanceof Map) {
         prevMap = prevSnapOrEntry.itemsByKey;
       } else if (Array.isArray(prevSnapOrEntry.items)) {
         prevMap = buildItemsByKey(prevSnapOrEntry.items);
       }
+    } else {
+      baselineReason = 'params-changed';
     }
   }
 
   if (!baselineMatches || !prevMap) {
     return {
       baseline: true,
+      baselineReason,
+      ...(changedParams.length ? { changedParams } : {}),
       unchangedCount: 0,
       stats: {
         total: curItems.length,
@@ -160,16 +172,27 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
     const prevEntry = prevMap.get(key);
     if (!prevEntry) {
       added.push(curEntry.item);
-    } else if (prevEntry.fp !== curEntry.fp) {
-      const changedFields = [];
-      for (const f of DIFF_COMPARE_FIELDS) {
-        if (prevEntry.item[f] !== curEntry.item[f]) {
-          changedFields.push(f);
-        }
-      }
-      changed.push({ ...curEntry.item, changedFields });
     } else {
-      unchangedCount++;
+      const geomChanged =
+        Math.abs((Number(prevEntry.item.x) || 0) - (Number(curEntry.item.x) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+        Math.abs((Number(prevEntry.item.y) || 0) - (Number(curEntry.item.y) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+        Math.abs((Number(prevEntry.item.w) || 0) - (Number(curEntry.item.w) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+        Math.abs((Number(prevEntry.item.h) || 0) - (Number(curEntry.item.h) || 0)) > GEOM_DIFF_TOLERANCE_PX;
+      if (prevEntry.fp !== curEntry.fp || geomChanged) {
+        const changedFields = [];
+        for (const f of DIFF_COMPARE_FIELDS) {
+          if (GEOM_DIFF_FIELDS.has(f)) {
+            if (Math.abs((Number(prevEntry.item[f]) || 0) - (Number(curEntry.item[f]) || 0)) > GEOM_DIFF_TOLERANCE_PX) {
+              changedFields.push(f);
+            }
+          } else if (prevEntry.item[f] !== curEntry.item[f]) {
+            changedFields.push(f);
+          }
+        }
+        changed.push({ ...curEntry.item, changedFields });
+      } else {
+        unchangedCount++;
+      }
     }
   }
 
@@ -523,6 +546,12 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
       if (tp === 'number') return 'spinbutton';
       if (tp !== 'hidden') return 'textbox';
     }
+    if (el.isContentEditable) return 'textbox';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined) {
+      const ceNorm = String(ce).trim().toLowerCase();
+      if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') return 'textbox';
+    }
     return '';
   }
 
@@ -585,8 +614,10 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
       const hit = (sMap && sMap.get(el.id)) || (scope !== document && getLabelForMap(document)?.get(el.id));
       if (hit) return hit;
     }
-    let anc = typeof el.closest === 'function' ? el.closest('label') : null;
-    if (!anc) {
+    let anc = null;
+    if (typeof el.closest === 'function') {
+      anc = el.closest('label');
+    } else {
       let p = el.parentElement;
       while (p) {
         if (p.tagName === 'LABEL') {
@@ -674,7 +705,7 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     (locator.role != null || locator.name != null || locator.label != null || locator.text != null);
 
   const interactiveSel =
-    'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="textbox"],[role="combobox"],[role="listbox"],[role="searchbox"],[role="switch"],[onclick],[tabindex]';
+    'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="textbox"],[role="combobox"],[role="listbox"],[role="searchbox"],[role="switch"],[onclick],[tabindex],[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]';
   const inViewEntries = [];
   const offViewEntries = [];
   const scrollContainers = [];
@@ -690,17 +721,21 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     HTML: 1, BODY: 1, SPAN: 1, A: 1, P: 1, B: 1, I: 1, EM: 1, STRONG: 1, SMALL: 1,
     IMG: 1, BR: 1, HR: 1, LABEL: 1, INPUT: 1, BUTTON: 1, CODE: 1, H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
     TD: 1, TH: 1, TR: 1, THEAD: 1, TBODY: 1, TFOOT: 1, CAPTION: 1, COLGROUP: 1, COL: 1,
+    LI: 1, DT: 1, DD: 1, OPTION: 1, OPTGROUP: 1, IFRAME: 1, VIDEO: 1, AUDIO: 1, CANVAS: 1, PICTURE: 1, SOURCE: 1, TRACK: 1, OBJECT: 1, EMBED: 1,
     FIGCAPTION: 1, LEGEND: 1, SUMMARY: 1, SVG: 1, PATH: 1, G: 1, USE: 1, CIRCLE: 1, RECT: 1, LINE: 1, POLYGON: 1,
   };
   const MAX_WALK_NODES = 15000;
   const WALK_BUDGET_MS = 220;
+  const MAX_SCROLL_PROBES = 1200;
   const walkStartedAt = Date.now();
   let walkedNodes = 0;
+  let scrollProbes = 0;
 
   function maybeRecordScrollContainer(node, win, root) {
-    if (!node || node.nodeType !== 1 || scrollContainers.length >= 10 || scrollContainerSet.has(node)) return;
+    if (!node || node.nodeType !== 1 || scrollContainers.length >= 10 || scrollProbes >= MAX_SCROLL_PROBES || scrollContainerSet.has(node)) return;
     if (INLINE_SCROLL_SKIP[node.tagName]) return;
-    if (!node.firstElementChild && !node.lastElementChild && !(node.children && node.children.length)) return;
+    if (node.childElementCount === 0) return;
+    scrollProbes++;
     const sh = Number(node.scrollHeight || 0);
     const ch = Number(node.clientHeight || 0);
     const roleAttr = String((node.getAttribute && node.getAttribute('role')) || '').toLowerCase();
@@ -1115,6 +1150,12 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
       if (tp === 'number') return 'spinbutton';
       if (tp !== 'hidden') return 'textbox';
     }
+    if (el.isContentEditable) return 'textbox';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined) {
+      const ceNorm = String(ce).trim().toLowerCase();
+      if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') return 'textbox';
+    }
     return '';
   }
   function collectLabelText(labelEl) {
@@ -1179,8 +1220,10 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
         /* ignore */
       }
     }
-    let anc = typeof el.closest === 'function' ? el.closest('label') : null;
-    if (!anc) {
+    let anc = null;
+    if (typeof el.closest === 'function') {
+      anc = el.closest('label');
+    } else {
       let p = el.parentElement;
       while (p) {
         if (p.tagName === 'LABEL') {
@@ -1257,7 +1300,7 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
     (locator.role != null || locator.name != null || locator.label != null || locator.text != null);
 
   const interactiveSel =
-    'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="textbox"],[role="combobox"],[role="listbox"],[role="searchbox"],[role="switch"],[onclick],[tabindex]';
+    'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="textbox"],[role="combobox"],[role="listbox"],[role="searchbox"],[role="switch"],[onclick],[tabindex],[contenteditable=""],[contenteditable="true"],[contenteditable="plaintext-only"]';
   const hasCheckVisibility = typeof Element !== 'undefined' && typeof Element.prototype.checkVisibility === 'function';
   const entries = [];
   const scrollContainers = [];
@@ -1610,6 +1653,12 @@ export function pageLocateFunc(target, mode, clear, locator) {
       if (tp === 'number') return 'spinbutton';
       if (tp !== 'hidden') return 'textbox';
     }
+    if (el.isContentEditable) return 'textbox';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined) {
+      const ceNorm = String(ce).trim().toLowerCase();
+      if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') return 'textbox';
+    }
     return '';
   }
 
@@ -1670,8 +1719,10 @@ export function pageLocateFunc(target, mode, clear, locator) {
         /* ignore */
       }
     }
-    let anc = typeof el.closest === 'function' ? el.closest('label') : null;
-    if (!anc) {
+    let anc = null;
+    if (typeof el.closest === 'function') {
+      anc = el.closest('label');
+    } else {
       let p = el.parentElement;
       while (p) {
         if (p.tagName === 'LABEL') {
@@ -2224,6 +2275,12 @@ export async function pageWaitFunc(opts) {
       if (tp === 'number') return 'spinbutton';
       if (tp !== 'hidden') return 'textbox';
     }
+    if (el.isContentEditable) return 'textbox';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined) {
+      const ceNorm = String(ce).trim().toLowerCase();
+      if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') return 'textbox';
+    }
     return '';
   }
 
@@ -2564,6 +2621,12 @@ export async function pageWaitInteractiveFunc(target, locator, timeoutMs) {
       if (tp === 'search') return 'searchbox';
       if (tp === 'number') return 'spinbutton';
       if (tp !== 'hidden') return 'textbox';
+    }
+    if (el.isContentEditable) return 'textbox';
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== undefined) {
+      const ceNorm = String(ce).trim().toLowerCase();
+      if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') return 'textbox';
     }
     return '';
   }
@@ -3214,14 +3277,22 @@ export async function handleSnapshotRpc(method, params) {
           includeFrames,
         };
         if (diff) {
+          if (!snapshotCache.has(params.tabId)) {
+            await hydrateSnapshotSession(params.tabId);
+          }
           const prevEntry = snapshotCache.get(params.tabId) || null;
           const diffOut = computeSnapshotDiff(prevEntry, snapMeta);
           setSnapshotCache(params.tabId, diffOut._cacheEntry);
+          persistSnapshotSession(params.tabId);
           const { items: _omitted, ...meta } = snap;
           return {
             ...meta,
             diff: true,
             baseline: diffOut.baseline,
+            ...(diffOut.baseline && diffOut.baselineReason ? { baselineReason: diffOut.baselineReason } : {}),
+            ...(diffOut.baseline && Array.isArray(diffOut.changedParams) && diffOut.changedParams.length
+              ? { changedParams: diffOut.changedParams }
+              : {}),
             unchangedCount: diffOut.unchangedCount,
             stats: diffOut.stats,
             added: diffOut.added,
@@ -3231,6 +3302,7 @@ export async function handleSnapshotRpc(method, params) {
         }
         // 非 diff 快照同样回填基线缓存，保证紧随其后的 diff=true 能直接命中增量比较
         setSnapshotCache(params.tabId, computeSnapshotDiff(null, snapMeta)._cacheEntry);
+        persistSnapshotSession(params.tabId);
       }
       return snap;
     }
@@ -3241,6 +3313,9 @@ export async function handleSnapshotRpc(method, params) {
     case 'dom.resolveRef': {
       const raw = String(params.ref || '').trim();
       const key = /^\d+$/.test(raw) ? `e${raw}` : raw;
+      if (!snapshotRefs.has(params.tabId)) {
+        await hydrateSnapshotSession(params.tabId);
+      }
       const map = snapshotRefs.get(params.tabId);
       const item = map ? map.get(key) : null;
       if (!item) throw new Error(`找不到元素句柄 ${raw}，请先运行 snapshot`);
@@ -3483,6 +3558,19 @@ export async function handleSnapshotRpc(method, params) {
     }
 
     case 'page.fetch': {
+      const rawUrl = String(params.url || '').trim();
+      if (!rawUrl || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+        throw new Error('BAD_REQUEST: page.fetch url 不能为空或包含控制字符');
+      }
+      if (/^https?:\/\//i.test(rawUrl)) {
+        try {
+          new URL(rawUrl);
+        } catch {
+          throw new Error(`BAD_REQUEST: page.fetch URL 格式非法: ${rawUrl}`);
+        }
+      } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) || rawUrl.includes('://')) {
+        throw new Error(`UNSUPPORTED_URL_SCHEME: page.fetch 仅支持 http/https 或相对路径 URL（拒绝: ${rawUrl.slice(0, 80)}）`);
+      }
       const maxChars = parseBoundedInt(params.maxChars, {
         defaultVal: 8000,
         min: 1,
@@ -3494,7 +3582,7 @@ export async function handleSnapshotRpc(method, params) {
       const r = await execLight(
         params.tabId,
         pageFetchFunc,
-        [params.url, params.method || 'GET', params.headers || null, params.body ?? null, maxChars],
+        [rawUrl, params.method || 'GET', params.headers || null, params.body ?? null, maxChars],
         'MAIN',
       );
       if (!r) throw new Error('page.fetch 执行失败（网络请求被拦截或页面拒绝执行）');

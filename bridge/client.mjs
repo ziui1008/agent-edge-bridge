@@ -115,7 +115,7 @@ function parseJsonBuf(buf, status) {
   }
 }
 
-function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null, authToken = '' } = {}) {
+function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeaders = null, authToken = '', idempotent = false } = {}) {
   const reqPath = `${BRIDGE_BASE_PATH}${path}`;
   const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
   const headers = {};
@@ -180,7 +180,9 @@ function requestRaw(method, path, { body, timeoutMs = 30000, headers: extraHeade
         req.destroy(new Error(`请求超时 ${safeTimeoutMs}ms: ${method} ${path}`));
       });
       req.on('error', (err) => {
+        const isIdempotent = method === 'GET' || method === 'HEAD' || idempotent === true;
         if (
+          isIdempotent &&
           attempt === 0 &&
           !gotResponse &&
           req.reusedSocket &&

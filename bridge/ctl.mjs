@@ -728,8 +728,19 @@ const cmds = {
 
     if (h && h.ok) {
       const exts = Array.isArray(h.extensions) ? h.extensions : [];
+      const pendingExts = Array.isArray(h.pendingExtensions) ? h.pendingExtensions : [];
       if (!exts.length) {
-        push('extensions_connected', 'fail', '无在线扩展连接', '在 Edge/Chrome 扩展页确认 Agent Edge Bridge 已启用并刷新');
+        if (pendingExts.length) {
+          const pDesc = pendingExts.map((e) => `${e.browser || 'unknown'}[${e.extId || e.clientId || '?'}]`).join(', ');
+          push(
+            'extensions_connected',
+            'warn',
+            `检测到 ${pendingExts.length} 个待配对扩展处于隔离态: ${pDesc}`,
+            '运行 edge-ctl allow-ext pin-connected 一键放行，或在扩展 Popup 粘贴 edge-ctl token show 令牌',
+          );
+        } else {
+          push('extensions_connected', 'fail', '无在线扩展连接', '在 Edge/Chrome 扩展页确认 Agent Edge Bridge 已启用并刷新');
+        }
       } else {
         const desc = exts.map((e) => `${e.browser || 'unknown'}[${e.clientId || '?'}] v${e.version || '?'}${e.isPrimary ? '(primary)' : '(standby)'}`).join(', ');
         const mismatched = manifestVer ? exts.filter((e) => e.version && e.version !== manifestVer) : [];
@@ -739,6 +750,14 @@ const cmds = {
             'warn',
             `已连接 ${exts.length} 个扩展但版本未对齐磁盘 v${manifestVer}: ${desc}`,
             '在 edge://extensions/ 与 chrome://extensions/ 点击刷新 🔄 激活最新版本',
+          );
+        } else if (pendingExts.length) {
+          const pDesc = pendingExts.map((e) => `${e.browser || 'unknown'}[${e.extId || e.clientId || '?'}]`).join(', ');
+          push(
+            'extensions_connected',
+            'warn',
+            `已授权 ${exts.length} 个扩展 (${desc})；另有 ${pendingExts.length} 个待配对扩展 (${pDesc})`,
+            '若该扩展为你本人浏览器实例，可运行 edge-ctl allow-ext pin-connected 放行',
           );
         } else {
           push('extensions_connected', 'pass', `已连接 ${exts.length} 个扩展: ${desc}`);
@@ -806,7 +825,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.2.2-alpha) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.2.3) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -1378,7 +1397,19 @@ const cmds = {
     if (flags['any-of']) {
       try {
         const parsed = JSON.parse(String(flags['any-of']));
-        if (!Array.isArray(parsed) || !parsed.length) die('--any-of 必须是非空 JSON 数组');
+        if (!Array.isArray(parsed) || !parsed.length) {
+          die('--any-of 必须是非空 JSON 对象数组，例如: [{"selector":"#ok"},{"text":"保存成功"}]');
+        }
+        const validKeys = ['selector', 'shadowPath', 'locator', 'hidden', 'text', 'url'];
+        for (let i = 0; i < parsed.length; i++) {
+          const item = parsed[i];
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            die(`--any-of 第 ${i + 1} 项必须是对象（不能是字符串/基础类型），例如: [{"text":"保存成功"},{"selector":"#ok"}]`);
+          }
+          if (!validKeys.some((k) => item[k] !== undefined && item[k] !== null && item[k] !== '')) {
+            die(`--any-of 第 ${i + 1} 项缺少有效条件字段（支持: ${validKeys.join(' | ')}），例如: [{"text":"保存成功"}]`);
+          }
+        }
         anyOf = parsed;
       } catch (e) {
         die(`--any-of JSON 解析失败: ${e.message}`);
@@ -1680,7 +1711,9 @@ const cmds = {
     await ensureReady({ autoStart: true });
     const src = flags.stdin ? readStdin() : readFileSync(flags.f || flags.file || pos[0], 'utf8');
     const steps = JSON.parse(src);
-    if (!Array.isArray(steps)) die('batch 输入必须是 JSON 数组');
+    if (!Array.isArray(steps)) {
+      die('batch 输入必须是顶层 JSON 数组（每步自带 tab/tabId 与 op 字段，例如: [{"tab":123,"op":"fill","sel":"#email","text":"hi"}]；注意与 MCP edge_act 的 {tab,steps} 对象格式不同）');
+    }
     const results = [];
     for (let i = 0; i < steps.length; i++) {
       const r = await runStep(steps[i]);
@@ -1783,7 +1816,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.2.2-alpha) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.2.3) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
@@ -1821,7 +1854,7 @@ if (!fn) {
 截图 / PDF / 抓包 / Mock / 批量:
   shot <tab> [out] [--mark] [--ref <e1>|--sel|--clip|--full|--png|--jpeg|--scale] [--wake]
   pdf <tab> [out.pdf] [--landscape] [--ranges "1-2"]
-  net <start|stop|list|body|light-start|light-stop|light-list> <tab> [--filter <re>] [--type XHR]
+  net <start|stop|list|light-start|light-stop|light-list> <tab> [--filter <re>] [--type XHR] | net body <tab> <requestId> [--max N]
   mock <add|list|clear> <tab> [<pattern>] [--status 200] [--body "..."] [--json-body "..."] [--block]
   console <start|stop|list> <tab> [--level error]
   batch <steps.json | --stdin>

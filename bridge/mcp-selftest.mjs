@@ -169,7 +169,7 @@ try {
 
   const activeTab = tabs.find((t) => t.active);
   const targetTabObj =
-    (activeTab && /^https?:\/\//i.test(activeTab.url || '') && !activeTab.discarded ? activeTab : null) ||
+    (activeTab && /^https?:\/\//i.test(activeTab.url || '') && !activeTab.discarded && !activeTab.frozen ? activeTab : null) ||
     tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded && !t.frozen) ||
     tabs.find((t) => /^https?:\/\//i.test(t.url || '') && !t.discarded);
   let targetTab = targetTabObj ? targetTabObj.id : 'active';

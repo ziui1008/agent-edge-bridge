@@ -3,10 +3,21 @@
 // 负责在用户目录 ~/.agent-edge-bridge/token 生成/读取/轮换仅当前用户可读的本地密钥，
 // 并提供常量时间比对，供 bridge.mjs / client.mjs / ctl.mjs / mcp-server.mjs 共享。
 
+import { spawnSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+
+const tightenedWinPaths = new Set();
+const sleepSyncBuf = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(sleepSyncBuf, 0, 0, Math.max(1, Number(ms) || 10));
+  } catch {
+    /* ignore */
+  }
+}
 
 export const STATE_DIR_NAME = '.agent-edge-bridge';
 
@@ -24,8 +35,26 @@ export function getDefaultTokenPath(customHome) {
   return join(getStateDir(customHome), 'token');
 }
 
-function tightenPermissions(dirPath, filePath) {
-  if (process.platform === 'win32') return;
+function tightenPermissions(dirPath, filePath, { force = false } = {}) {
+  if (process.platform === 'win32') {
+    if (!filePath || !existsSync(filePath)) return;
+    const key = resolve(filePath).toLowerCase();
+    if (!force && tightenedWinPaths.has(key)) return;
+    try {
+      const uname = userInfo().username;
+      const domain = String(process.env.USERDOMAIN || '').trim();
+      const userSpec = domain ? `${domain}\\${uname}` : uname;
+      const r = spawnSync(
+        'icacls',
+        [filePath, '/inheritance:r', '/grant:r', '*S-1-5-18:(F)', '*S-1-5-32-544:(F)', `${userSpec}:(F)`],
+        { stdio: 'ignore', windowsHide: true, timeout: 3000 },
+      );
+      if (r.status === 0) tightenedWinPaths.add(key);
+    } catch {
+      /* best-effort on restricted Windows environments */
+    }
+    return;
+  }
   try {
     chmodSync(dirPath, 0o700);
   } catch {
@@ -67,7 +96,7 @@ export function writeTokenFileAtomic(filePath, token) {
       }
     }
   }
-  tightenPermissions(dir, abs);
+  tightenPermissions(dir, abs, { force: true });
   return abs;
 }
 
@@ -97,13 +126,16 @@ export function ensureLocalTokenFile(filePath = getDefaultTokenPath()) {
   try {
     // 原子排他创建，防止并发启动双进程各自写入不同令牌导致 401
     writeFileSync(abs, `${token}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    tightenPermissions(dir, abs);
+    tightenPermissions(dir, abs, { force: true });
     return { token, path: abs, created: true };
   } catch (e) {
     if (e && e.code === 'EEXIST') {
-      const winner = readExisting();
-      if (winner) {
-        return { token: winner, path: abs, created: false };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const winner = readExisting();
+        if (winner) {
+          return { token: winner, path: abs, created: false };
+        }
+        if (attempt < 2) sleepSyncMs(20);
       }
     }
     writeTokenFileAtomic(abs, token);

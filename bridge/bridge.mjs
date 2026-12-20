@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.2）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.3）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -10,7 +10,7 @@
 //   - 1 MB 日志自动轮转（bridge.log -> bridge.log.1）
 
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import {
   appendFileSync,
@@ -56,6 +56,9 @@ const MAX_LOG_BYTES = Number(argOf('--max-log-bytes', process.env.BRIDGE_MAX_LOG
 const NO_PID = hasFlag('--no-pid');
 const ALLOW_TEST_ORIGIN = hasFlag('--allow-test-origin') || process.env.BRIDGE_ALLOW_TEST_ORIGIN === '1';
 const ALLOW_QUERY_TOKEN = hasFlag('--allow-query-token') || process.env.BRIDGE_ALLOW_QUERY_TOKEN === '1';
+const COMPAT_OPEN_DUAL = hasFlag('--compat-open-dual') || process.env.BRIDGE_COMPAT_OPEN_DUAL === '1';
+const AUTH_CHALLENGE_TIMEOUT_MS = 3_000;
+const MAX_PENDING_APPROVAL_CLIENTS = 8;
 const COMPAT_V1_NO_AUTH =
   hasFlag('--compat-v1-no-auth') ||
   hasFlag('--legacy-open') ||
@@ -102,7 +105,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.2-alpha';
+const VERSION = '2.2.3';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -289,9 +292,9 @@ const clients = new Map(); // WsConnection -> { conn, info, clientId, browser, c
 let primary = null;
 const pending = new Map(); // id -> { resolve, reject, timer, conn }
 const connectWaiters = [];
-let nextId = 1;
 let rpcCount = 0;
 let rpcErrorCount = 0;
+let backpressureRejectCount = 0;
 
 const tabLeases = new Map(); // `${clientId}:${tabId}` -> { leaseKey, tabId, agentId, clientId, browser, label, acquiredAt, ttlMs, expiresAt }
 const tabQueues = new Map(); // `${clientId}:${tabId}` -> Promise
@@ -361,8 +364,16 @@ function computeTraceSummary(items) {
   return { count, errors, p50Ms: pick(0.5), p95Ms: pick(0.95), maxMs: durs[durs.length - 1] };
 }
 
+function verifyWsAuthProof(nonce, proof) {
+  if (!AUTH_TOKEN || !nonce || typeof proof !== 'string') return false;
+  const provided = proof.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(provided)) return false;
+  const expected = createHmac('sha256', AUTH_TOKEN).update(String(nonce)).digest('hex');
+  return timingSafeTokenEqual(provided, expected);
+}
+
 function isEntryAlive(entry) {
-  if (!entry || entry.conn.closed) return false;
+  if (!entry || entry.conn.closed || entry.authState !== 'authenticated') return false;
   return Date.now() - entry.lastSeen < STALE_MS;
 }
 
@@ -372,6 +383,41 @@ function getAliveEntries() {
     if (isEntryAlive(entry)) list.push(entry);
   }
   return list;
+}
+
+function getPendingApprovalEntries() {
+  const list = [];
+  const now = Date.now();
+  for (const entry of clients.values()) {
+    if (!entry || entry.conn.closed || entry.authState !== 'pending_approval') continue;
+    if (now - entry.lastSeen < STALE_MS) list.push(entry);
+  }
+  return list;
+}
+
+function enforcePendingApprovalCap() {
+  const pendingEntries = getPendingApprovalEntries();
+  if (pendingEntries.length <= MAX_PENDING_APPROVAL_CLIENTS) return;
+  pendingEntries.sort((a, b) => (a.connectedAt || 0) - (b.connectedAt || 0));
+  while (pendingEntries.length > MAX_PENDING_APPROVAL_CLIENTS) {
+    const oldest = pendingEntries.shift();
+    if (!oldest) break;
+    clearEntryAuthTimer(oldest);
+    clearEntryPingTimer(oldest);
+    clients.delete(oldest.conn);
+    try {
+      oldest.conn.close(4008, 'pending approval pool full');
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function clearEntryAuthTimer(entry) {
+  if (entry && entry.authTimer) {
+    clearTimeout(entry.authTimer);
+    entry.authTimer = null;
+  }
 }
 
 function normalizeBrowser(v) {
@@ -410,14 +456,29 @@ function pickPrimary() {
 }
 
 function buildBridgeSummaryForEntry(entry) {
+  if (!entry || entry.authState !== 'authenticated') {
+    return {
+      version: VERSION,
+      authMode: AUTH_MODE,
+      status: entry?.authState || 'pending_approval',
+      isPrimary: false,
+      browser: entry?.browser || 'unknown',
+      clientId: entry?.clientId || null,
+      extId: entry?.extId || null,
+      pairingHint: '运行 edge-ctl allow-ext pin-connected 一键放行，或在下方粘贴 edge-ctl token show 令牌配对。',
+      ts: Date.now(),
+    };
+  }
   const activePrimary = pickPrimary();
   const alive = getAliveEntries();
   return {
     version: VERSION,
     authMode: AUTH_MODE,
+    status: 'authenticated',
     isPrimary: !!activePrimary && activePrimary === entry,
     browser: entry?.browser || 'unknown',
     clientId: entry?.clientId || null,
+    extId: entry?.extId || null,
     extensionCount: alive.length,
     activeLeases: tabLeases.size,
     rpcCount,
@@ -520,6 +581,7 @@ function clearEntryPingTimer(entry) {
 
 function evictDeadEntry(entry, reason) {
   if (!entry) return;
+  clearEntryAuthTimer(entry);
   clearEntryPingTimer(entry);
   if (!clients.has(entry.conn)) return;
   clients.delete(entry.conn);
@@ -541,8 +603,12 @@ function probeEntry(entry, kind = 'server') {
   if (!entry || !clients.has(entry.conn) || entry.pingTimer) return;
   const now = Date.now();
   const payload = JSON.stringify({ type: 'ping', [kind]: true, t: now });
-  const ok = entry.conn.send(payload);
+  const ok = entry.conn.send(payload, { priority: 'control' });
   if (!ok) {
+    if (entry.conn.lastSendError === 'BACKPRESSURE') {
+      log(`probe deferred (${kind}) due to transient backpressure`, entry.clientId || 'unknown');
+      return;
+    }
     log(`probe write failed (${kind}), evicting`, entry.clientId || 'unknown');
     evictDeadEntry(entry, '扩展连接写入失败已断开');
     return;
@@ -558,6 +624,7 @@ function probeEntry(entry, kind = 'server') {
 }
 
 function pruneCapturedMap(map, now = Date.now()) {
+  if (map.size === 0) return;
   for (const [k, rec] of [...map.entries()]) {
     const expired = !rec || !(now - (rec.capturedAt || 0) < CAPTURED_RECORD_TTL_MS);
     if (expired || (rec.filePath && !existsSync(rec.filePath))) {
@@ -625,7 +692,7 @@ async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, t
       );
       return;
     }
-    const id = nextId++;
+    const id = randomBytes(12).toString('hex');
     target.pendingCount = connPending + 1;
     target.pendingIds?.add(id);
     const timer = setTimeout(() => {
@@ -643,7 +710,12 @@ async function rpc(method, params = {}, timeoutMs = 30_000, waitConnectMs = 0, t
       target.pendingIds?.delete(id);
       if (target.pendingCount > 0) target.pendingCount--;
       rpcErrorCount++;
-      reject(new Error('发送失败：扩展连接已断开'));
+      if (target.conn.lastSendError === 'BACKPRESSURE') {
+        backpressureRejectCount++;
+        reject(new HttpError(503, '发送失败：扩展连接写缓冲背压过载，请稍后重试', 'RPC_QUEUE_FULL'));
+      } else {
+        reject(new Error('发送失败：扩展连接已断开'));
+      }
     }
   });
 }
@@ -665,6 +737,110 @@ const watchdog = setInterval(() => {
 }, 15_000);
 if (typeof watchdog.unref === 'function') watchdog.unref();
 
+function integrateAuthenticatedHello(entry, conn, claimedClientId) {
+  if (claimedClientId) {
+    const conflicting = [...clients.entries()].filter(
+      ([oldConn, oldEntry]) => oldConn !== conn && oldEntry.authState === 'authenticated' && oldEntry.clientId === claimedClientId,
+    );
+    for (const [, oldEntry] of conflicting) {
+      const sameOrigin = !!entry.origin && entry.origin === oldEntry.origin;
+      const allowReplace = sameOrigin || entry.wsAuthed || (ALLOW_TEST_ORIGIN && !entry.origin && !oldEntry.origin);
+      if (!allowReplace) {
+        log(
+          `SECURITY: rejected clientId hijacking attempt for [${claimedClientId}] from origin=${entry.origin || '(none)'} (held by origin=${oldEntry.origin || '(none)'})`,
+        );
+        clearEntryAuthTimer(entry);
+        clearEntryPingTimer(entry);
+        clients.delete(conn);
+        if (primary && primary.conn === conn) primary = pickPrimary();
+        try {
+          if (typeof conn.terminate === 'function') conn.terminate();
+          else conn.close();
+        } catch {}
+        return false;
+      }
+    }
+    for (const [oldConn, oldEntry] of conflicting) {
+      const wasPrimary = primary && primary.conn === oldConn;
+      clearEntryAuthTimer(oldEntry);
+      clearEntryPingTimer(oldEntry);
+      clients.delete(oldConn);
+      if (wasPrimary) primary = entry;
+      failPendingForConn(oldConn, '扩展已重连替换旧连接', oldEntry);
+      try {
+        if (typeof oldConn.terminate === 'function') oldConn.terminate();
+        else oldConn.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const curPrimary = pickPrimary();
+  const trustRank = (e) => (!e || e.authState !== 'authenticated' ? -1 : e.wsAuthed ? 2 : e.extId && ALLOWED_EXT_IDS.has(e.extId) ? 1 : 0);
+  const entryRank = trustRank(entry);
+  const primaryRank = trustRank(curPrimary);
+  // 安全防劫持：严格按信任等级偏序（wsAuthed=2 > allowlist=1 > compat-open=0），低信任连接绝不可覆盖高信任 primary
+  const authUpgrade = !!curPrimary && curPrimary !== entry && entryRank > primaryRank;
+  const canPromoteOverPrimary = entryRank >= primaryRank;
+  if (!curPrimary) {
+    primary = entry;
+  } else if (
+    authUpgrade &&
+    (!PREFER_BROWSER || PREFER_BROWSER === 'none' || entry.browser === PREFER_BROWSER || curPrimary.browser !== PREFER_BROWSER)
+  ) {
+    const prevId = curPrimary.clientId || 'unknown';
+    const prevBrowser = curPrimary.browser || 'unknown';
+    primary = entry;
+    curPrimary.standbyLogged = true;
+    log(
+      `promoted authenticated extension [${entry.browser}] [${entry.clientId || 'unknown'}] over lower-trust [${prevBrowser}] [${prevId}]`,
+    );
+  } else if (
+    canPromoteOverPrimary &&
+    PREFER_BROWSER &&
+    PREFER_BROWSER !== 'none' &&
+    entry.browser === PREFER_BROWSER &&
+    curPrimary &&
+    curPrimary !== entry &&
+    curPrimary.browser !== PREFER_BROWSER
+  ) {
+    const prevId = curPrimary.clientId || 'unknown';
+    const prevBrowser = curPrimary.browser || 'unknown';
+    primary = entry;
+    curPrimary.standbyLogged = true;
+    log(
+      `promoted preferred browser [${entry.browser}] [${entry.clientId || 'unknown'}] to primary; [${prevBrowser}] [${prevId}] is now standby`,
+    );
+  }
+
+  const activePrimary = pickPrimary();
+  if (activePrimary && activePrimary !== entry && !entry.standbyLogged) {
+    entry.standbyLogged = true;
+    log(
+      `INFO: standby extension connected [${entry.browser}] [${entry.clientId || 'unknown'}]; primary remains [${activePrimary.browser}] [${activePrimary.clientId || 'unknown'}]`,
+    );
+  }
+  return true;
+}
+
+function promoteAllowlistedPendingExtensions() {
+  if (ALLOWED_EXT_IDS.size === 0) return 0;
+  let promoted = 0;
+  for (const entry of [...clients.values()]) {
+    if (!entry || entry.conn.closed || entry.authState !== 'pending_approval') continue;
+    if (!entry.extId || !ALLOWED_EXT_IDS.has(entry.extId)) continue;
+    entry.authState = 'authenticated';
+    clearEntryAuthTimer(entry);
+    if (!integrateAuthenticatedHello(entry, entry.conn, entry.clientId)) continue;
+    promoted++;
+    log(`SECURITY(PAIRING): hot-promoted extension [${entry.browser}] [${entry.clientId || 'unknown'}] extId=${entry.extId}`);
+    entry.conn.send(JSON.stringify({ type: 'welcome', bridge: buildBridgeSummaryForEntry(entry) }), { priority: 'control' });
+  }
+  if (promoted > 0) resolveConnectWaiters();
+  return promoted;
+}
+
 const ws = createWsServer({
   host: HOST,
   port: WS_PORT,
@@ -684,15 +860,15 @@ const ws = createWsServer({
       } else {
         try {
           const reqUrl = new URL(req.url || '/', `http://${HOST}:${WS_PORT}`);
-          provided = String(reqUrl.searchParams.get('token') || '').trim();
+          if (reqUrl.searchParams.has('token')) {
+            if (!ALLOW_QUERY_TOKEN) return false;
+            provided = String(reqUrl.searchParams.get('token') || '').trim();
+          }
         } catch {
           return false;
         }
       }
-      if (AUTH_MODE === 'strict') {
-        if (!timingSafeTokenEqual(provided, AUTH_TOKEN)) return false;
-        wsAuthed = true;
-      } else if (provided) {
+      if (provided) {
         if (!timingSafeTokenEqual(provided, AUTH_TOKEN)) return false;
         wsAuthed = true;
       }
@@ -705,14 +881,30 @@ const ws = createWsServer({
   },
   onConnection(conn, req) {
     const now = Date.now();
+    const originNorm = req._wsOrigin || String(req.headers.origin || '').trim().toLowerCase();
+    const extId = extractExtensionId(originNorm);
+    const wsAuthed = !!req._wsAuthed;
+    if (extId && TOFU_ALLOW_EXT && ALLOWED_EXT_IDS.size === 0 && (AUTH_MODE !== 'strict' || wsAuthed)) {
+      pinExtensionIdOnFirstUse(extId);
+    }
+    const isAllowlisted = !!(extId && ALLOWED_EXT_IDS.has(extId));
+    const initialAuthenticated =
+      AUTH_MODE === 'none' ||
+      !AUTH_TOKEN ||
+      wsAuthed ||
+      (AUTH_MODE === 'dual' && (isAllowlisted || COMPAT_OPEN_DUAL || (ALLOW_TEST_ORIGIN && !originNorm)));
+
     const entry = {
       conn,
       info: { connectedAt: now },
       clientId: null,
       browser: 'unknown',
-      origin: req._wsOrigin || String(req.headers.origin || '').trim().toLowerCase(),
-      extId: extractExtensionId(req._wsOrigin || String(req.headers.origin || '')),
-      wsAuthed: !!req._wsAuthed,
+      origin: originNorm,
+      extId,
+      wsAuthed,
+      authState: initialAuthenticated ? 'authenticated' : 'pre_auth',
+      authNonce: randomBytes(16).toString('hex'),
+      authTimer: null,
       expectedClientIdHeader: req._wsClientIdHeader || '',
       connectedAt: now,
       lastSeen: now,
@@ -721,20 +913,35 @@ const ws = createWsServer({
       pendingCount: 0,
       pendingIds: new Set(),
     };
-    if (entry.extId && TOFU_ALLOW_EXT && ALLOWED_EXT_IDS.size === 0) {
-      pinExtensionIdOnFirstUse(entry.extId);
-    }
     clients.set(conn, entry);
-    log('extension connected from', req.socket.remoteAddress, req.headers.origin || '(no-origin)');
+    log('extension connected from', req.socket.remoteAddress, req.headers.origin || '(no-origin)', `state=${entry.authState}`);
 
-    const curPrimary = pickPrimary();
-    if (!curPrimary || curPrimary === entry) {
-      primary = entry;
+    // 下发首帧随机挑战，支持浏览器扩展以 HMAC-SHA256(token, nonce) 完成零 URL 泄露鉴权
+    conn.send(JSON.stringify({ type: 'auth.challenge', nonce: entry.authNonce, protocol: 2, authMode: AUTH_MODE }), { priority: 'control' });
+
+    if (entry.authState === 'pre_auth') {
+      entry.authTimer = setTimeout(() => {
+        entry.authTimer = null;
+        if (!clients.has(conn) || entry.authState !== 'pre_auth') return;
+        log(`SECURITY: closing unauthenticated pre_auth WS after ${AUTH_CHALLENGE_TIMEOUT_MS}ms (${entry.origin || 'no-origin'})`);
+        clients.delete(conn);
+        try {
+          conn.close(4001, 'authentication timeout');
+        } catch {
+          /* ignore */
+        }
+      }, AUTH_CHALLENGE_TIMEOUT_MS);
+      entry.authTimer.unref?.();
     } else {
-      // 不粗暴踢掉健康的主连接；轻探主连接并挂 5s 超时，若主连接实际半开已死则秒级切备
-      probeEntry(curPrimary, 'probe');
+      const curPrimary = pickPrimary();
+      if (!curPrimary || curPrimary === entry) {
+        primary = entry;
+      } else {
+        // 不粗暴踢掉健康的主连接；轻探主连接并挂 5s 超时，若主连接实际半开已死则秒级切备
+        probeEntry(curPrimary, 'probe');
+      }
+      resolveConnectWaiters();
     }
-    resolveConnectWaiters();
 
     conn.onMessage((text) => {
       entry.lastSeen = Date.now();
@@ -747,6 +954,7 @@ const ws = createWsServer({
       }
 
       if (msg.type === 'hello') {
+        clearEntryAuthTimer(entry);
         const claimedClientId = msg.clientId ? String(msg.clientId).trim() : null;
         if (entry.expectedClientIdHeader && entry.expectedClientIdHeader !== claimedClientId) {
           log(`SECURITY: rejected hello with mismatched x-bridge-client-id (${entry.expectedClientIdHeader} vs ${claimedClientId || '(missing)'})`);
@@ -755,43 +963,53 @@ const ws = createWsServer({
           if (primary && primary.conn === conn) primary = pickPrimary();
           try {
             if (typeof conn.terminate === 'function') conn.terminate();
-            else conn.close();
+            else conn.close(4003, 'mismatched clientId header');
           } catch {}
           return;
         }
 
-        // 同一 clientId 重连校验：仅允许同扩展 Origin（SW 重启）或已通过 WS token 鉴权的连接替换旧连接，杜绝跨 Origin 冒用顶替
-        if (claimedClientId) {
-          const conflicting = [...clients.entries()].filter(([oldConn, oldEntry]) => oldConn !== conn && oldEntry.clientId === claimedClientId);
-          for (const [, oldEntry] of conflicting) {
-            const sameOrigin = !!entry.origin && entry.origin === oldEntry.origin;
-            const allowReplace = sameOrigin || entry.wsAuthed || (ALLOW_TEST_ORIGIN && !entry.origin && !oldEntry.origin);
-            if (!allowReplace) {
-              log(
-                `SECURITY: rejected clientId hijacking attempt for [${claimedClientId}] from origin=${entry.origin || '(none)'} (held by origin=${oldEntry.origin || '(none)'})`,
-              );
-              clearEntryPingTimer(entry);
-              clients.delete(conn);
-              if (primary && primary.conn === conn) primary = pickPrimary();
-              try {
-                if (typeof conn.terminate === 'function') conn.terminate();
-                else conn.close();
-              } catch {}
-              return;
-            }
-          }
-          for (const [oldConn, oldEntry] of conflicting) {
-            const wasPrimary = primary && primary.conn === oldConn;
-            clearEntryPingTimer(oldEntry);
-            clients.delete(oldConn);
-            if (wasPrimary) primary = entry;
-            failPendingForConn(oldConn, '扩展已重连替换旧连接', oldEntry);
+        if (AUTH_MODE !== 'none' && AUTH_TOKEN && typeof msg.authProof === 'string' && msg.authProof.trim()) {
+          if (!verifyWsAuthProof(entry.authNonce, msg.authProof)) {
+            log(`SECURITY: rejected hello with invalid HMAC authProof from ${entry.origin || '(none)'}`);
+            clearEntryPingTimer(entry);
+            clients.delete(conn);
+            if (primary && primary.conn === conn) primary = pickPrimary();
             try {
-              if (typeof oldConn.terminate === 'function') oldConn.terminate();
-              else oldConn.close();
-            } catch {
-              /* ignore */
-            }
+              conn.close(4001, 'invalid auth proof');
+            } catch {}
+            return;
+          }
+          entry.wsAuthed = true;
+          entry.authState = 'authenticated';
+          if (entry.extId && TOFU_ALLOW_EXT && ALLOWED_EXT_IDS.size === 0) {
+            pinExtensionIdOnFirstUse(entry.extId);
+          }
+        }
+
+        if (entry.authState !== 'authenticated') {
+          if (AUTH_MODE === 'strict') {
+            log(`SECURITY: rejected unauthenticated hello in strict mode from ${entry.origin || '(none)'}`);
+            clearEntryPingTimer(entry);
+            clients.delete(conn);
+            try {
+              conn.close(4001, 'authentication required');
+            } catch {}
+            return;
+          }
+          const allowlistedNow = !!(entry.extId && ALLOWED_EXT_IDS.has(entry.extId));
+          if (allowlistedNow || COMPAT_OPEN_DUAL) {
+            entry.authState = 'authenticated';
+          } else {
+            entry.authState = 'pending_approval';
+            entry.info = { ...entry.info, ...msg, connectedAt: entry.connectedAt };
+            entry.clientId = claimedClientId;
+            entry.browser = detectBrowserFromUa(msg.ua);
+            enforcePendingApprovalCap();
+            log(
+              `SECURITY(PAIRING): extension [${entry.browser}] [${claimedClientId || 'unknown'}] extId=${entry.extId || 'none'} parked in pending_approval`,
+            );
+            conn.send(JSON.stringify({ type: 'welcome', bridge: buildBridgeSummaryForEntry(entry) }), { priority: 'control' });
+            return;
           }
         }
 
@@ -799,64 +1017,27 @@ const ws = createWsServer({
         entry.clientId = claimedClientId;
         entry.browser = detectBrowserFromUa(msg.ua);
 
-        const curPrimary = pickPrimary();
-        const trustRank = (e) => (!e ? 0 : e.wsAuthed ? 2 : e.extId && ALLOWED_EXT_IDS.has(e.extId) ? 1 : 0);
-        const entryRank = trustRank(entry);
-        const primaryRank = trustRank(curPrimary);
-        // 安全防劫持：严格按信任等级偏序（wsAuthed=2 > allowlist=1 > unauthed=0），低信任连接绝不可覆盖高信任 primary
-        const authUpgrade = !!curPrimary && curPrimary !== entry && entryRank > primaryRank;
-        const canPromoteOverPrimary = entryRank >= primaryRank;
-        if (
-          authUpgrade &&
-          (!PREFER_BROWSER || PREFER_BROWSER === 'none' || entry.browser === PREFER_BROWSER || curPrimary.browser !== PREFER_BROWSER)
-        ) {
-          const prevId = curPrimary.clientId || 'unknown';
-          const prevBrowser = curPrimary.browser || 'unknown';
-          primary = entry;
-          curPrimary.standbyLogged = true;
-          log(
-            `promoted authenticated extension [${entry.browser}] [${entry.clientId || 'unknown'}] over unauthenticated [${prevBrowser}] [${prevId}]`,
-          );
-        } else if (
-          canPromoteOverPrimary &&
-          PREFER_BROWSER &&
-          PREFER_BROWSER !== 'none' &&
-          entry.browser === PREFER_BROWSER &&
-          curPrimary &&
-          curPrimary !== entry &&
-          curPrimary.browser !== PREFER_BROWSER
-        ) {
-          const prevId = curPrimary.clientId || 'unknown';
-          const prevBrowser = curPrimary.browser || 'unknown';
-          primary = entry;
-          curPrimary.standbyLogged = true;
-          log(
-            `promoted preferred browser [${entry.browser}] [${entry.clientId || 'unknown'}] to primary; [${prevBrowser}] [${prevId}] is now standby`,
-          );
-        }
+        if (!integrateAuthenticatedHello(entry, conn, claimedClientId)) return;
 
-        const activePrimary = pickPrimary();
-        if (activePrimary && activePrimary !== entry && !entry.standbyLogged) {
-          entry.standbyLogged = true;
-          log(
-            `INFO: standby extension connected [${entry.browser}] [${entry.clientId || 'unknown'}]; primary remains [${activePrimary.browser}] [${activePrimary.clientId || 'unknown'}]`,
-          );
-        }
         log('hello: ext', msg.version, `[${entry.browser}]`, msg.clientId ? `[${msg.clientId}]` : '', '|', String(msg.ua || '').slice(0, 50));
-        conn.send(JSON.stringify({ type: 'welcome', bridge: buildBridgeSummaryForEntry(entry) }));
+        conn.send(JSON.stringify({ type: 'welcome', bridge: buildBridgeSummaryForEntry(entry) }), { priority: 'control' });
         resolveConnectWaiters();
         return;
       }
 
       if (msg.type === 'ping') {
-        conn.send(JSON.stringify({ type: 'pong', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }));
+        conn.send(JSON.stringify({ type: 'pong', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }), { priority: 'control' });
         return;
       }
       if (msg.type === 'status.sync') {
-        conn.send(JSON.stringify({ type: 'status', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }));
+        conn.send(JSON.stringify({ type: 'status', t: Date.now(), bridge: buildBridgeSummaryForEntry(entry) }), { priority: 'control' });
         return;
       }
       if (msg.type === 'pong') return;
+
+      // 严禁未鉴权 / 隔离配对态连接触发租约清理或兑现任何 RPC
+      if (entry.authState !== 'authenticated') return;
+
       if (msg.type === 'tab.removed') {
         const tid = Number(msg.tabId);
         if (Number.isFinite(tid) && tid > 0) {
@@ -876,6 +1057,12 @@ const ws = createWsServer({
 
       const p = msg.id != null && pending.get(msg.id);
       if (!p) return;
+      if (p.conn !== conn) {
+        log(
+          `SECURITY: rejected cross-connection RPC response for id=${msg.id} from [${entry.clientId || 'unknown'}] (expected [${p.entry?.clientId || 'unknown'}])`,
+        );
+        return;
+      }
       clearTimeout(p.timer);
       pending.delete(msg.id);
       if (p.entry) {
@@ -894,8 +1081,8 @@ const ws = createWsServer({
 
     if (typeof conn.onOversized === 'function') {
       conn.onOversized(({ length, headText }) => {
-        const m = typeof headText === 'string' ? headText.match(/"id"\s*:\s*(\d+)/) : null;
-        const rpcId = m ? Number(m[1]) : null;
+        const m = typeof headText === 'string' ? headText.match(/"id"\s*:\s*(?:"([^"]+)"|(\d+))/) : null;
+        const rpcId = m ? (m[1] != null ? m[1] : Number(m[2])) : null;
         log(`ws oversized payload skipped (${length} B, rpcId=${rpcId ?? 'unknown'})`, entry.clientId || 'unknown');
         if (rpcId != null && pending.has(rpcId)) {
           const p = pending.get(rpcId);
@@ -920,6 +1107,7 @@ const ws = createWsServer({
     }
 
     conn.onClose(() => {
+      clearEntryAuthTimer(entry);
       clearEntryPingTimer(entry);
       const existed = clients.delete(conn);
       if (existed) {
@@ -1084,6 +1272,14 @@ const ERROR_METADATA_BY_CODE = {
     retryable: false,
     hint: 'Check required RPC parameters and types.',
   },
+  TAB_NOT_FOUND: {
+    retryable: false,
+    hint: 'The specified tabId does not exist or was closed. Run tabs list to get a valid tabId.',
+  },
+  UNSUPPORTED_PAGE: {
+    retryable: false,
+    hint: 'Navigate the tab to a regular http:// or https:// page before running DOM or page.fetch operations.',
+  },
 };
 
 function v2Err(res, status, requestId, errOrMsg, codeOverride = '') {
@@ -1159,6 +1355,12 @@ function inferRpcErrorStatusAndCode(err) {
       code = 'RPC_TIMEOUT';
     } else if (/找不到元素|找不到文件输入框|找不到可点击元素|找不到 drag 元素|找不到元素句柄/i.test(msg)) {
       code = 'ELEMENT_NOT_FOUND';
+    } else if (/No tab with id:/i.test(msg)) {
+      status = 404;
+      code = 'TAB_NOT_FOUND';
+    } else if (/Cannot access contents of url|cannot be scripted|extensions gallery cannot be scripted|Cannot access a chrome:\/\/ URL/i.test(msg)) {
+      status = 400;
+      code = 'UNSUPPORTED_PAGE';
     }
   } else if (!code) {
     code = mapV2ErrorCode(status, err);
@@ -1338,11 +1540,25 @@ async function tryRemuxCapturedAudio(res) {
     outPath = resolve(dir, `${stem}-remux-${n}.${fmt}`);
     n++;
   }
-  const args =
+  const srcExt = dotIdx > 0 ? basename(srcPath).slice(dotIdx + 1).toLowerCase() : '';
+  const needsAacTranscode = fmt !== 'mp3' && /^(wav|pcm|flac|ogg|oga|opus|webm|aif|aiff)$/i.test(srcExt);
+  const faststartArgs = fmt === 'mp4' ? ['-movflags', '+faststart'] : [];
+  const primaryArgs =
     fmt === 'mp3'
       ? ['-y', '-i', srcPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', outPath]
-      : ['-y', '-i', srcPath, '-c', 'copy', ...(fmt === 'mp4' ? ['-movflags', '+faststart'] : []), outPath];
-  const run = await runChildAsync('ffmpeg', args, 60_000);
+      : needsAacTranscode
+        ? ['-y', '-i', srcPath, '-vn', '-c:a', 'aac', '-b:a', '192k', ...faststartArgs, outPath]
+        : ['-y', '-i', srcPath, '-c', 'copy', ...faststartArgs, outPath];
+  let run = await runChildAsync('ffmpeg', primaryArgs, 60_000);
+  if ((!run.ok || !existsSync(outPath)) && fmt !== 'mp3' && !needsAacTranscode && !run.timedOut) {
+    try {
+      if (existsSync(outPath) && normalizePathForCompare(outPath) !== normSrc) unlinkSync(outPath);
+    } catch {
+      /* ignore partial cleanup error */
+    }
+    const fallbackArgs = ['-y', '-i', srcPath, '-vn', '-c:a', 'aac', '-b:a', '192k', ...faststartArgs, outPath];
+    run = await runChildAsync('ffmpeg', fallbackArgs, 60_000);
+  }
   if (!run.ok || !existsSync(outPath)) {
     try {
       if (existsSync(outPath) && normalizePathForCompare(outPath) !== normSrc) unlinkSync(outPath);
@@ -1350,7 +1566,7 @@ async function tryRemuxCapturedAudio(res) {
       /* ignore partial cleanup error */
     }
     res.remuxed = false;
-    res.remuxNote = run.timedOut ? 'ffmpeg 转封超时，已保留原生拼装流文件' : 'ffmpeg 转封失败，已保留原生拼装流文件';
+    res.remuxNote = run.timedOut ? 'ffmpeg 转封超时，已保留原生音频文件' : 'ffmpeg 转封失败，已保留原生音频文件';
     return;
   }
   try {
@@ -1608,9 +1824,6 @@ function findLeaseEntry(tabId, clientId = '') {
   if (fromPrimary) return fromPrimary;
   const fromDefault = tabLeases.get(makeLeaseKey('default', id));
   if (fromDefault) return fromDefault;
-  for (const lease of tabLeases.values()) {
-    if (lease.tabId === id) return lease;
-  }
   return null;
 }
 
@@ -2580,6 +2793,7 @@ function parseClipParam(raw) {
 function buildHealthPayload() {
   const activePrimary = pickPrimary();
   const alive = getAliveEntries();
+  const pendingApproval = getPendingApprovalEntries();
   const now = Date.now();
   return {
     ok: true,
@@ -2594,6 +2808,7 @@ function buildHealthPayload() {
     httpPort: HTTP_PORT,
     extensionConnected: !!activePrimary,
     extensionCount: alive.length,
+    pendingExtensionCount: pendingApproval.length,
     multiProfileDetected: alive.length > 1,
     preferredBrowser: PREFER_BROWSER,
     tofuAllowExt: TOFU_ALLOW_EXT,
@@ -2604,11 +2819,20 @@ function buildHealthPayload() {
       clientId: e.clientId || null,
       extId: e.extId || null,
       wsAuthed: !!e.wsAuthed,
+      authState: e.authState,
       browser: e.browser || 'unknown',
       version: e.info?.version || null,
       isPrimary: !!activePrimary && e === activePrimary,
       lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
       ua: e.info?.ua || null,
+    })),
+    pendingExtensions: pendingApproval.map((e) => ({
+      clientId: e.clientId || null,
+      extId: e.extId || null,
+      browser: e.browser || 'unknown',
+      version: e.info?.version || null,
+      connectedAt: e.connectedAt,
+      lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
     })),
     lastSeenAgoSec: activePrimary ? Math.round((now - activePrimary.lastSeen) / 1000) : null,
     node: process.version,
@@ -2619,6 +2843,7 @@ function buildHealthPayload() {
     pendingRpcs: pending.size,
     rpcCount,
     rpcErrors: rpcErrorCount,
+    backpressureRejects: backpressureRejectCount,
     activeLeases: tabLeases.size,
     queuedTabs: tabQueues.size,
     memoryRssMB: Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10,
@@ -2715,7 +2940,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if (req.method === 'GET' && routePath === '/trace') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       const payload = buildTracePayload(url);
       return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
@@ -2723,7 +2950,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if ((req.method === 'GET' || req.method === 'POST') && routePath === '/allow-ext') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       if (req.method === 'GET') {
         const payload = {
@@ -2732,6 +2961,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
           tofu: TOFU_ALLOW_EXT,
           allowedIds: [...ALLOWED_EXT_IDS],
           connectedExtIds: getAliveEntries().map((e) => e.extId).filter(Boolean),
+          pendingExtIds: getPendingApprovalEntries().map((e) => e.extId).filter(Boolean),
         };
         return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
       }
@@ -2759,7 +2989,7 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       }
       const addIds = Array.isArray(body.add) ? [...body.add] : [];
       if (body.pinConnected) {
-        for (const e of getAliveEntries()) {
+        for (const e of [...getAliveEntries(), ...getPendingApprovalEntries()]) {
           if (e.extId) addIds.push(e.extId);
         }
       }
@@ -2786,12 +3016,14 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
       for (const id of saved.allowedIds) ALLOWED_EXT_IDS.add(id);
       TOFU_ALLOW_EXT = !!saved.tofu;
       const evicted = evictDisallowedExtensions();
+      const promoted = promoteAllowlistedPendingExtensions();
       const payload = {
         ok: true,
         path: saved.path,
         tofu: TOFU_ALLOW_EXT,
         allowedIds: [...ALLOWED_EXT_IDS],
         evicted,
+        promoted,
         updatedAt: saved.updatedAt,
       };
       return isV2 ? v2Ok(res, requestId, payload, {}, true) : json(res, 200, payload, true, v1Headers);
@@ -2799,7 +3031,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if (req.method === 'GET' && routePath === '/tabs') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       const waitConnectMs = Number(url.searchParams.get('waitConnectMs') || 0);
       const clientId = url.searchParams.get('clientId') || String(req.headers['x-bridge-client-id'] || '').trim();
@@ -2815,7 +3049,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if (req.method === 'GET' && routePath === '/shot') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       const tabIdParam = url.searchParams.get('tabId');
       let tabId = tabIdParam === 'active' || tabIdParam === '--active' ? 'active' : Number(tabIdParam);
@@ -2929,7 +3165,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if (req.method === 'POST' && routePath === '/rpc') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (!ct.startsWith('application/json')) {
@@ -3030,7 +3268,9 @@ const server = createServer({ keepAlive: true, keepAliveInitialDelay: 10_000, no
 
     if (req.method === 'POST' && routePath === '/shutdown') {
       if (!checkTokenFromReq(req, url, apiVer)) {
-        return isV2 ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED') : json(res, 401, { ok: false, error: 'unauthorized' });
+        return isV2
+          ? v2Err(res, 401, requestId, 'unauthorized', 'UNAUTHORIZED')
+          : json(res, 401, { ok: false, error: 'unauthorized', code: 'UNAUTHORIZED', retryable: false, hint: ERROR_METADATA_BY_CODE.UNAUTHORIZED.hint }, false, v1Headers);
       }
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (!ct.startsWith('application/json') && req.headers['x-edge-bridge-shutdown'] !== '1') {

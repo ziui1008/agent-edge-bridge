@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.2-alpha — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture, multi-agent concurrent tab leases, TOFU extension allowlist, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.3 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes, contenteditable), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture & ffmpeg remux, multi-agent concurrent tab leases, Challenge-Response WS auth & isolated pairing quarantine, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.2-alpha）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.3）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。
@@ -80,4 +80,4 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
 2. **PowerShell 5.1 引号陷阱**：复杂 JS / JSON 优先走 MCP `edge_eval` / `edge_rpc`；走 CLI 时用 `-f <file>`、`--stdin` 或 `key=val`。
 3. **异常先自诊、别盲试**：遇超时、断连、401 或行为异常，先调 `edge_tabs(action="health")` + `edge_tabs(action="trace", onlyErrors=true)`，或在终端跑 `edge-ctl doctor`。
 4. **扩展热更新与受限页面**：修改扩展源码后必须提醒用户在 `edge://extensions/` 与 `chrome://extensions/` 点击 **Agent Edge Bridge** 刷新 🔄；`chrome.debugger` 无法操作 `edge://` / `chrome://` 内置页。
-5. **令牌与守护**：首次启动自动生成 `~/.agent-edge-bridge/token`（`dual` 模式默认对全部 `/v1` 与 `/v2/*` HTTP 控制端点强制 Bearer 鉴权，并允许本机扩展 WS 零配置连接；`--strict-auth` 进一步对 WS 强制令牌校验；老无令牌 HTTP 客户端可显式传 `--compat-v1-no-auth`；`edge-ctl token show` 查看配对码）；三端守护统一用 `edge-ctl service install|status|uninstall|render`。
+5. **令牌、配对安全模型与守护**：首次启动自动生成仅当前用户可读的 `~/.agent-edge-bridge/token`（**安全威胁声明**：持有本机令牌等价于拥有浏览器完整控制权，涵盖 `eval`/`cdp`/`cookies`/`file.upload`/`page.fetch`，切勿泄露或提交到仓库）。默认 `dual` 模式下：全部 `/v1` 与 `/v2/*` 控制端点强制 Bearer 鉴权（`GET /health` v1 无令牌时返回脱敏探活降级体 `{ authRequired: true }`）；浏览器扩展通过 **WS 首帧 `auth.challenge` + `HMAC-SHA256`** 鉴权（URL 不带 `?token=`）；未鉴权且不在 `allowed-extensions.json` 白名单中的扩展会自动进入**隔离配对态（`pending_approval`）**，禁止收发 RPC、禁止抢占 `primary`、不暴露 `rpcCount`，在终端执行一次 `edge-ctl allow-ext pin-connected` 或在扩展 Popup 粘贴令牌即可原地热放行；`--strict-auth` 进一步要求所有 WS 连接必须通过 Token 校验；三端守护统一用 `edge-ctl service install|status|uninstall|render`。

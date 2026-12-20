@@ -67,8 +67,10 @@ async function refresh() {
     }
 
     const on = st.connected === true;
-    $('state').textContent = on ? '已连接' : '未连接';
-    $('state').className = 'v ' + (on ? 'ok' : 'bad');
+    const wsSummary = st.bridgeSummary && typeof st.bridgeSummary === 'object' ? st.bridgeSummary : null;
+    const isPendingApproval = on && (st.authState === 'pending_approval' || wsSummary?.status === 'pending_approval');
+    $('state').textContent = !on ? '未连接' : isPendingApproval ? '已连接（待配对授权）' : '已连接';
+    $('state').className = 'v ' + (!on ? 'bad' : isPendingApproval ? '' : 'ok');
     $('ws').textContent = st.wsUrl || '—';
     if (!wsInputInitialized && st.wsUrl) {
       $('wsInput').value = st.wsUrl;
@@ -78,7 +80,6 @@ async function refresh() {
     const storedToken = await readStoredBridgeToken();
     const health = await fetchBridgeHealth(st.wsUrl, storedToken);
     const hasFullHealth = !!(health && health.ok && !health.authRequired && Array.isArray(health.extensions));
-    const wsSummary = st.bridgeSummary && typeof st.bridgeSummary === 'object' ? st.bridgeSummary : null;
     const selfExt = hasFullHealth
       ? health.extensions.find((e) => e && e.clientId === st.clientId)
       : null;
@@ -86,38 +87,65 @@ async function refresh() {
     const browserTag = (selfExt && selfExt.browser) || (wsSummary && wsSummary.browser && wsSummary.browser !== 'unknown' ? wsSummary.browser : '');
     $('ver').textContent = `${st.version || '—'}${browserTag ? ` · ${browserTag}` : ''}${st.clientId ? ` (${st.clientId})` : ''}`;
 
-    if (!on) {
-      $('roleBadge').textContent = '离线';
-      $('roleBadge').className = 'badge offline';
-      if (health && health.ok && health.authMode === 'strict') {
-        $('bridgeInfo').textContent = `v${health.version || '?'} · strict 鉴权（请配对令牌）`;
-      } else if (health && health.ok) {
-        $('bridgeInfo').textContent = `v${health.version || '?'} 在线（WS 未连上）`;
-      } else {
-        $('bridgeInfo').textContent = '未连接';
+    const pairingBox = $('pairingBox');
+    if (isPendingApproval) {
+      const extId = st.extId || wsSummary?.extId || '';
+      $('roleBadge').textContent = '待配对';
+      $('roleBadge').className = 'badge pending';
+      const authTag = wsSummary?.authMode ? ` · ${wsSummary.authMode}` : '';
+      $('bridgeInfo').textContent = `v${wsSummary?.version || health?.version || '?'}${authTag} · 隔离配对态`;
+      $('leases').textContent = '未授权（已隔离）';
+      if (pairingBox) {
+        pairingBox.hidden = false;
+        pairingBox.textContent = '';
+        const line1 = document.createElement('div');
+        line1.textContent = `首次连接需授权${extId ? `（扩展 ID: ${extId}）` : ''}：`;
+        const line2 = document.createElement('div');
+        line2.textContent = '1) 终端运行：';
+        const cmd = document.createElement('code');
+        cmd.textContent = 'edge-ctl allow-ext pin-connected';
+        line2.appendChild(cmd);
+        const line3 = document.createElement('div');
+        line3.textContent = '2) 或展开下方粘贴 edge-ctl token show 令牌配对';
+        pairingBox.appendChild(line1);
+        pairingBox.appendChild(line2);
+        pairingBox.appendChild(line3);
       }
-      $('leases').textContent = '—';
-    } else if (hasFullHealth || wsSummary) {
-      const src = hasFullHealth ? health : wsSummary;
-      const isPrimary = hasFullHealth
-        ? (selfExt ? !!selfExt.isPrimary : health.extension?.clientId === st.clientId)
-        : !!wsSummary.isPrimary;
-      $('roleBadge').textContent = isPrimary ? 'Primary' : 'Standby';
-      $('roleBadge').className = 'badge ' + (isPrimary ? 'primary' : 'standby');
-      const authTag = src.authMode ? ` · ${src.authMode}` : '';
-      $('bridgeInfo').textContent = `v${src.version || '?'}${authTag} · ${src.memoryRssMB ?? '?'} MB · RPC ${src.rpcCount ?? 0}`;
-      $('leases').textContent = `${src.activeLeases ?? 0} 租约 / ${src.extensionCount ?? 1} 端`;
-    } else if (health && health.ok) {
-      $('roleBadge').textContent = '已连接';
-      $('roleBadge').className = 'badge primary';
-      const authTag = health.authMode ? ` · ${health.authMode}` : '';
-      $('bridgeInfo').textContent = `v${health.version || '?'}${authTag} · 在线`;
-      $('leases').textContent = '—';
     } else {
-      $('roleBadge').textContent = '已连接';
-      $('roleBadge').className = 'badge primary';
-      $('bridgeInfo').textContent = '在线（/health 不可达）';
-      $('leases').textContent = '—';
+      if (pairingBox) pairingBox.hidden = true;
+      if (!on) {
+        $('roleBadge').textContent = '离线';
+        $('roleBadge').className = 'badge offline';
+        if (health && health.ok && health.authMode === 'strict') {
+          $('bridgeInfo').textContent = `v${health.version || '?'} · strict 鉴权（请配对令牌）`;
+        } else if (health && health.ok) {
+          $('bridgeInfo').textContent = `v${health.version || '?'} 在线（WS 未连上）`;
+        } else {
+          $('bridgeInfo').textContent = '未连接';
+        }
+        $('leases').textContent = '—';
+      } else if (hasFullHealth || wsSummary) {
+        const src = hasFullHealth ? health : wsSummary;
+        const isPrimary = hasFullHealth
+          ? (selfExt ? !!selfExt.isPrimary : health.extension?.clientId === st.clientId)
+          : !!wsSummary.isPrimary;
+        $('roleBadge').textContent = isPrimary ? 'Primary' : 'Standby';
+        $('roleBadge').className = 'badge ' + (isPrimary ? 'primary' : 'standby');
+        const authTag = src.authMode ? ` · ${src.authMode}` : '';
+        $('bridgeInfo').textContent = `v${src.version || '?'}${authTag} · ${src.memoryRssMB ?? '?'} MB · RPC ${src.rpcCount ?? 0}`;
+        $('leases').textContent = `${src.activeLeases ?? 0} 租约 / ${src.extensionCount ?? 1} 端`;
+      } else if (health && health.ok) {
+        $('roleBadge').textContent = '已连接';
+        $('roleBadge').className = 'badge primary';
+        const authTag = health.authMode ? ` · ${health.authMode}` : '';
+        $('bridgeInfo').textContent = `v${health.version || '?'}${authTag} · 在线`;
+        $('leases').textContent = '—';
+      } else {
+        $('roleBadge').textContent = '已连接';
+        $('roleBadge').className = 'badge primary';
+        $('bridgeInfo').textContent = '在线（/health 不可达）';
+        $('leases').textContent = '—';
+      }
     }
 
     const att = Array.isArray(st.attachedTabs) ? st.attachedTabs : [];

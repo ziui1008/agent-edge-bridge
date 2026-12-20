@@ -1,4 +1,4 @@
-// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.2.2）
+// ws-lite.mjs — 零依赖的最小 WebSocket 服务端（v2.2.3）
 //
 // 优化：
 //   - O(N) 分块队列 + neededBytes 门槛：大帧到达中途零 Buffer.concat 拷贝
@@ -45,9 +45,12 @@ function buildFrameHeader(opcode, len) {
   return head;
 }
 
-const SMALL_TEXT_FAST_CHARS = 16384;
+const SMALL_TEXT_FAST_CHARS = 48000;
+const CONTROL_BACKPRESSURE_HEADROOM = 1024 * 1024;
 const CLOSE_EMPTY_FRAME = Buffer.from([0x80 | OP.CLOSE, 0x00]);
 const PONG_EMPTY_FRAME = Buffer.from([0x80 | OP.PONG, 0x00]);
+const VALID_OPCODES = new Set([OP.CONT, OP.TEXT, OP.BIN, OP.CLOSE, OP.PING, OP.PONG]);
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function writeFrame(socket, opcode, payload) {
   const len = payload.length;
@@ -188,9 +191,19 @@ export class WsConnection {
     return this;
   }
 
-  send(text) {
-    if (this.closed || this._closeSent || this.socket.destroyed || !this.socket.writable) return false;
-    if (this.socket.writableLength > this.maxPayload * 2) return false;
+  send(text, { priority = 'normal' } = {}) {
+    if (this.closed || this._closeSent || this.socket.destroyed || !this.socket.writable) {
+      this.lastSendError = 'CLOSED';
+      return false;
+    }
+    const maxWritable =
+      priority === 'control'
+        ? this.maxPayload * 2 + CONTROL_BACKPRESSURE_HEADROOM
+        : this.maxPayload * 2;
+    if (this.socket.writableLength > maxWritable) {
+      this.lastSendError = 'BACKPRESSURE';
+      return false;
+    }
     try {
       const str = typeof text === 'string' ? text : String(text);
       if (str.length <= SMALL_TEXT_FAST_CHARS) {
@@ -198,18 +211,27 @@ export class WsConnection {
       } else {
         writeFrame(this.socket, OP.TEXT, Buffer.from(str, 'utf8'));
       }
+      this.lastSendError = null;
       return true;
     } catch {
+      this.lastSendError = 'WRITE_ERROR';
       return false;
     }
   }
 
-  close() {
+  close(code = 0, reason = '') {
     if (this._closeSent) return;
     this._closeSent = true;
     try {
       if (!this.socket.destroyed && this.socket.writable) {
-        writeFrame(this.socket, OP.CLOSE, Buffer.alloc(0));
+        let closePayload = Buffer.alloc(0);
+        if (Number.isInteger(code) && code >= 1000 && code <= 4999) {
+          const reasonBuf = reason ? Buffer.from(String(reason), 'utf8').subarray(0, 123) : Buffer.alloc(0);
+          closePayload = Buffer.allocUnsafe(2 + reasonBuf.length);
+          closePayload.writeUInt16BE(code, 0);
+          if (reasonBuf.length > 0) reasonBuf.copy(closePayload, 2);
+        }
+        writeFrame(this.socket, OP.CLOSE, closePayload);
         this.socket.end();
       }
     } catch {
@@ -353,9 +375,15 @@ export class WsConnection {
       let len = b1 & 0x7f;
       let off = 2;
 
+      // RFC 6455 §5.1/§5.2: 服务端必须拒绝未掩码客户端帧及未知 opcode
+      if (!masked || !VALID_OPCODES.has(opcode)) {
+        this.close(1002, !masked ? 'client frames must be masked' : 'unsupported opcode');
+        return;
+      }
+
       // RFC 6455: 控制帧不可分片且载荷不得超过 125 字节
       if (opcode >= 0x8 && (!fin || len > MAX_CONTROL_PAYLOAD)) {
-        this._abort();
+        this.close(1002, 'invalid control frame');
         return;
       }
 
@@ -478,7 +506,10 @@ export class WsConnection {
         }
         return;
       }
-      if (!this.fragOp) return;
+      if (!this.fragOp) {
+        this.close(1002, 'unexpected continuation frame');
+        return;
+      }
       if (this.fragOp === OP.BIN) {
         if (fin) this.fragOp = 0;
         return;
@@ -507,6 +538,10 @@ export class WsConnection {
     }
 
     if (opcode === OP.TEXT || opcode === OP.BIN) {
+      if (this.fragOp || this.fragDrop) {
+        this.close(1002, 'new data frame while fragmented message in progress');
+        return;
+      }
       if (!fin) {
         this.fragOp = opcode;
         this.frag = opcode === OP.BIN ? [] : [payload];
@@ -519,7 +554,13 @@ export class WsConnection {
 
   _emit(opcode, payload) {
     if (opcode === OP.BIN) return;
-    const text = payload.toString('utf8');
+    let text;
+    try {
+      text = UTF8_FATAL_DECODER.decode(payload);
+    } catch {
+      this.close(1007, 'invalid utf-8 payload');
+      return;
+    }
     for (const fn of this._onMessage) {
       try {
         fn(text);

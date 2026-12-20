@@ -1,6 +1,6 @@
 // src/actions.js — R5 动作引擎自愈（autoWaitMs / CDP↔DOM 智能回退）、后台连截稳态 captureWithPrimer 与交互 RPC（零 chrome.* 顶层调用）
 
-import { shotState, dialogWaiters, snapshotRefs, focusEmulationRefCount } from './state.js';
+import { attached, shotState, dialogWaiters, snapshotRefs, focusEmulationRefCount, getTabGeneration } from './state.js';
 import { sleep, execLight, execLightFrame, execLightFrames } from './utils.js';
 import { cdp, ensureAttached, ensureDomain } from './cdp.js';
 import { withWindowFocusLock, ensureTabAwake } from './tabs.js';
@@ -11,7 +11,7 @@ import { pageGetIframeOffsetFunc, pageLocateFunc, waitForInteractive } from './s
  * 激活目标页面的渲染合成与输入分发，根治 Edge/Chrome 后台窗口 Input.dispatchMouseEvent 挂死。
  * 使用按 tabId 引用计数：嵌套或重叠调用复用同一模拟态，仅在 0->1 开启、1->0 关闭，消除重复往返与过早失焦。
  */
-async function withFocusEmulation(tabId, fn) {
+export async function withFocusEmulation(tabId, fn) {
   let emulated = false;
   let entry = focusEmulationRefCount.get(tabId);
   if (entry) {
@@ -24,7 +24,7 @@ async function withFocusEmulation(tabId, fn) {
       }
     }
   } else {
-    entry = { count: 1, enablePromise: null };
+    entry = { count: 1, gen: getTabGeneration(tabId), enablePromise: null };
     entry.enablePromise = cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true })
       .then(() => true)
       .catch(() => false);
@@ -42,11 +42,12 @@ async function withFocusEmulation(tabId, fn) {
   } finally {
     if (emulated) {
       entry.count--;
-      if (entry.count <= 0) {
-        if (focusEmulationRefCount.get(tabId) === entry) {
-          focusEmulationRefCount.delete(tabId);
+      // 仅当当前 entry 仍是活动代际且 debugger 仍附着时关闭模拟态，避免卸载竞态误关新会话或意外重挂黄条
+      if (entry.count <= 0 && focusEmulationRefCount.get(tabId) === entry) {
+        focusEmulationRefCount.delete(tabId);
+        if (attached.has(tabId)) {
+          await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
         }
-        await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
       }
     }
   }
@@ -1518,7 +1519,13 @@ export function pageDomFillFunc(target, text, clear, locator, richMode = 'text',
   const tag = el.tagName.toLowerCase();
   const strText = String(text ?? '');
   try {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
+    const r = el.getBoundingClientRect();
+    const vh = (win && win.innerHeight) || 0;
+    const vw = (win && win.innerWidth) || 0;
+    const outside = r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw;
+    if (outside) {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+    }
   } catch {
     /* ignore */
   }

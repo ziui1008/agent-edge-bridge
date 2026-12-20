@@ -70,27 +70,34 @@ export async function withWindowFocusLock(tabId, fn, { restoreFocus = true, time
   const run = async () => {
     let curTabId = tabId;
     let timer = null;
+    const abortState = { aborted: false };
     try {
-      const curTab = await chrome.tabs.get(tabId);
-      curTabId = curTab.id;
-      const win = chrome.windows && chrome.windows.get ? await chrome.windows.get(windowId).catch(() => null) : null;
-      if (win && win.state === 'minimized' && chrome.windows.update) {
-        await chrome.windows.update(windowId, { state: 'normal', focused: false }).catch(() => {});
-        await sleep(60);
-      }
-      if (st.savedActiveTabId == null) {
-        const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
-        if (activeTabs.length) st.savedActiveTabId = activeTabs[0].id;
-      }
-      let switched = false;
-      if (!curTab.active) {
-        switched = true;
-        await chrome.tabs.update(tabId, { active: true });
-        await sleep(24);
-      }
-      const abortState = { aborted: false };
+      const work = (async () => {
+        const curTab = await chrome.tabs.get(tabId);
+        curTabId = curTab.id;
+        if (abortState.aborted) return;
+        const win = chrome.windows && chrome.windows.get ? await chrome.windows.get(windowId).catch(() => null) : null;
+        if (abortState.aborted) return;
+        if (win && win.state === 'minimized' && chrome.windows.update) {
+          await chrome.windows.update(windowId, { state: 'normal', focused: false }).catch(() => {});
+          await sleep(60);
+        }
+        if (abortState.aborted) return;
+        if (st.savedActiveTabId == null) {
+          const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
+          if (activeTabs.length) st.savedActiveTabId = activeTabs[0].id;
+        }
+        let switched = false;
+        if (!curTab.active) {
+          switched = true;
+          await chrome.tabs.update(tabId, { active: true });
+          await sleep(24);
+        }
+        if (abortState.aborted) return;
+        return await fn(switched, abortState);
+      })();
       return await Promise.race([
-        fn(switched, abortState),
+        work,
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             abortState.aborted = true;

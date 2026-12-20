@@ -104,14 +104,32 @@ export function clearTimers() {
 }
 
 const MAX_OUTGOING_WS_CHARS = 24 * 1024 * 1024;
+const MAX_BUFFERED_AMOUNT_BYTES = 16 * 1024 * 1024;
+const HARD_BUFFERED_AMOUNT_BYTES = 32 * 1024 * 1024;
 
 export function send(obj, targetSock = null) {
   const sock = targetSock || wsState.socket;
   if (!sock || sock !== wsState.socket || sock.readyState !== WebSocket.OPEN) return false;
   try {
     const raw = JSON.stringify(obj);
+    const buffered = Number(sock.bufferedAmount || 0);
+    const isRpcReply = !!(obj && obj.id != null);
+    if (buffered > HARD_BUFFERED_AMOUNT_BYTES) {
+      return false;
+    }
+    if (isRpcReply && raw.length > 4096 && buffered > MAX_BUFFERED_AMOUNT_BYTES) {
+      sock.send(
+        JSON.stringify({
+          id: obj.id,
+          ok: false,
+          error: `RPC_QUEUE_FULL: 扩展 WS 出站缓冲背压过载 (${(buffered / 1024 / 1024).toFixed(1)} MB)，请稍后重试`,
+          errorCode: 'RPC_QUEUE_FULL',
+        }),
+      );
+      return false;
+    }
     if (raw.length > MAX_OUTGOING_WS_CHARS) {
-      if (obj && obj.id != null) {
+      if (isRpcReply) {
         sock.send(
           JSON.stringify({
             id: obj.id,
@@ -170,14 +188,37 @@ export function ensureConfigLoaded() {
   return loadConfig({ force: false });
 }
 
-export function buildWsConnectUrl(baseWsUrl, token) {
+async function computeHmacSha256Hex(secret, nonce) {
+  const keyStr = String(secret || '').trim();
+  const msgStr = String(nonce || '');
+  if (!keyStr || !msgStr || !globalThis.crypto?.subtle) return '';
+  const enc = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    enc.encode(keyStr),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await globalThis.crypto.subtle.sign('HMAC', key, enc.encode(msgStr));
+  const bytes = new Uint8Array(sig);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+export function buildWsConnectUrl(baseWsUrl) {
   const raw = String(baseWsUrl || '').trim();
-  const tok = String(token || '').trim();
-  if (!tok) return raw;
+  if (!raw) return raw;
   try {
     const u = new URL(raw);
-    u.searchParams.set('token', tok);
-    return u.toString();
+    if (u.searchParams.has('token')) {
+      u.searchParams.delete('token');
+      return u.toString();
+    }
+    return raw;
   } catch {
     return raw;
   }
@@ -195,6 +236,8 @@ export function forceReconnect(reason) {
   wsState.socket = null;
   wsState.connecting = false;
   wsState.bridgeSummary = null;
+  wsState.authState = 'unknown';
+  wsState.pairingHint = '';
   resolveSummaryWaiters(null);
   detachAndCloseSocket(prev);
   connect();
@@ -210,7 +253,7 @@ export function connect() {
   wsState.connecting = true;
   let sock;
   try {
-    sock = new WebSocket(buildWsConnectUrl(wsState.wsUrl, wsState.token));
+    sock = new WebSocket(buildWsConnectUrl(wsState.wsUrl));
     wsState.socket = sock;
   } catch (e) {
     wsState.connecting = false;
@@ -227,6 +270,40 @@ export function connect() {
     forceReconnect('WebSocket 握手超时，强制重连');
   }, CONNECT_HANDSHAKE_TIMEOUT_MS);
 
+  let helloSent = false;
+  let helloFallbackTimer = null;
+  const clearHelloFallback = () => {
+    if (helloFallbackTimer) {
+      clearTimeout(helloFallbackTimer);
+      helloFallbackTimer = null;
+    }
+  };
+  const sendHelloForSock = async (nonce = '') => {
+    if (helloSent || wsState.socket !== sock || sock.readyState !== WebSocket.OPEN) return;
+    helloSent = true;
+    clearHelloFallback();
+    const manifestVer = getManifestVersion();
+    let authProof = '';
+    if (wsState.token && nonce) {
+      try {
+        authProof = await computeHmacSha256Hex(wsState.token, nonce);
+      } catch {
+        authProof = '';
+      }
+    }
+    if (wsState.socket !== sock || sock.readyState !== WebSocket.OPEN) return;
+    send(
+      {
+        type: 'hello',
+        clientId: wsState.clientId || 'ext',
+        ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        version: manifestVer,
+        ...(authProof ? { authProof } : {}),
+      },
+      sock,
+    );
+  };
+
   sock.onopen = () => {
     if (wsState.socket !== sock) return;
     if (wsState.connectTimer) {
@@ -236,21 +313,18 @@ export function connect() {
     wsState.connecting = false;
     wsState.reconnectAttempt = 0;
     wsState.lastError = '';
+    wsState.authState = 'unknown';
+    wsState.pairingHint = '';
     const now = Date.now();
     wsState.lastConnectedAt = now;
     wsState.lastPongAt = now;
     wsState.lastTickAt = now;
     log('connected to bridge at', wsState.wsUrl);
-    const manifestVer = getManifestVersion();
-    send(
-      {
-        type: 'hello',
-        clientId: wsState.clientId || 'ext',
-        ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-        version: manifestVer,
-      },
-      sock,
-    );
+    // 等待桥端首帧 auth.challenge（回环通常 <1ms）；若对接旧版桥则 300ms 后自动降级发送普通 hello
+    helloFallbackTimer = setTimeout(() => {
+      helloFallbackTimer = null;
+      sendHelloForSock('');
+    }, 300);
     clearTimers();
     const timer = setInterval(() => {
       if (wsState.socket !== sock) {
@@ -284,11 +358,17 @@ export function connect() {
     globalThis.__pingTimer = timer;
   };
 
-  sock.onclose = () => {
+  sock.onclose = (ev) => {
+    clearHelloFallback();
     if (wsState.socket !== sock) return;
     wsState.socket = null;
     wsState.connecting = false;
     wsState.bridgeSummary = null;
+    wsState.authState = 'unknown';
+    wsState.pairingHint = '';
+    if (ev && ev.code === 4001) {
+      wsState.lastError = '令牌鉴权失败：请运行 edge-ctl token show 并在 Popup 重新配对本机令牌';
+    }
     resolveSummaryWaiters(null);
     clearTimers();
     scheduleReconnect();
@@ -313,6 +393,10 @@ export function connect() {
     } catch {
       return;
     }
+    if (msg.type === 'auth.challenge') {
+      sendHelloForSock(msg.nonce || '');
+      return;
+    }
     if (msg.type === 'ping') {
       send({ type: 'pong', t: Date.now() }, sock);
       return;
@@ -320,6 +404,8 @@ export function connect() {
     if (msg.type === 'pong' || msg.type === 'welcome' || msg.type === 'status') {
       if (msg.bridge && typeof msg.bridge === 'object') {
         wsState.bridgeSummary = msg.bridge;
+        wsState.authState = msg.bridge.status || 'authenticated';
+        wsState.pairingHint = typeof msg.bridge.pairingHint === 'string' ? msg.bridge.pairingHint : '';
         resolveSummaryWaiters(msg.bridge);
       }
       return;
@@ -352,12 +438,16 @@ export function connect() {
 
 export function getStatusSnapshot() {
   const manifestVer = getManifestVersion();
+  const extId = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id ? chrome.runtime.id : '';
   return {
     version: manifestVer,
+    extId,
     clientId: wsState.clientId || 'ext',
     wsUrl: wsState.wsUrl,
     hasToken: !!wsState.token,
     connected: !!(wsState.socket && wsState.socket.readyState === WebSocket.OPEN),
+    authState: wsState.authState || 'unknown',
+    pairingHint: wsState.pairingHint || '',
     lastError: wsState.lastError,
     lastConnectedAt: wsState.lastConnectedAt,
     attachedTabs: [...attached],

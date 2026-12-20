@@ -3,7 +3,7 @@
 //   node selftest.mjs                # 自动在隔离端口起停测试桥并跑全套 12 项用例
 //   node selftest.mjs <http> <ws>    # 也可针对外部已启动的测试桥运行协议测试
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -367,7 +367,7 @@ const extHttp = process.argv[2] ? Number(process.argv[2]) : null;
 const extWs = process.argv[3] ? Number(process.argv[3]) : null;
 
 const strictBridge = extHttp ? null : await spawnBridge(19225, 19226);
-const mainBridge = extHttp ? null : await spawnBridge(19223, 19224);
+const mainBridge = extHttp ? null : await spawnBridge(19223, 19224, ['--compat-open-dual']);
 
 try {
   const HTTP_PORT = extHttp || 19224;
@@ -536,7 +536,7 @@ try {
   const tmpLog = join(tmpdir(), `edge-bridge-rot-${Date.now()}.log`);
   let rotBridge = null;
   try {
-    rotBridge = await spawnBridge(19227, 19228, ['--log', tmpLog, '--max-log-bytes', '400']);
+    rotBridge = await spawnBridge(19227, 19228, ['--log', tmpLog, '--max-log-bytes', '400', '--compat-open-dual']);
     for (let i = 0; i < 6; i++) {
       const c = await wsHandshake(19227, { origin: 'chrome-extension://rot' });
       c.sendJson({ type: 'hello', version: '1.2.1', clientId: 'rot' + i, ua: 'rotation-test-' + 'x'.repeat(40) });
@@ -620,23 +620,52 @@ try {
   try {
     tokBridge = await spawnBridge(19229, 19230, [], { BRIDGE_TOKEN: 'test-secret-140' });
 
+    // v2.2.3: 默认禁用 WS ?token=（需 --allow-query-token），且 strict 模式无鉴权 hello 会被 4001 踢出
+    const wsQueryRejected = await wsHandshake(19229, { origin: 'chrome-extension://toktest', path: '/?token=test-secret-140' });
+    assert(/^HTTP\/1\.1 403/.test(wsQueryRejected.head), 'Token 模式默认拒绝 WS ?token= (403)');
+    wsQueryRejected.sock.destroy();
+
     const wsNoTok = await wsHandshake(19229, { origin: 'chrome-extension://toktest' });
-    assert(/^HTTP\/1\.1 403/.test(wsNoTok.head), 'Token 模式 WS 无 token 被拒绝 (403)');
+    let wsNoTokClosedCode = 0;
+    wsNoTok.setOnFrame((f) => {
+      if (f.opcode === 0x8 && f.payload.length >= 2) wsNoTokClosedCode = f.payload.readUInt16BE(0);
+    });
+    wsNoTok.sendJson({ type: 'hello', version: '2.2.3', clientId: 'unauthed-strict', ua: 'toktest' });
+    await sleep(100);
+    assert(wsNoTokClosedCode === 4001, 'Strict 模式无鉴权 hello 返回 4001 关闭', `code=${wsNoTokClosedCode}`);
     wsNoTok.sock.destroy();
 
-    const wsOkTok = await wsHandshake(19229, { origin: 'chrome-extension://toktest', path: '/?token=test-secret-140' });
+    // 首帧 auth.challenge + HMAC-SHA256 零 URL 泄露鉴权通过
+    const wsOkTok = await wsHandshake(19229, { origin: 'chrome-extension://toktest' });
+    let challengeNonce = '';
+    wsOkTok.setOnFrame((f) => {
+      if (f.opcode !== 0x1) return;
+      try {
+        const m = JSON.parse(f.payload.toString('utf8'));
+        if (m.type === 'auth.challenge' && m.nonce) challengeNonce = m.nonce;
+      } catch {}
+    });
+    await sleep(60);
     attachFakeExtHandler(wsOkTok, 'tok');
-    wsOkTok.sendJson({ type: 'hello', version: '1.4.0', clientId: 'tok', ua: 'toktest' });
-    assert(/^HTTP\/1\.1 101/.test(wsOkTok.head), 'Token 模式 WS 带 ?token= 放行 (101)');
+    const authProof = createHmac('sha256', 'test-secret-140').update(challengeNonce).digest('hex');
+    wsOkTok.sendJson({ type: 'hello', version: '2.2.3', clientId: 'tok', ua: 'toktest', authProof });
+    assert(/^HTTP\/1\.1 101/.test(wsOkTok.head) && !!challengeNonce, 'Token 模式 WS 首帧 Challenge-Response HMAC 鉴权通过 (101)');
     await sleep(100);
 
     const tabsNoTok = await httpReq(19230, 'GET', '/tabs');
     const shotNoTok = await httpReq(19230, 'GET', '/shot?tabId=1');
     const rpcNoTok = await httpReq(19230, 'POST', '/rpc', { headers: { 'content-type': 'application/json' }, body: { method: 'tabs.list' } });
     const sdNoTok = await httpReq(19230, 'POST', '/shutdown', { headers: { 'content-type': 'application/json' }, body: {} });
+    const tabsNoTokJson = JSON.parse(tabsNoTok.text || '{}');
     assert(
-      tabsNoTok.status === 401 && shotNoTok.status === 401 && rpcNoTok.status === 401 && sdNoTok.status === 401,
-      'Token 模式 /tabs /shot /rpc /shutdown 全端点未鉴权返回 401',
+      tabsNoTok.status === 401 &&
+        shotNoTok.status === 401 &&
+        rpcNoTok.status === 401 &&
+        sdNoTok.status === 401 &&
+        tabsNoTokJson.code === 'UNAUTHORIZED' &&
+        tabsNoTokJson.retryable === false &&
+        typeof tabsNoTokJson.hint === 'string',
+      'Token 模式 /tabs /shot /rpc /shutdown 全端点未鉴权返回 401 且 v1 含 code/retryable/hint',
     );
 
     const tabsOk = await httpReq(19230, 'GET', '/tabs', { headers: { authorization: 'Bearer test-secret-140' } });
@@ -1086,7 +1115,7 @@ try {
     );
 
     // 8) --prefer-browser none 保持严格先来先得
-    noPrefBridge = await spawnBridge(19231, 19232, ['--prefer-browser', 'none']);
+    noPrefBridge = await spawnBridge(19231, 19232, ['--prefer-browser', 'none', '--compat-open-dual']);
     const npCh = await wsHandshake(19231, { origin: 'chrome-extension://np-ch' });
     attachFakeExtHandler(npCh, 'np-chrome');
     npCh.sendJson({ type: 'hello', version: '1.6.0', clientId: 'np-ch', ua: chromeUa });
@@ -3157,7 +3186,7 @@ try {
         cliDryObj.clients?.length === 2 &&
         packRes.ok === true &&
         packRes.version === PKG_VERSION &&
-        packRes.manifestVersion === '2.2.2' &&
+        packRes.manifestVersion === PKG_VERSION.split('-')[0] &&
         packRes.files.includes('manifest.json') &&
         packRes.files.includes('icons/icon128.png') &&
         zipBytes[0] === 0x50 &&
@@ -3165,8 +3194,8 @@ try {
         zipBytes[2] === 0x03 &&
         zipBytes[3] === 0x04 &&
         sumsTxt.includes(packRes.sha256) &&
-        wsWithTok === 'ws://127.0.0.1:9223/?token=abc123',
-      'cli.mjs init --dry-run、纯 Node 扩展 ZIP+SHA256 打包（含 16/48/128 图标）与 ws-client token URL 全部通过',
+        wsWithTok === 'ws://127.0.0.1:9223',
+      'cli.mjs init --dry-run、纯 Node 扩展 ZIP+SHA256 打包（含 16/48/128 图标）与 ws-client 零 URL 令牌泄露全部通过',
       `zip=${packRes.zipBytes}B files=${packRes.fileCount}`,
     );
   }
@@ -3995,11 +4024,11 @@ try {
           globalThis.location = prevLocAct;
         }
 
-        // 15.7f ws-client.js：buildWsConnectUrl 强制覆盖旧 token
+        // 15.7f ws-client.js：buildWsConnectUrl 主动剥离遗留 ?token=，杜绝 URL 泄露
         const replacedWsUrl = wsMod15.buildWsConnectUrl('ws://127.0.0.1:9223/?token=old', 'new');
         assert(
-          replacedWsUrl === 'ws://127.0.0.1:9223/?token=new',
-          'ws-client.js buildWsConnectUrl 强制覆盖旧 token 参数',
+          replacedWsUrl === 'ws://127.0.0.1:9223/' && !replacedWsUrl.includes('token='),
+          'ws-client.js buildWsConnectUrl 剥离遗留 ?token= 参数（零 URL 泄露）',
           replacedWsUrl,
         );
       } finally {
@@ -5168,7 +5197,7 @@ try {
       const errPort = await allocFreePort();
       const errHttp = await allocFreePort();
       const errTokenFile = join(TEST_STATE_DIR, 'err-18.token');
-      const errBridge = await spawnBridge(errPort, errHttp, ['--token-file', errTokenFile], { BRIDGE_TOKEN_FILE: errTokenFile });
+      const errBridge = await spawnBridge(errPort, errHttp, ['--token-file', errTokenFile, '--compat-open-dual'], { BRIDGE_TOKEN_FILE: errTokenFile });
       let errWs = null;
       try {
         const errTok = readFileSync(errTokenFile, 'utf8').trim();
@@ -5341,7 +5370,7 @@ try {
     const hPort = await allocFreePort19();
     const hHttp = await allocFreePort19();
     const hTokFile = join(TEST_STATE_DIR, 'h19.token');
-    const hBridge = await spawnBridge(hPort, hHttp, ['--token-file', hTokFile, '--prefer-browser', 'none'], {
+    const hBridge = await spawnBridge(hPort, hHttp, ['--token-file', hTokFile, '--prefer-browser', 'none', '--compat-open-dual'], {
       BRIDGE_TOKEN_FILE: hTokFile,
     });
     let hWs = null;
@@ -6021,7 +6050,7 @@ try {
       const fWsPort = await allocFreePort20();
       const fHttpPort = await allocFreePort20();
       const fTokFile = join(TEST_STATE_DIR, 'f20.token');
-      const fBridge = await spawnBridge(fWsPort, fHttpPort, ['--token-file', fTokFile, '--prefer-browser', 'none'], {
+      const fBridge = await spawnBridge(fWsPort, fHttpPort, ['--token-file', fTokFile, '--prefer-browser', 'none', '--compat-open-dual'], {
         BRIDGE_TOKEN_FILE: fTokFile,
       });
       let healthyWs = null;
@@ -6063,19 +6092,19 @@ try {
         // F16: RFC 6455 WS 握手合规（缺 Key→400、缺 Connection: Upgrade→400、错误 Version→426+头、坏 Origin→403、HTTP 口 Upgrade→426）
         const wsNoKey = await rawTcpProbe(
           fWsPort,
-          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nAuthorization: Bearer ${fTok}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\n`,
         );
         const wsNoConn = await rawTcpProbe(
           fWsPort,
-          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nAuthorization: Bearer ${fTok}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
         );
         const wsBadVer = await rawTcpProbe(
           fWsPort,
-          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n`,
+          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nAuthorization: Bearer ${fTok}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n`,
         );
         const wsBadOrigin = await rawTcpProbe(
           fWsPort,
-          `GET /?token=${fTok} HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+          `GET / HTTP/1.1\r\nHost: 127.0.0.1:${fWsPort}\r\nAuthorization: Bearer ${fTok}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
         );
         const httpUpgrade = await rawTcpProbe(
           fHttpPort,
@@ -6340,6 +6369,665 @@ try {
       } finally {
         stateMod20.clearTabState(2099);
         globalThis.chrome = prevChrome20b;
+      }
+    }
+  }
+
+  if (!extHttp) {
+    console.log('\n[21] v2.2.3 审计安全加固、WS 状态机、直链转封与 Diff 抗抖动回归');
+    const netMod21 = await import('node:net');
+    const allocFreePort21 = () =>
+      new Promise((resolvePort, rejectPort) => {
+        const srv = netMod21.createServer();
+        srv.once('error', rejectPort);
+        srv.listen(0, '127.0.0.1', () => {
+          const port = srv.address().port;
+          srv.close(() => resolvePort(port));
+        });
+      });
+
+    // 21.1 P0-1 跨连接响应伪造拦截 + 随机 RPC ID + P0-2 默认隔离配对态 + 热晋升 + 错误契约
+    {
+      const sWsPort = await allocFreePort21();
+      const sHttpPort = await allocFreePort21();
+      const sDir = join(TEST_STATE_DIR, 'sec21');
+      mkdirSync(sDir, { recursive: true });
+      const sTokFile = join(sDir, 'token');
+      const sAllowFile = join(sDir, 'allowed-extensions.json');
+      const sBridge = await spawnBridge(sWsPort, sHttpPort, ['--token-file', sTokFile, '--allow-ext-file', sAllowFile], {
+        BRIDGE_TOKEN_FILE: sTokFile,
+      });
+      const extReal = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const extSpoof = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      const extPending = 'cccccccccccccccccccccccccccccccc';
+      let wsReal = null;
+      let wsSpoof = null;
+      let wsPending = null;
+      try {
+        const sTok = readFileSync(sTokFile, 'utf8').trim();
+        const authH = { authorization: `Bearer ${sTok}`, 'content-type': 'application/json' };
+
+        // (a) 默认 dual 空白名单下无令牌扩展进入 pending_approval 隔离态，不泄露 rpcCount，不可抢 primary
+        wsPending = await wsHandshake(sWsPort, { origin: `chrome-extension://${extPending}`, rawOrigin: true });
+        const pendingWelcomes = [];
+        wsPending.setOnFrame((f) => {
+          if (f.opcode !== 0x1) return;
+          try {
+            const m = JSON.parse(f.payload.toString('utf8'));
+            if (m.type === 'welcome') pendingWelcomes.push(m.bridge);
+          } catch {}
+        });
+        wsPending.sendJson({ type: 'hello', version: '2.2.3', clientId: 'cid-pend', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
+        await sleep(90);
+        const hPending = JSON.parse((await httpReq(sHttpPort, 'GET', '/health', { headers: authH })).text);
+        const rpcWhilePending = await httpReq(sHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method: 'tabs.list' },
+        });
+
+        // (b) 真实扩展通过首帧 HMAC 鉴权接入，并测试 standby 恶意连接无法伪造在途 RPC 结果
+        wsReal = await wsHandshake(sWsPort, { origin: `chrome-extension://${extReal}`, rawOrigin: true });
+        let realNonce = '';
+        let capturedRpcId = null;
+        wsReal.setOnFrame((f) => {
+          if (f.opcode !== 0x1) return;
+          try {
+            const m = JSON.parse(f.payload.toString('utf8'));
+            if (m.type === 'auth.challenge' && m.nonce) realNonce = m.nonce;
+            if (m.id && m.method === 'dom.wait') {
+              capturedRpcId = m.id;
+              setTimeout(() => {
+                wsReal.sendJson({ id: m.id, ok: true, result: { legit: true, id: m.id } });
+              }, 140);
+            }
+          } catch {}
+        });
+        await sleep(50);
+        const realProof = createHmac('sha256', sTok).update(realNonce).digest('hex');
+        wsReal.sendJson({ type: 'hello', version: '2.2.3', clientId: 'cid-real', ua: 'Mozilla/5.0 Edg/135.0.0.0', authProof: realProof });
+        await sleep(80);
+
+        wsSpoof = await wsHandshake(sWsPort, {
+          origin: `chrome-extension://${extSpoof}`,
+          rawOrigin: true,
+          extraHeaders: { Authorization: `Bearer ${sTok}` },
+        });
+        wsSpoof.sendJson({ type: 'hello', version: '2.2.3', clientId: 'cid-standby', ua: 'Mozilla/5.0 Chrome/135.0.0.0' });
+        await sleep(60);
+
+        const waitRpcPromise = httpReq(sHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method: 'dom.wait', params: { tabId: 1, selector: '#ok' }, browser: 'edge', timeoutMs: 4000 },
+        });
+        await sleep(40);
+        if (capturedRpcId) {
+          wsSpoof.sendJson({ id: capturedRpcId, ok: true, result: { pwned: true } });
+          wsPending.sendJson({ id: capturedRpcId, ok: true, result: { pwned: true } });
+        }
+        const waitRpcRes = await waitRpcPromise;
+        const waitRpcJson = JSON.parse(waitRpcRes.text || '{}');
+        const idIsHighEntropy = typeof capturedRpcId === 'string' && /^[0-9a-f]{24}$/.test(capturedRpcId);
+
+        // (c) pin-connected 将 pending_approval 原地热晋升为 authenticated（免重连）
+        const pinRes = await httpReq(sHttpPort, 'POST', '/allow-ext', {
+          headers: authH,
+          body: { pinConnected: true },
+        });
+        const pinJson = JSON.parse(pinRes.text || '{}');
+        await sleep(80);
+        const hAfterPin = JSON.parse((await httpReq(sHttpPort, 'GET', '/health', { headers: authH })).text);
+
+        const firstPendingWelcome = pendingWelcomes[0];
+        const promotedWelcome = pendingWelcomes[pendingWelcomes.length - 1];
+        assert(
+          firstPendingWelcome?.status === 'pending_approval' &&
+            firstPendingWelcome?.rpcCount === undefined &&
+            promotedWelcome?.status === 'authenticated' &&
+            hPending.extensionCount === 0 &&
+            hPending.pendingExtensionCount === 1 &&
+            rpcWhilePending.status === 503 &&
+            idIsHighEntropy &&
+            waitRpcRes.status === 200 &&
+            waitRpcJson.data?.legit === true &&
+            waitRpcJson.data?.pwned !== true &&
+            pinJson.ok === true &&
+            pinJson.promoted === 1 &&
+            pinJson.allowedIds.includes(extPending) &&
+            hAfterPin.pendingExtensionCount === 0 &&
+            hAfterPin.extensions.some((e) => e.extId === extPending && e.authState === 'authenticated'),
+          'P0-1/P0-2/P0-3: 随机 96-bit RPC ID + p.conn 严格绑定防劫持 + 默认隔离配对态不泄 rpcCount + pin-connected 原地热晋升',
+          `pw0=${firstPendingWelcome?.status}/${firstPendingWelcome?.rpcCount} pw1=${promotedWelcome?.status} id=${capturedRpcId} legit=${waitRpcJson.data?.legit} promoted=${pinJson.promoted}`,
+        );
+
+        // (d) 错误契约：No tab with id -> 404 TAB_NOT_FOUND；受限页权限报错 -> 400 UNSUPPORTED_PAGE
+        wsReal.setOnFrame((f) => {
+          if (f.opcode !== 0x1) return;
+          try {
+            const m = JSON.parse(f.payload.toString('utf8'));
+            if (m.id && m.method === 'dom.read') {
+              wsReal.sendJson({ id: m.id, ok: false, error: 'No tab with id: 999999.' });
+            } else if (m.id && m.method === 'dom.snapshot') {
+              wsReal.sendJson({
+                id: m.id,
+                ok: false,
+                error: 'Cannot access contents of url "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/". Extension manifest must request permission.',
+              });
+            }
+          } catch {}
+        });
+        const errTab404 = await httpReq(sHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method: 'dom.read', params: { tabId: 999999 }, browser: 'edge' },
+        });
+        const errTab404J = JSON.parse(errTab404.text || '{}');
+        const errPage400 = await httpReq(sHttpPort, 'POST', '/v2/rpc', {
+          headers: authH,
+          body: { method: 'dom.snapshot', params: { tabId: 1 }, browser: 'edge' },
+        });
+        const errPage400J = JSON.parse(errPage400.text || '{}');
+        assert(
+          errTab404.status === 404 &&
+            errTab404J.error?.code === 'TAB_NOT_FOUND' &&
+            errTab404J.error?.retryable === false &&
+            errPage400.status === 400 &&
+            errPage400J.error?.code === 'UNSUPPORTED_PAGE' &&
+            errPage400J.error?.retryable === false,
+          '错误契约：No tab with id -> 404 TAB_NOT_FOUND，受限页权限报错 -> 400 UNSUPPORTED_PAGE',
+          `tab=${errTab404.status}/${errTab404J.error?.code} page=${errPage400.status}/${errPage400J.error?.code}`,
+        );
+      } finally {
+        try { wsReal?.sock?.destroy(); } catch {}
+        try { wsSpoof?.sock?.destroy(); } catch {}
+        try { wsPending?.sock?.destroy(); } catch {}
+        sBridge.child.kill('SIGKILL');
+      }
+    }
+
+    // 21.2 ws-lite 严格 RFC6455 状态机（未掩码/未知 opcode/分片插入新帧 -> 1002；非法 UTF-8 -> 1007）
+    {
+      const wPort = await allocFreePort21();
+      const { createWsServer } = await import('./ws-lite.mjs');
+      const wsSrv = createWsServer({ host: '127.0.0.1', port: wPort, allowOrigin: () => true });
+      await new Promise((r) => wsSrv.server.once('listening', r));
+      const runWsBadFrame = async (rawBufs) => {
+        const c = await wsHandshake(wPort, { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', rawOrigin: true });
+        let closeCode = 0;
+        const closedP = new Promise((r) => {
+          c.setOnFrame((f) => {
+            if (f.opcode === 0x8 && f.payload.length >= 2) closeCode = f.payload.readUInt16BE(0);
+          });
+          c.sock.once('close', () => r(closeCode));
+          setTimeout(() => r(closeCode), 600);
+        });
+        for (const buf of rawBufs) c.sock.write(buf);
+        const code = await closedP;
+        try { c.sock.destroy(); } catch {}
+        return code;
+      };
+      try {
+        const cUnmasked = await runWsBadFrame([frame(0x1, 'hi', { fin: true, mask: false })]);
+        const cBadOp = await runWsBadFrame([frame(0x3, 'hi', { fin: true, mask: true })]);
+        const cFragOverlap = await runWsBadFrame([
+          frame(0x1, 'part1', { fin: false, mask: true }),
+          frame(0x1, 'overlap', { fin: true, mask: true }),
+        ]);
+        const cBadUtf8 = await runWsBadFrame([frame(0x1, Buffer.from([0xff, 0xfe, 0xfd]), { fin: true, mask: true })]);
+        assert(
+          cUnmasked === 1002 && cBadOp === 1002 && cFragOverlap === 1002 && cBadUtf8 === 1007,
+          'ws-lite 严格状态机：未掩码/未知 opcode/分片重叠返回 1002，非法 UTF-8 返回 1007',
+          `unmasked=${cUnmasked} badOp=${cBadOp} frag=${cFragOverlap} utf8=${cBadUtf8}`,
+        );
+      } finally {
+        await new Promise((r) => wsSrv.server.close(r));
+      }
+    }
+
+    // 21.3 client.mjs 非幂等 POST 遇 reusedSocket 断连绝不自动重发
+    {
+      let postHits = 0;
+      const flakyPort = await allocFreePort21();
+      const flakySrv = http.createServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/rpc') {
+          postHits++;
+          req.resume();
+          req.once('end', () => req.socket.destroy());
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise((r) => flakySrv.listen(flakyPort, '127.0.0.1', r));
+      const origBridgeHttp = process.env.BRIDGE_HTTP;
+      process.env.BRIDGE_HTTP = `http://127.0.0.1:${flakyPort}`;
+      try {
+        const clientMod21 = await import(`./client.mjs?v223test=${Date.now()}`);
+        await clientMod21.health().catch(() => {});
+        let postErr = null;
+        try {
+          await clientMod21.rpc('dom.click', { tabId: 1, selector: '#pay' }, 2000);
+        } catch (e) {
+          postErr = e;
+        }
+        clientMod21.closeHttpPool();
+        assert(
+          postHits === 1 && !!postErr,
+          'client.mjs 非幂等 POST /rpc 遇 reusedSocket 断连不重复提交',
+          `postHits=${postHits} err=${postErr?.code || postErr?.message || ''}`,
+        );
+      } finally {
+        if (origBridgeHttp === undefined) delete process.env.BRIDGE_HTTP;
+        else process.env.BRIDGE_HTTP = origBridgeHttp;
+        await new Promise((r) => flakySrv.close(r));
+      }
+    }
+
+    // 21.4 snapshot diff 亚像素抗抖动 + baselineReason + detachAllTabs keepRefs=true + page.fetch URL 校验
+    {
+      const snapMod21 = await import('../extension/src/snapshot.js');
+      const stateMod21 = await import('../extension/src/state.js');
+      const cdpMod21 = await import('../extension/src/cdp.js');
+
+      const baseSnap = {
+        url: 'https://diff21.test/',
+        maxItems: 20,
+        items: [
+          { ref: 'e1', tag: 'input', role: 'textbox', selector: '#name', value: 'A', x: 100, y: 118, w: 200, h: 30, inViewport: true },
+          { ref: 'e2', tag: 'button', role: 'button', selector: '#save', text: 'Save', x: 100, y: 162, w: 80, h: 32, inViewport: true },
+        ],
+      };
+      const dBase = snapMod21.computeSnapshotDiff(null, baseSnap);
+      const jitterSnap = {
+        url: 'https://diff21.test/',
+        maxItems: 20,
+        items: [
+          { ref: 'e1', tag: 'input', role: 'textbox', selector: '#name', value: 'B', x: 100, y: 117, w: 200, h: 30, inViewport: true },
+          { ref: 'e2', tag: 'button', role: 'button', selector: '#save', text: 'Save', x: 100, y: 160, w: 80, h: 32, inViewport: true },
+        ],
+      };
+      const dJitter = snapMod21.computeSnapshotDiff(dBase._cacheEntry, jitterSnap);
+      const dReset = snapMod21.computeSnapshotDiff(dJitter._cacheEntry, { ...jitterSnap, maxItems: 30 });
+
+      const prevChrome21 = globalThis.chrome;
+      stateMod21.setSnapshotRefs(2101, new Map([['e1', baseSnap.items[0]]]));
+      stateMod21.setSnapshotCache(2101, dBase._cacheEntry);
+      stateMod21.attached.add(2101);
+      globalThis.chrome = {
+        debugger: {
+          getTargets: async () => [{ tabId: 2101, attached: true }],
+          detach: async () => {},
+        },
+        tabs: {
+          get: async () => ({ id: 2101, url: 'https://diff21.test/', discarded: false, frozen: false }),
+        },
+      };
+      let fetchSchemeErr = '';
+      try {
+        await cdpMod21.detachAllTabs();
+        try {
+          await snapMod21.handleSnapshotRpc('page.fetch', { tabId: 2101, url: 'ht!tp://bad url' });
+        } catch (e) {
+          fetchSchemeErr = String(e?.message || e);
+        }
+      } finally {
+        globalThis.chrome = prevChrome21;
+      }
+      const refsKept = stateMod21.snapshotRefs.has(2101) && stateMod21.snapshotCache.has(2101);
+      stateMod21.clearTabState(2101);
+
+      assert(
+        dBase.baseline === true &&
+          dBase.baselineReason === 'no-cache' &&
+          dJitter.baseline === false &&
+          dJitter.changed.length === 1 &&
+          dJitter.changed[0].selector === '#name' &&
+          dJitter.unchangedCount === 1 &&
+          dReset.baseline === true &&
+          dReset.baselineReason === 'params-changed' &&
+          Array.isArray(dReset.changedParams) &&
+          dReset.changedParams.includes('maxItems') &&
+          refsKept &&
+          /^UNSUPPORTED_URL_SCHEME\b/.test(fetchSchemeErr),
+        'snapshot diff 忽略 1–2px 亚像素抖动并暴露 baselineReason/changedParams、detachAllTabs 保留 refs、page.fetch 拒非法 scheme',
+        `changed=${dJitter.changed.length} unchanged=${dJitter.unchangedCount} reason=${dReset.baselineReason}/${dReset.changedParams} refsKept=${refsKept}`,
+      );
+    }
+  }
+
+  console.log('\n[22] 性能与稳定性专项回归（控制帧优先、bufferedAmount、SW 休眠恢复、light_net 预算、focus 卸载竞态、HLS remux）');
+  {
+    // 22.1 ws-lite 16–64KB 单写快路径 + 背压下控制帧优先放行
+    {
+      const { WsConnection } = await import('./ws-lite.mjs');
+      let writes = 0;
+      let corks = 0;
+      const fakeSock = {
+        destroyed: false,
+        writable: true,
+        writableLength: 0,
+        setNoDelay() {},
+        on() {},
+        once() {},
+        write() {
+          writes++;
+          return true;
+        },
+        cork() {
+          corks++;
+        },
+        uncork() {},
+        end() {},
+        destroy() {},
+      };
+      const conn22 = new WsConnection(fakeSock, {}, { maxPayload: 1024 * 1024 });
+      const ok24k = conn22.send(JSON.stringify({ id: 'r1', data: 'x'.repeat(24000) }));
+      const singleWriteFast = ok24k && writes === 1 && corks === 0;
+      fakeSock.writableLength = conn22.maxPayload * 2 + 512;
+      const normalBlocked = !conn22.send('{"id":"r2"}') && conn22.lastSendError === 'BACKPRESSURE';
+      const controlAllowed = conn22.send('{"type":"pong"}', { priority: 'control' });
+      fakeSock.writableLength = conn22.maxPayload * 2 + 2 * 1024 * 1024;
+      const controlHardBlocked = !conn22.send('{"type":"pong"}', { priority: 'control' }) && conn22.lastSendError === 'BACKPRESSURE';
+      assert(
+        singleWriteFast && normalBlocked && controlAllowed && controlHardBlocked,
+        'ws-lite 24KB 走单写零 cork 快路径，背压时普通 RPC 拒发而控制帧在 1MB 预留内放行',
+        `writes=${writes} corks=${corks} normalBlocked=${normalBlocked} ctrlOk=${controlAllowed} ctrlHard=${controlHardBlocked}`,
+      );
+    }
+
+    // 22.2 ws-client 出站 bufferedAmount 背压保护
+    {
+      const wsClient22 = await import('../extension/src/ws-client.js');
+      const stateMod22 = await import('../extension/src/state.js');
+      const prevSocket = stateMod22.wsState.socket;
+      const prevWsGlobal = globalThis.WebSocket;
+      const sentFrames = [];
+      const mockSock = {
+        readyState: 1,
+        bufferedAmount: 20 * 1024 * 1024, // > 16MB soft cap, < 32MB hard cap
+        send(raw) {
+          sentFrames.push(JSON.parse(raw));
+        },
+      };
+      globalThis.WebSocket = { OPEN: 1 };
+      stateMod22.wsState.socket = mockSock;
+      try {
+        const ctrlOk = wsClient22.send({ type: 'pong', t: 1 }, mockSock);
+        const bigRpcRes = wsClient22.send({ id: 'rpc_bp_1', ok: true, result: { data: 'A'.repeat(8000) } }, mockSock);
+        const bpReply = sentFrames.find((m) => m.id === 'rpc_bp_1');
+        mockSock.bufferedAmount = 40 * 1024 * 1024; // > 32MB hard cap
+        const hardDrop = !wsClient22.send({ type: 'pong', t: 2 }, mockSock);
+        assert(
+          ctrlOk && !bigRpcRes && bpReply?.ok === false && bpReply?.errorCode === 'RPC_QUEUE_FULL' && hardDrop,
+          'ws-client 出站 bufferedAmount 超软上限时拦截大 RPC 并返回 RPC_QUEUE_FULL、控制帧放行、超硬上限拒发',
+          `ctrlOk=${ctrlOk} bigRpcRes=${bigRpcRes} bpCode=${bpReply?.errorCode} hardDrop=${hardDrop}`,
+        );
+      } finally {
+        stateMod22.wsState.socket = prevSocket;
+        globalThis.WebSocket = prevWsGlobal;
+      }
+    }
+
+    // 22.3 snapshotRefs / snapshotCache 跨 MV3 SW 休眠持久化与惰性恢复
+    {
+      const stateMod22 = await import('../extension/src/state.js');
+      const snapMod22 = await import('../extension/src/snapshot.js');
+      const prevChrome22 = globalThis.chrome;
+      const sessionBag = new Map();
+      const tabId22 = 2203;
+      globalThis.chrome = {
+        storage: {
+          session: {
+            get: async (key) => {
+              if (typeof key === 'string') return sessionBag.has(key) ? { [key]: sessionBag.get(key) } : {};
+              return {};
+            },
+            set: async (obj) => {
+              for (const [k, v] of Object.entries(obj || {})) sessionBag.set(k, v);
+            },
+            remove: async (keys) => {
+              const arr = Array.isArray(keys) ? keys : [keys];
+              for (const k of arr) sessionBag.delete(k);
+            },
+          },
+        },
+        tabs: {
+          get: async () => ({ id: tabId22, url: 'https://sw22.test/', discarded: false, frozen: false }),
+        },
+        scripting: {
+          executeScript: async () => [
+            {
+              frameId: 0,
+              result: {
+                url: 'https://sw22.test/',
+                title: 'SW22',
+                viewport: { w: 1280, h: 720 },
+                items: [
+                  { idx: 1, ref: 'e1', tag: 'button', role: 'button', text: 'Go', selector: '#go', inViewport: true, x: 50, y: 50, w: 60, h: 30 },
+                ],
+                totalFound: 1,
+                frameCount: 0,
+              },
+            },
+          ],
+        },
+      };
+      try {
+        const snap1 = await snapMod22.handleSnapshotRpc('dom.snapshot', { tabId: tabId22, max: 20, includeFrames: false });
+        // 等待 fire-and-forget session 持久化落盘（微任务）
+        await new Promise((r) => setTimeout(r, 20));
+        // 模拟 MV3 Service Worker 重启：清空内存 Map，保留 chrome.storage.session
+        stateMod22.snapshotRefs.delete(tabId22);
+        stateMod22.snapshotCache.delete(tabId22);
+        const resolvedAfterSleep = await snapMod22.handleSnapshotRpc('dom.resolveRef', { tabId: tabId22, ref: 'e1' });
+        const diffAfterSleep = await snapMod22.handleSnapshotRpc('dom.snapshot', {
+          tabId: tabId22,
+          max: 20,
+          includeFrames: false,
+          diff: true,
+        });
+        // keepRefs=true 保留 session，keepRefs=false 彻底清除 session
+        stateMod22.clearTabState(tabId22, { keepRefs: true });
+        await new Promise((r) => setTimeout(r, 10));
+        const keptAfterDetach = sessionBag.has(`ae_snap_tab_${tabId22}`);
+        stateMod22.clearTabState(tabId22, { keepRefs: false });
+        await new Promise((r) => setTimeout(r, 10));
+        const clearedOnClose = !sessionBag.has(`ae_snap_tab_${tabId22}`);
+        assert(
+          snap1?.items?.length === 1 &&
+            resolvedAfterSleep?.selector === '#go' &&
+            diffAfterSleep?.baseline === false &&
+            diffAfterSleep?.unchangedCount === 1 &&
+            keptAfterDetach &&
+            clearedOnClose,
+          'MV3 SW 休眠后 dom.resolveRef 与 dom.snapshot(diff) 从 chrome.storage.session 惰性无感恢复并随关页清理',
+          `ref=${resolvedAfterSleep?.selector} baseline=${diffAfterSleep?.baseline} unchanged=${diffAfterSleep?.unchangedCount} kept=${keptAfterDetach} cleared=${clearedOnClose}`,
+        );
+      } finally {
+        globalThis.chrome = prevChrome22;
+      }
+    }
+
+    // 22.4 light_net 总字符预算环形淘汰（防止 SPA 长期驻留吃爆页内内存）
+    {
+      const netMod22 = await import('../extension/src/network.js');
+      const prevWin22 = globalThis.window;
+      const prevLoc22 = globalThis.location;
+      const prevXhr22 = globalThis.XMLHttpRequest;
+      const fakeWin = {
+        fetch: async (url) => ({
+          status: 200,
+          ok: true,
+          headers: new Map([['content-type', 'application/json']]),
+          clone() {
+            return {
+              text: async () => JSON.stringify({ url, pad: 'B'.repeat(5000) }),
+            };
+          },
+        }),
+      };
+      globalThis.window = fakeWin;
+      globalThis.location = { href: 'https://net22.test/' };
+      globalThis.XMLHttpRequest = { prototype: { open() {}, send() {} } };
+      try {
+        const startRes = netMod22.pageLightNetInstallFunc({ max: 200, maxBodyChars: 6000, maxTotalChars: 24000, clear: true });
+        for (let i = 0; i < 12; i++) {
+          await fakeWin.fetch(`https://net22.test/api/item?i=${i}`);
+        }
+        await new Promise((r) => setTimeout(r, 30));
+        const readRes = netMod22.pageLightNetReadFunc({ clear: false });
+        // 再收紧预算且 clear=false，应立即触发修剪
+        netMod22.pageLightNetInstallFunc({ max: 200, maxBodyChars: 6000, maxTotalChars: 16384, clear: false });
+        const tightened = netMod22.pageLightNetReadFunc({ clear: true });
+        assert(
+          startRes.maxTotalChars === 24000 &&
+            readRes.totalChars <= 24000 &&
+            readRes.evictedByBudget >= 7 &&
+            readRes.items.length <= 5 &&
+            tightened.totalChars <= 16384 &&
+            tightened.items.length < readRes.items.length,
+          'light_net maxTotalChars 总预算自动 FIFO 淘汰并支持 clear=false 动态收紧',
+          `total=${readRes.totalChars} evicted=${readRes.evictedByBudget} count=${readRes.items.length} tightened=${tightened.totalChars}/${tightened.items.length}`,
+        );
+      } finally {
+        globalThis.window = prevWin22;
+        globalThis.location = prevLoc22;
+        globalThis.XMLHttpRequest = prevXhr22;
+      }
+    }
+
+    // 22.5 withFocusEmulation 卸载竞态：中途 detach 不得重挂 debugger 也不得关闭新会话模拟态
+    {
+      const stateMod22 = await import('../extension/src/state.js');
+      const actMod22 = await import('../extension/src/actions.js');
+      const prevChrome22 = globalThis.chrome;
+      const tabId22 = 2205;
+      let attachCalls = 0;
+      const focusCalls = [];
+      globalThis.chrome = {
+        debugger: {
+          attach: async () => {
+            attachCalls++;
+          },
+          detach: async () => {},
+          sendCommand: async ({ tabId }, method, params) => {
+            if (method === 'Emulation.setFocusEmulationEnabled') {
+              focusCalls.push({ tabId, enabled: params?.enabled });
+            }
+            return {};
+          },
+        },
+      };
+      try {
+        stateMod22.clearTabState(tabId22);
+        let releaseFirst;
+        const firstDone = actMod22.withFocusEmulation(
+          tabId22,
+          () => new Promise((r) => {
+            releaseFirst = r;
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        // 模拟中途 debugger 卸载，随后无重新附着直接结束 first
+        stateMod22.clearTabState(tabId22, { keepRefs: true });
+        const attachBeforeRelease = attachCalls;
+        releaseFirst('done1');
+        await firstDone;
+        const noReattach = attachCalls === attachBeforeRelease && focusCalls.filter((c) => c.enabled === false).length === 0;
+
+        // 模拟中途卸载后立刻进入新会话 entry2，旧会话结束不得关闭 entry2 的焦点模拟
+        focusCalls.length = 0;
+        let releaseA;
+        let releaseB;
+        const pA = actMod22.withFocusEmulation(tabId22, () => new Promise((r) => { releaseA = r; }));
+        await new Promise((r) => setTimeout(r, 15));
+        stateMod22.clearTabState(tabId22, { keepRefs: true });
+        const pB = actMod22.withFocusEmulation(tabId22, () => new Promise((r) => { releaseB = r; }));
+        await new Promise((r) => setTimeout(r, 15));
+        releaseA('A');
+        await pA;
+        const disableWhileBActive = focusCalls.filter((c) => c.enabled === false).length;
+        releaseB('B');
+        await pB;
+        const disableAfterB = focusCalls.filter((c) => c.enabled === false).length;
+        assert(
+          noReattach && disableWhileBActive === 0 && disableAfterB === 1,
+          'withFocusEmulation 卸载竞态：旧会话清理既不意外重挂 debugger 也不关闭新会话模拟态',
+          `noReattach=${noReattach} whileB=${disableWhileBActive} afterB=${disableAfterB}`,
+        );
+      } finally {
+        stateMod22.clearTabState(tabId22);
+        globalThis.chrome = prevChrome22;
+      }
+    }
+
+    // 22.6 本地 .m3u8 HLS + ffmpeg remux 端到端链路校验
+    {
+      const { spawnSync } = await import('node:child_process');
+      const ffProbe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8', timeout: 4000 });
+      if (ffProbe.status === 0) {
+        const hlsDir = join(TEST_STATE_DIR, 'hls_test');
+        mkdirSync(hlsDir, { recursive: true });
+        const tsPath = join(hlsDir, 'seg0.ts');
+        const outMp3 = join(hlsDir, 'out.mp3');
+        const genTs = spawnSync(
+          'ffmpeg',
+          ['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.4', '-c:a', 'aac', '-f', 'mpegts', tsPath],
+          { encoding: 'utf8', timeout: 8000 },
+        );
+        const tsBuf = genTs.status === 0 && existsSync(tsPath) ? readFileSync(tsPath) : null;
+        let hlsOk = false;
+        let hlsDetail = `genStatus=${genTs.status}`;
+        if (tsBuf && tsBuf.length > 500) {
+          const hlsSrv = http.createServer((req, res) => {
+            if (req.url === '/index.m3u8') {
+              res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' });
+              res.end('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.4,\nseg0.ts\n#EXT-X-ENDLIST\n');
+              return;
+            }
+            if (req.url === '/seg0.ts') {
+              res.writeHead(200, { 'content-type': 'video/mp2t' });
+              res.end(tsBuf);
+              return;
+            }
+            res.writeHead(404);
+            res.end();
+          });
+          await new Promise((r) => hlsSrv.listen(0, '127.0.0.1', r));
+          const hlsPort = hlsSrv.address().port;
+          try {
+            const remuxStatus = await new Promise((resolve) => {
+              const p = spawn(
+                'ffmpeg',
+                ['-y', '-protocol_whitelist', 'http,tcp,crypto', '-i', `http://127.0.0.1:${hlsPort}/index.m3u8`, '-vn', '-c:a', 'libmp3lame', '-b:a', '128k', outMp3],
+                { stdio: 'ignore' },
+              );
+              const t = setTimeout(() => {
+                try { p.kill('SIGKILL'); } catch {}
+                resolve('timeout');
+              }, 10000);
+              p.once('exit', (code) => {
+                clearTimeout(t);
+                resolve(code);
+              });
+              p.once('error', () => {
+                clearTimeout(t);
+                resolve('error');
+              });
+            });
+            const outSize = existsSync(outMp3) ? statSync(outMp3).size : 0;
+            hlsOk = remuxStatus === 0 && outSize > 1000;
+            hlsDetail = `remuxStatus=${remuxStatus} outSize=${outSize}`;
+          } finally {
+            await new Promise((r) => hlsSrv.close(r));
+          }
+        }
+        assert(hlsOk, '本地 .m3u8 HLS + ffmpeg remux 端到端转封装生成有效音频文件', hlsDetail);
+      } else {
+        console.log('  - skip 22.6: local ffmpeg not available');
       }
     }
   }

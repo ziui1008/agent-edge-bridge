@@ -16,7 +16,13 @@
     }
     .badge.primary { color: #128a3d; }
     .badge.standby { color: #b56b00; }
+    .badge.pending { color: #b56b00; }
     .badge.offline { color: #c22b2b; }
+    .pairing {
+      margin-top: 8px; padding: 8px 10px; border-radius: 6px;
+      background: #b56b0018; color: #9a5800; font-size: 12px; line-height: 1.5;
+    }
+    .pairing code { user-select: all; }
     .row { display: flex; justify-content: space-between; gap: 10px; padding: 3px 0; }
     .k { opacity: .62; white-space: nowrap; }
     .v { font-variant-numeric: tabular-nums; text-align: right; word-break: break-all; }
@@ -58,6 +64,7 @@
   <div class="row"><span class="k">活跃租约 / 在线端</span><span class="v" id="leases">…</span></div>
   <div class="row"><span class="k">已 attach 调试条</span><span class="v" id="att">…</span></div>
   <div class="row"><span class="k">桥地址</span><span class="v" id="ws">…</span></div>
+  <div id="pairingBox" class="pairing" hidden></div>
   <div id="err" class="err" hidden></div>
   <details id="recentErrBox" hidden>
     <summary>最近错误 (<span id="recentErrCount">0</span>)</summary>

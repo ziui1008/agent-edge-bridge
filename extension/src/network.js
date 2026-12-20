@@ -9,11 +9,13 @@ export const LIGHT_NET_METHODS = new Set([
   'net.lightList',
 ]);
 
-function pageLightNetInstallFunc(opts) {
+export function pageLightNetInstallFunc(opts) {
   const rawMax = Number(opts.max);
   const rawBody = Number(opts.maxBodyChars);
+  const rawTotal = Number(opts.maxTotalChars);
   const max = Math.max(10, Math.min(500, Number.isFinite(rawMax) && rawMax > 0 ? Math.trunc(rawMax) : 200));
   const maxBodyChars = Math.max(200, Math.min(32000, Number.isFinite(rawBody) && rawBody > 0 ? Math.trunc(rawBody) : 4000));
+  const maxTotalChars = Math.max(16384, Math.min(8000000, Number.isFinite(rawTotal) && rawTotal > 0 ? Math.trunc(rawTotal) : 2000000));
   const includeStatic = opts.includeStatic === true;
   const urlPattern = opts.filter ? String(opts.filter) : '';
   const staticRe = /\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|css|map)(?:\?|#|$)/i;
@@ -31,6 +33,9 @@ function pageLightNetInstallFunc(opts) {
       head: 0,
       max,
       maxBodyChars,
+      maxTotalChars,
+      totalChars: 0,
+      evictedByBudget: 0,
       includeStatic,
       urlPattern,
       urlRegex: null,
@@ -47,6 +52,7 @@ function pageLightNetInstallFunc(opts) {
 
   st.max = max;
   st.maxBodyChars = maxBodyChars;
+  st.maxTotalChars = maxTotalChars;
   st.includeStatic = includeStatic;
   st.urlPattern = urlPattern;
   st.urlPatternLower = urlPattern.toLowerCase();
@@ -61,7 +67,71 @@ function pageLightNetInstallFunc(opts) {
   if (opts.clear !== false) {
     st.items = [];
     st.head = 0;
+    st.totalChars = 0;
+    st.evictedByBudget = 0;
   }
+
+  const estimateItemChars = (item) => {
+    if (!item) return 0;
+    return (
+      (item.url ? item.url.length : 0) +
+      (item.reqBody ? item.reqBody.length : 0) +
+      (item.resBody ? item.resBody.length : 0) +
+      (item.error ? item.error.length : 0) +
+      128
+    );
+  };
+
+  const enforceBudgets = () => {
+    let head = st.head || 0;
+    while (st.items.length - head > st.max) {
+      const old = st.items[head];
+      if (old) st.totalChars = Math.max(0, (st.totalChars || 0) - (old.__chars || estimateItemChars(old)));
+      st.items[head] = undefined;
+      head++;
+    }
+    while ((st.totalChars || 0) > st.maxTotalChars && st.items.length - head > 1) {
+      const old = st.items[head];
+      if (old) st.totalChars = Math.max(0, (st.totalChars || 0) - (old.__chars || estimateItemChars(old)));
+      st.items[head] = undefined;
+      head++;
+      st.evictedByBudget = (st.evictedByBudget || 0) + 1;
+    }
+    if (head >= 64 && head * 2 >= st.items.length) {
+      st.items = st.items.slice(head);
+      head = 0;
+    }
+    st.head = head;
+  };
+  if (opts.clear === false) enforceBudgets();
+
+  const pushItem = (item) => {
+    const cost = estimateItemChars(item);
+    Object.defineProperty(item, '__chars', { value: cost, writable: true, enumerable: false, configurable: true });
+    st.items.push(item);
+    st.totalChars = (st.totalChars || 0) + cost;
+    enforceBudgets();
+  };
+
+  const updateItemBody = (item, field, value) => {
+    item[field] = value;
+    const prevCost = item.__chars || 0;
+    const nextCost = estimateItemChars(item);
+    item.__chars = nextCost;
+    // 仅当条目仍在活动环形窗口内时累计预算，防止已淘汰条目的异步回调污染 totalChars
+    const head = st.head || 0;
+    let active = false;
+    for (let i = st.items.length - 1; i >= head; i--) {
+      if (st.items[i] === item) {
+        active = true;
+        break;
+      }
+    }
+    if (active) {
+      st.totalChars = Math.max(0, (st.totalChars || 0) + (nextCost - prevCost));
+      enforceBudgets();
+    }
+  };
 
   const shouldCapture = (url) => {
     const s = String(url || '');
@@ -75,20 +145,6 @@ function pageLightNetInstallFunc(opts) {
       }
     }
     return true;
-  };
-
-  const pushItem = (item) => {
-    st.items.push(item);
-    let head = st.head || 0;
-    while (st.items.length - head > st.max) {
-      st.items[head] = undefined;
-      head++;
-    }
-    if (head >= st.max && head * 2 >= st.items.length) {
-      st.items = st.items.slice(head);
-      head = 0;
-    }
-    st.head = head;
   };
 
   const previewBody = (body) => {
@@ -181,7 +237,7 @@ function pageLightNetInstallFunc(opts) {
                       }
                     }
                     acc += decoder.decode();
-                    entry.resBody = acc.slice(0, st.maxBodyChars);
+                    updateItemBody(entry, 'resBody', acc.slice(0, st.maxBodyChars));
                   } catch {
                     /* ignore stream read error */
                   } finally {
@@ -192,7 +248,7 @@ function pageLightNetInstallFunc(opts) {
                 cloned
                   .text()
                   .then((txt) => {
-                    entry.resBody = String(txt || '').slice(0, st.maxBodyChars);
+                    updateItemBody(entry, 'resBody', String(txt || '').slice(0, st.maxBodyChars));
                   })
                   .catch(() => {});
               }
@@ -264,7 +320,7 @@ function pageLightNetInstallFunc(opts) {
             entry.contentType = String(this.getResponseHeader('content-type') || '').slice(0, 120);
             if (!errMsg && (!this.responseType || this.responseType === 'text' || this.responseType === 'json')) {
               const raw = this.responseType === 'json' ? JSON.stringify(this.response) : this.responseText;
-              if (raw != null) entry.resBody = String(raw).slice(0, st.maxBodyChars);
+              if (raw != null) updateItemBody(entry, 'resBody', String(raw).slice(0, st.maxBodyChars));
             }
           } catch {
             /* ignore */
@@ -286,7 +342,14 @@ function pageLightNetInstallFunc(opts) {
   }
 
   st.enabled = true;
-  return { capturing: true, zeroYellowBar: true, max: st.max, maxBodyChars: st.maxBodyChars, includeStatic: st.includeStatic };
+  return {
+    capturing: true,
+    zeroYellowBar: true,
+    max: st.max,
+    maxBodyChars: st.maxBodyChars,
+    maxTotalChars: st.maxTotalChars,
+    includeStatic: st.includeStatic,
+  };
 }
 
 function pageLightNetStopFunc(opts) {
@@ -319,20 +382,27 @@ function pageLightNetStopFunc(opts) {
   if (opts && opts.clear === true) {
     st.items = [];
     st.head = 0;
+    st.totalChars = 0;
+    st.evictedByBudget = 0;
   }
   return { capturing: false, zeroYellowBar: true, count };
 }
 
-function pageLightNetReadFunc(opts) {
+export function pageLightNetReadFunc(opts) {
   const st = window.__agentEdgeLightNet;
-  if (!st) return { capturing: false, zeroYellowBar: true, count: 0, items: [] };
+  if (!st) return { capturing: false, zeroYellowBar: true, count: 0, items: [], totalChars: 0, maxTotalChars: 2000000, evictedByBudget: 0 };
   const head = st.head || 0;
   const raw = Array.isArray(st.items) ? st.items.slice(head) : [];
+  const totalChars = st.totalChars || 0;
+  const maxTotalChars = st.maxTotalChars || 2000000;
+  const evictedByBudget = st.evictedByBudget || 0;
   if (opts && opts.clear === true) {
     st.items = [];
     st.head = 0;
+    st.totalChars = 0;
+    st.evictedByBudget = 0;
   }
-  return { capturing: !!st.enabled, zeroYellowBar: true, items: raw };
+  return { capturing: !!st.enabled, zeroYellowBar: true, items: raw, totalChars, maxTotalChars, evictedByBudget };
 }
 
 export async function handleLightNetRpc(method, params) {
@@ -349,6 +419,13 @@ export async function handleLightNetRpc(method, params) {
         strict: true,
         name: 'maxBodyChars',
       });
+      const maxTotalChars = parseBoundedInt(params.maxTotalChars, {
+        defaultVal: 2000000,
+        min: 16384,
+        max: 8000000,
+        strict: true,
+        name: 'maxTotalChars',
+      });
       const r = await execLight(
         tabId,
         pageLightNetInstallFunc,
@@ -356,6 +433,7 @@ export async function handleLightNetRpc(method, params) {
           {
             max,
             maxBodyChars,
+            maxTotalChars,
             includeStatic: params.includeStatic === true,
             filter: params.filter || '',
             clear: params.clear !== false,
@@ -363,7 +441,10 @@ export async function handleLightNetRpc(method, params) {
         ],
         'MAIN',
       );
-      return { tabId, ...(r || { capturing: true, zeroYellowBar: true, max, maxBodyChars, includeStatic: params.includeStatic === true }) };
+      return {
+        tabId,
+        ...(r || { capturing: true, zeroYellowBar: true, max, maxBodyChars, maxTotalChars, includeStatic: params.includeStatic === true }),
+      };
     }
 
     case 'net.lightStop': {
@@ -412,6 +493,9 @@ export async function handleLightNetRpc(method, params) {
         zeroYellowBar: true,
         count: sliced.length,
         totalMatched: items.length,
+        totalChars: r.totalChars || 0,
+        maxTotalChars: r.maxTotalChars || 2000000,
+        evictedByBudget: r.evictedByBudget || 0,
         items: sliced,
       };
     }

@@ -225,7 +225,7 @@ function runWizard(args) {
 }
 
 function printHelp() {
-  console.log(`Agent Edge Bridge CLI (v2.2.2-alpha)
+  console.log(`Agent Edge Bridge CLI (v2.2.3)
 
 用法：
   agent-edge-bridge init [选项]          一键导出扩展、生成本机令牌、配置 MCP 客户端与开机自启

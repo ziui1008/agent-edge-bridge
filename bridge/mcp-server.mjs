@@ -81,7 +81,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.2-alpha' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.2.3' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
