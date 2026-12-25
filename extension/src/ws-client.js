@@ -166,9 +166,10 @@ export async function loadConfig({ force = false } = {}) {
   if (!force && configPromise) return configPromise;
   const p = (async () => {
     try {
-      const data = await chrome.storage.local.get(['wsUrl', 'clientId', 'bridgeToken']);
+      const data = await chrome.storage.local.get(['wsUrl', 'clientId', 'bridgeToken', 'autoTabGroup']);
       if (data.wsUrl) wsState.wsUrl = data.wsUrl;
       if (typeof data.bridgeToken === 'string') wsState.token = data.bridgeToken.trim();
+      wsState.autoTabGroup = !!data.autoTabGroup;
       if (data.clientId) {
         wsState.clientId = data.clientId;
       } else {
@@ -298,6 +299,7 @@ export function connect() {
         clientId: wsState.clientId || 'ext',
         ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
         version: manifestVer,
+        autoTabGroup: !!wsState.autoTabGroup,
         ...(authProof ? { authProof } : {}),
       },
       sock,
@@ -445,6 +447,7 @@ export function getStatusSnapshot() {
     clientId: wsState.clientId || 'ext',
     wsUrl: wsState.wsUrl,
     hasToken: !!wsState.token,
+    autoTabGroup: !!wsState.autoTabGroup,
     connected: !!(wsState.socket && wsState.socket.readyState === WebSocket.OPEN),
     authState: wsState.authState || 'unknown',
     pairingHint: wsState.pairingHint || '',
@@ -476,4 +479,16 @@ export async function setTokenAndReconnect(token) {
     /* ignore */
   }
   forceReconnect('');
+}
+
+export async function setAutoTabGroup(enabled) {
+  await ensureConfigLoaded();
+  wsState.autoTabGroup = !!enabled;
+  try {
+    await chrome.storage.local.set({ autoTabGroup: wsState.autoTabGroup });
+  } catch {
+    /* ignore */
+  }
+  send({ type: 'config.update', autoTabGroup: wsState.autoTabGroup });
+  return { autoTabGroup: wsState.autoTabGroup };
 }

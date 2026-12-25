@@ -1,4 +1,4 @@
-// fs-utils.mjs — 跨平台（含 Windows 杀毒锁与跨卷 EXDEV）原子文件移动辅助（零依赖 v2.2.2）
+// fs-utils.mjs — 跨平台（含 Windows 杀毒锁与跨卷 EXDEV）原子文件移动辅助（零依赖 v2.3.0）
 
 import { copyFileSync, existsSync, renameSync, unlinkSync } from 'node:fs';
 

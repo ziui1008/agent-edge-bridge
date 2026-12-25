@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.2.2）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.3.0）
 //
 // 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
 // 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
@@ -86,6 +86,14 @@ import {
   releaseTab,
   renewLease,
   listLeases,
+  groupTabs,
+  ungroupTabs,
+  listTabGroups,
+  recorderStart,
+  recorderStop,
+  recorderStatus,
+  recorderExport,
+  recorderClear,
   setDefaultAgentId,
   setDefaultClientId,
   setDefaultBrowser,
@@ -141,6 +149,7 @@ const VALUE_FLAGS = new Set([
   'platform', 'port', 'http', 'prefer-browser', 'auth-mode', 'click-count',
   'pattern-type', 'mock-action', 'action', 'request-headers', 'override-url', 'override-method', 'rich-mode',
   'from-sel', 'to-sel', 'from-ref', 'to-ref', 'any-of', 'shadow-path',
+  'group-title', 'group-color', 'group-id', 'title', 'color', 'out',
 ]);
 
 function parseArgs(args) {
@@ -703,16 +712,18 @@ const cmds = {
     } else if (tokSt.exists && !tokSt.modeOk) {
       push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
     } else {
-      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.2.2 首次启动时自动创建）`);
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.3.0 首次启动时自动创建）`);
     }
 
     let h = null;
     try {
       h = await health();
+      const bridgeMismatch = !!(h && h.ok && manifestVer && h.version && h.version !== manifestVer);
       push(
         'bridge_service',
-        h && h.ok ? 'pass' : 'fail',
-        `v${h.version} pid=${h.pid} ws=${h.wsPort} http=${h.httpPort} auth=${h.authMode || 'v1'} rss=${h.memoryRssMB}MB uptime=${h.uptimeSec}s`,
+        !h || !h.ok ? 'fail' : bridgeMismatch ? 'warn' : 'pass',
+        `v${h.version} pid=${h.pid} ws=${h.wsPort} http=${h.httpPort} auth=${h.authMode || 'v1'} rss=${h.memoryRssMB}MB uptime=${h.uptimeSec}s${bridgeMismatch ? `（磁盘版本为 v${manifestVer}）` : ''}`,
+        bridgeMismatch ? '运行 edge-ctl restart 重启本地桥以加载最新版本' : '',
       );
       if (h && Array.isArray(h.apiVersions) && h.apiVersions.includes('v2')) {
         try {
@@ -825,7 +836,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.2.3) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.3.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -894,7 +905,8 @@ const cmds = {
     if (flags.active) tabId = 'active';
     else if (pos[0] && /^\d+$/.test(pos[0])) tabId = Number(pos[0]);
     const url = flags.url || (pos[0] && !/^\d+$/.test(pos[0]) ? pos[0] : null);
-    if (!tabId && !url) die('用法: edge-ctl claim <tabId | --url <url> | --active> [--agent id] [--ttl ms] [--label name] [--force]');
+    if (!tabId && !url) die('用法: edge-ctl claim <tabId | --url <url> | --active> [--agent id] [--ttl ms] [--label name] [--group|--no-group] [--group-title t] [--group-color c] [--collapsed] [--force]');
+    const groupFlag = flags['no-group'] ? false : flags.group ? true : undefined;
     const res = await claimTab({
       tabId,
       url,
@@ -903,6 +915,10 @@ const cmds = {
       ttlMs: flags.ttl != null ? Number(flags.ttl) : null,
       force: !!flags.force,
       label: flags.label || '',
+      ...(groupFlag !== undefined ? { group: groupFlag } : {}),
+      ...(flags['group-title'] ? { groupTitle: optStrFlag(flags, 'group-title') } : {}),
+      ...(flags['group-color'] ? { groupColor: optStrFlag(flags, 'group-color') } : {}),
+      ...(flags.collapsed !== undefined ? { collapsed: !!flags.collapsed } : {}),
     });
     console.log(JSON.stringify(res, null, 2));
   },
@@ -918,7 +934,7 @@ const cmds = {
     if (hasExplicitTarget) {
       tabId = (await resolveTabFromArgs(pos, flags)).tabId;
     } else if (!flags.all && !effAgent && !flags.force) {
-      die('用法: edge-ctl release <tabId | --active | --url <regex> | --all> [--agent id] [--close] [--force]');
+      die('用法: edge-ctl release <tabId | --active | --url <regex> | --all> [--agent id] [--close] [--no-ungroup] [--force]');
     }
     const res = await releaseTab({
       tabId,
@@ -926,8 +942,91 @@ const cmds = {
       all: !!flags.all || !hasExplicitTarget,
       close: !!flags.close,
       force: !!flags.force,
+      ...(flags['no-ungroup'] ? { ungroup: false } : {}),
     });
     console.log(JSON.stringify(res, null, 2));
+  },
+
+  async group() {
+    await ensureReady({ autoStart: true });
+    const numIds = pos.filter((x) => /^\d+$/.test(x)).map(Number);
+    let tabId = null;
+    if (!numIds.length) {
+      tabId = (await resolveTabFromArgs(pos, flags)).tabId;
+    }
+    const res = await groupTabs({
+      ...(numIds.length ? { tabIds: numIds } : { tabId }),
+      ...(flags['group-id'] != null ? { groupId: optNumFlag(flags, 'group-id', { integer: true, min: 0 }) } : {}),
+      ...(flags.title || flags['group-title'] ? { title: optStrFlag(flags, flags.title ? 'title' : 'group-title') } : {}),
+      ...(flags.label ? { label: optStrFlag(flags, 'label') } : {}),
+      ...(flags.agent || leadingAgent ? { agentId: String(flags.agent || leadingAgent) } : {}),
+      ...(flags.color || flags['group-color'] ? { color: optStrFlag(flags, flags.color ? 'color' : 'group-color') } : {}),
+      ...(flags.collapsed !== undefined ? { collapsed: !!flags.collapsed } : {}),
+      reuseByTitle: !flags['no-reuse'],
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async ungroup() {
+    await ensureReady({ autoStart: true });
+    const numIds = pos.filter((x) => /^\d+$/.test(x)).map(Number);
+    let tabId = null;
+    if (!numIds.length) {
+      tabId = (await resolveTabFromArgs(pos, flags)).tabId;
+    }
+    const res = await ungroupTabs(numIds.length ? { tabIds: numIds } : { tabId });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async groups() {
+    await ensureReady({ autoStart: true });
+    const res = await listTabGroups({
+      ...(flags.title ? { title: optStrFlag(flags, 'title') } : {}),
+      ...(flags.color ? { color: optStrFlag(flags, 'color') } : {}),
+    });
+    console.log(JSON.stringify(res, null, 2));
+  },
+
+  async record() {
+    await ensureReady({ autoStart: true });
+    const sub = String(pos[0] || 'status').toLowerCase();
+    if (sub === 'start') {
+      const restPos = pos.slice(1);
+      let tabId = 'active';
+      if (restPos.length || flags.url || flags.active) {
+        tabId = (await resolveTabFromArgs(restPos, flags)).tabId;
+      }
+      const res = await recorderStart({ tabId, reset: !flags.append, includeStartNav: !flags['no-nav'] });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    if (sub === 'stop') {
+      console.log(JSON.stringify(await recorderStop(), null, 2));
+      return;
+    }
+    if (sub === 'clear') {
+      console.log(JSON.stringify(await recorderClear(), null, 2));
+      return;
+    }
+    if (sub === 'export') {
+      const fmt = flags.format ? optStrFlag(flags, 'format') : 'mcp';
+      const res = await recorderExport({ format: fmt });
+      if (flags.out) {
+        const outPath = optStrFlag(flags, 'out');
+        writeFileSync(outPath, res.json + '\n', 'utf8');
+        console.log(JSON.stringify({ ok: true, format: res.format, count: res.count, out: outPath }, null, 2));
+      } else if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.json);
+      }
+      return;
+    }
+    if (sub === 'status') {
+      console.log(JSON.stringify(await recorderStatus(), null, 2));
+      return;
+    }
+    die('用法: edge-ctl record <start [tab] [--append] [--no-nav] | stop | status | export [--format mcp|batch] [--out file.json] | clear>');
   },
 
   async renew() {
@@ -1816,7 +1915,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.2.3) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.3.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 
@@ -1825,7 +1924,9 @@ if (!fn) {
   service <install|status|uninstall|render> [--platform win32|darwin|linux] [--json]
   token [status|show|path|ensure|rotate] [--json] | allow-ext [list|add <id>|remove <id>|pin-connected|tofu on|off|clear]
   start | stop | restart | tabs [--json] | open <url> [--bg] | close <id...> | --blanks
-  claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] | release [tabId] --agent <id> [--close] | leases
+  claim <tabId | --url <url>> --agent <id> [--ttl ms] [--label name] [--group|--no-group] [--group-title t] [--group-color c] | release [tabId] --agent <id> [--close] [--no-ungroup] | leases
+  group <tabId...> [--title t] [--color c] [--collapsed] | ungroup <tabId...> | groups [--title t] [--color c]
+  record <start [tab] | stop | status | export [--format mcp|batch] [--out f.json] | clear>
   activate <tab> | focus <tab> | detach <tab> | --all
   back <tab> | forward <tab> | reload <tab> [--hard]
 

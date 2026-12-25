@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.2.2）
+// pack-extension.mjs — 纯 Node.js 零依赖 MV3 扩展打包与商店合规校验（v2.3.0）
 //
 // 生成标准 ZIP 压缩包（DEFLATE / CRC32）与 SHA256SUMS.txt，可用于 Chrome Web Store /
 // Microsoft Edge Add-ons / GitHub Release，不依赖外部 zip/powershell 工具。
@@ -155,12 +155,14 @@ export function collectExtensionFiles(extensionDir) {
 }
 
 export function packExtension({
-  extensionDir = join(ROOT, 'extension'),
+  extensionDir = '',
+  extDir = '',
   outDir = join(ROOT, 'dist'),
   outFile = '',
   checkOnly = false,
 } = {}) {
-  const { manifest, entries } = collectExtensionFiles(extensionDir);
+  const resolvedExtDir = extensionDir || extDir || join(ROOT, 'extension');
+  const { manifest, entries } = collectExtensionFiles(resolvedExtDir);
   const zipBuf = buildZipBuffer(entries);
   const sha256 = createHash('sha256').update(zipBuf).digest('hex');
   const displayVersion = manifest.version_name || manifest.version;

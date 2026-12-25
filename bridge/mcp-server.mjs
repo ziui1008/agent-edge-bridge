@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.2.2）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.3.0）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -66,6 +66,9 @@ import {
   renewLease,
   releaseTab,
   listLeases,
+  groupTabs,
+  ungroupTabs,
+  listTabGroups,
   setDefaultAgentId,
   closeTabs,
   closeBlankTabs,
@@ -81,7 +84,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.2.3' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.3.0' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {
@@ -151,17 +154,28 @@ const TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'health', 'trace', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'renew', 'release', 'leases'],
-          description: 'Defaults to "list". Use "trace" for bridge RPC latency/error ring buffer; "claim"/"renew"/"release"/"leases" for multi-agent tab ownership; "detach_all" removes all yellow debugging bars.',
+          enum: ['list', 'health', 'trace', 'open', 'close', 'close_blanks', 'activate', 'focus', 'back', 'forward', 'reload', 'detach', 'detach_all', 'claim', 'renew', 'release', 'leases', 'group', 'ungroup', 'groups'],
+          description: 'Defaults to "list". Use "trace" for bridge RPC latency/error ring buffer; "claim"/"renew"/"release"/"leases" for multi-agent tab ownership; "group"/"ungroup"/"groups" for chrome.tabGroups AI task grouping; "detach_all" removes all yellow debugging bars.',
         },
         tab: { type: ['string', 'number'], description: 'Target tabId, "active", or "url:<regex>".' },
-        tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close".' },
+        tabIds: { type: 'array', items: { type: 'number' }, description: 'Tab IDs for action="close", "group", or "ungroup".' },
         url: { type: 'string', description: 'URL for action="open" or action="claim".' },
         background: { type: 'boolean', description: 'Open tab in background (for claim, defaults to true unless explicitly false).' },
         agentId: { type: 'string', description: 'Optional agent ID override for claim/release/leases (defaults to this MCP process ID).' },
         ttlMs: { type: 'integer', description: 'Lease TTL in ms for action="claim" (default 600000).' },
         force: { type: 'boolean', description: 'Force claim or release even if owned by another agent.' },
         label: { type: 'string', description: 'Optional label stored with the tab lease.' },
+        group: { type: 'boolean', description: 'For action="claim": explicitly enable (true) or disable (false) automatic AI tab grouping via chrome.tabGroups.' },
+        groupTitle: { type: 'string', description: 'Optional tab group title for action="claim" or "group" (defaults to "Agent: <label|agentId>").' },
+        groupColor: {
+          type: 'string',
+          enum: ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'],
+          description: 'Optional tab group color for action="claim", "group", or "groups" filter.',
+        },
+        groupId: { type: 'integer', description: 'Optional existing groupId for action="group".' },
+        collapsed: { type: 'boolean', description: 'Collapse or expand the tab group for action="claim" or "group".' },
+        reuseByTitle: { type: 'boolean', description: 'For action="group", reuse an existing group with the same title in the window (default true).' },
+        ungroup: { type: 'boolean', description: 'For action="release" (when close=false), whether to ungroup previously grouped tabs (default true).' },
         close: { type: 'boolean', description: 'For action="release", also close the released tab(s).' },
         ignoreCache: { type: 'boolean', description: 'Bypass cache for action="reload".' },
         autoStart: { type: 'boolean', description: 'For action="health", whether to auto-start bridge if offline (default false).' },
@@ -818,6 +832,35 @@ async function handleToolCall(name, args = {}) {
       }
       if (action === 'detach_all') return await detachAll();
       if (action === 'leases') return await listLeases({ agentId: args.agentId || '' });
+      if (action === 'groups') {
+        return await listTabGroups({
+          title: args.groupTitle || '',
+          color: args.groupColor || '',
+        });
+      }
+      if (action === 'group') {
+        const ids = Array.isArray(args.tabIds) && args.tabIds.length ? args.tabIds : null;
+        const singleId = !ids ? await resolveTabFast(args.tab ?? 'active') : null;
+        return await groupTabs({
+          ...(singleId != null ? { tabId: singleId } : {}),
+          ...(ids ? { tabIds: ids } : {}),
+          ...(args.groupId != null ? { groupId: Number(args.groupId) } : {}),
+          ...(args.groupTitle !== undefined ? { title: args.groupTitle } : {}),
+          ...(args.label !== undefined ? { label: args.label } : {}),
+          agentId: args.agentId || AGENT_ID,
+          ...(args.groupColor !== undefined ? { color: args.groupColor } : {}),
+          ...(args.collapsed !== undefined ? { collapsed: !!args.collapsed } : {}),
+          reuseByTitle: args.reuseByTitle !== false,
+        });
+      }
+      if (action === 'ungroup') {
+        const ids = Array.isArray(args.tabIds) && args.tabIds.length ? args.tabIds : null;
+        const singleId = !ids ? await resolveTabFast(args.tab ?? 'active') : null;
+        return await ungroupTabs({
+          ...(singleId != null ? { tabId: singleId } : {}),
+          ...(ids ? { tabIds: ids } : {}),
+        });
+      }
       if (action === 'claim') {
         const targetTabId =
           args.tab != null && args.tab !== 'active' && args.tab !== '--active'
@@ -833,6 +876,10 @@ async function handleToolCall(name, args = {}) {
           ttlMs: args.ttlMs != null ? Number(args.ttlMs) : null,
           force: !!args.force,
           label: args.label || '',
+          ...(args.group !== undefined ? { group: !!args.group } : {}),
+          ...(args.groupTitle ? { groupTitle: args.groupTitle } : {}),
+          ...(args.groupColor ? { groupColor: args.groupColor } : {}),
+          ...(args.collapsed !== undefined ? { collapsed: !!args.collapsed } : {}),
         });
       }
       if (action === 'renew') {
@@ -852,6 +899,7 @@ async function handleToolCall(name, args = {}) {
           all: args.tab == null,
           close: !!args.close,
           force: !!args.force,
+          ...(args.ungroup !== undefined ? { ungroup: !!args.ungroup } : {}),
         });
       }
 
@@ -1166,7 +1214,7 @@ function isIdempotentToolCall(name, args = {}) {
   }
   if (name === 'edge_tabs') {
     const a = String(args.action || 'list');
-    return a === 'list' || a === 'health' || a === 'leases' || a === 'trace';
+    return a === 'list' || a === 'health' || a === 'leases' || a === 'trace' || a === 'groups';
   }
   if (name === 'edge_net') {
     const a = String(args.action || '');

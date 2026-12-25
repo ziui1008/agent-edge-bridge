@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.2.3 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes, contenteditable), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture & ffmpeg remux, multi-agent concurrent tab leases, Challenge-Response WS auth & isolated pairing quarantine, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.3.0 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes, contenteditable), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], Popup zero-bar action recorder (export MCP steps[] / CLI batch), AI task chrome.tabGroups auto-grouping, zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture & ffmpeg remux, multi-agent concurrent tab leases, Challenge-Response WS auth & isolated pairing quarantine, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.2.3）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.3.0）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。
@@ -53,17 +53,18 @@ description: Controls the user's real, already-logged-in Edge (edge-bridge) or C
   - **Edge**：MCP 用 `edge-bridge`（建议配置 `BRIDGE_BROWSER=edge`）；CLI 直接 `edge-ctl ...` 或 `--browser edge`。
   - **Chrome**：MCP 用 `chrome-bridge`（建议配置 `BRIDGE_BROWSER=chrome`）；CLI 用 `edge-ctl --browser chrome ...`（多 Profile 可加 `--client <id>`）。
   - 两者共享 `127.0.0.1:9223/9224`，Edge 上线自动为主连接且不踢 Chrome；指定离线浏览器时直接报错，绝不静默串台。
-- **同窗口多 Agent 并发铁律**：
-  1. `edge_tabs(action="claim", url="...", background=true)`（CLI `edge-ctl claim --url "..." --agent <id>`）：后台静默开页、上锁并设 `autoDiscardable: false` 防休眠；
+- **同窗口多 Agent 并发铁律（含可选 AI 任务标签组）**：
+  1. `edge_tabs(action="claim", url="...", background=true)`（可选 `group=true`, `groupTitle="Agent: 研究"`, `groupColor="cyan"`；或在扩展 Popup 勾选「认领自动归入 AI 标签组」/ 桥接传 `--auto-tab-group` 全局开启；CLI `edge-ctl claim --url "..." --agent <id> --group`）：后台静默开页、上锁、自动归组并设 `autoDiscardable: false` 防休眠；
   2. 后续全部调用**显式传 `tabId`**（**禁止用 `"active"`**，命中他人租约会触发 `409` 拦截）；不同 `tabId` 全并发，同 `tabId` 写操作自动串行；
-  3. 结束必调 `edge_tabs(action="release", tab=T, close=true)` 释放。
+  3. 结束必调 `edge_tabs(action="release", tab=T, close=true)` 释放（`close=false` 时默认自动移出标签组，传 `ungroup=false` 可保留分组）。
+- **零黄条动作录制（Popup / CLI → `steps[]`）**：在扩展 Popup 点击「开始录制」（或 `edge-ctl record start`），在网页上示范一遍点击/填表/下拉/回车/跳转后停止录制（密码框自动脱敏为 `<PASSWORD_REDACTED>`），一键复制为 MCP `edge_act(steps=[...])` 或 CLI `edge-ctl batch` JSON 即可重复回放。
 - **休眠 / 冻结标签页分级唤醒**：`edge_tabs(action="list")` 返回 `discarded`、`frozen`、`autoDiscardable`。`frozen` 标签页会自动无损瞬切唤醒并恢复焦点（不丢表单）；`discarded` 默认 `<500ms` 快速失败报 `TAB_DISCARDED`，**确认重载安全后再传 `wake: true`（CLI `--wake`）重试**。
 
 ## 4. 10 个 MCP 工具速查矩阵
 
 | 工具 | 核心场景 |
 | --- | --- |
-| `edge_tabs` | `list`（含休眠态）· `health` · `trace`（近 200 条 RPC 耗时/错误）· `open`/`close`/`close_blanks` · `activate`/`focus`/`back`/`forward`/`reload` · `claim`/`renew`/`release`/`leases` · `detach`/`detach_all` |
+| `edge_tabs` | `list`（含休眠态与 `groupId`）· `health` · `trace`（近 200 条 RPC 耗时/错误）· `open`/`close`/`close_blanks` · `activate`/`focus`/`back`/`forward`/`reload` · `claim`/`renew`/`release`/`leases` · `group`/`ungroup`/`groups`（AI 任务标签组）· `detach`/`detach_all` |
 | `edge_read` | 零黄条 `read` · `snapshot`（`diff` / `locator` / `viewportOnly` / `rootSelector`）· `fetch` · `storage` · `cookies` |
 | `edge_act` | 单步或 `steps[]` 批量交互：`nav` · `fill`/`fill_ref` · `select` · `dom_click` · `click*`/`hover*` · `drag` · `upload` · `type` · `press` · `scroll` · `wait` · `dialog_*` · `storage_set` · `detach` |
 | `edge_shot` | 稳态截图（`mark=true` / `ref` / `selector` / `clip` / `fullPage` / `jpeg`）或导出 PDF（`format="pdf"`） |

@@ -1,6 +1,6 @@
 # Browser Extension Store Submission Guide (Chrome Web Store & Microsoft Edge Add-ons)
 
-This document provides the complete compliance checklist, store listing copy (`en-US` & `zh-CN`), permission justifications, asset specifications, and reviewer verification steps for publishing **Agent Edge Bridge (v2.2.3)** to the **Chrome Web Store** and **Microsoft Edge Add-ons**.
+This document provides the complete compliance checklist, store listing copy (`en-US` & `zh-CN`), permission justifications, asset specifications, and reviewer verification steps for publishing **Agent Edge Bridge (v2.3.0)** to the **Chrome Web Store** and **Microsoft Edge Add-ons**.
 
 ---
 
@@ -15,12 +15,12 @@ npx -y agent-edge-bridge pack-extension
 ```
 
 Outputs:
-- `dist/agent-edge-bridge-extension-v2.2.3.zip` (16 clean MV3 files, 97,303 bytes)
+- `dist/agent-edge-bridge-extension-v2.3.0.zip` (17 clean MV3 files, 109,478 bytes)
 - `dist/SHA256SUMS.txt`
 
 Metadata read from `extension/manifest.json`:
 - **Name**: `Agent Edge Bridge` (17 chars; limit 75)
-- **Version**: `2.2.3` (Manifest V3)
+- **Version**: `2.3.0` (Manifest V3)
 - **Short Summary**: `Local-only bridge that lets local AI agents drive this browser over CDP (chrome.debugger) and lightweight scripting.` (116 chars; limit 132)
 - **Category**: `Developer Tools`
 - **Privacy Policy URL**: `https://github.com/ziui1008/agent-edge-bridge/blob/main/docs/PRIVACY.md`
@@ -40,9 +40,10 @@ Metadata read from `extension/manifest.json`:
 | Permission | Store Reviewer Justification |
 | --- | --- |
 | `debugger` | Used strictly on demand when a local agent explicitly invokes CDP-only actions: trusted mouse/keyboard events, full-page or element screenshots, PDF printing, CDP `Fetch` request mocking, or deep network/console capture. Read-only DOM inspection, Snapshot 3.0, and form filling use `chrome.scripting` instead so `chrome.debugger` is never attached unnecessarily, and users can detach all debugger sessions with one click in the popup. |
-| `tabs` | Used to list open tabs (including URL, title, and `discarded`/`frozen` status for tiered tab wakeup), create, focus, or close tabs requested by the user's local agent, and automatically release per-tab concurrency leases when a tab is closed. |
-| `scripting` | Used to run self-contained, packaged functions inside user-selected tabs for zero-yellow-bar DOM reading, Snapshot 3.0 interactive element indexing (including Shadow DOM and same-origin iframes), Vue/React-compatible form filling, and opt-in main-world Fetch/XHR light network observation. |
-| `storage` | Used via `chrome.storage.local` to persist the user's local bridge WebSocket URL (default `ws://127.0.0.1:9223`), a locally generated anonymous `clientId` for multi-browser routing, and an optional local pairing token, and via in-memory `chrome.storage.session` to preserve short-lived Snapshot element refs/diff baselines across MV3 service worker suspension (cleared on tab close or browser exit). |
+| `tabs` | Used to list open tabs (including URL, title, `groupId`, and `discarded`/`frozen` status for tiered tab wakeup), create, focus, group/ungroup, or close tabs requested by the user's local agent, and automatically release per-tab concurrency leases when a tab is closed. |
+| `tabGroups` | Used strictly when the user opts into AI task tab grouping (via the popup toggle, `--auto-tab-group`, or explicit `tab.claim`/`tab.group` parameters) to create, title, color-code, reuse, and list browser tab groups so users can visually distinguish agent-managed tabs from personal tabs. |
+| `scripting` | Used to run self-contained, packaged functions inside user-selected tabs for zero-yellow-bar DOM reading, Snapshot 3.0 interactive element indexing (including Shadow DOM and same-origin iframes), Vue/React-compatible form filling, opt-in main-world Fetch/XHR light network observation, and the user-initiated zero-yellow-bar Popup Action Recorder (`steps[]` export). |
+| `storage` | Used via `chrome.storage.local` to persist the user's local bridge WebSocket URL (default `ws://127.0.0.1:9223`), a locally generated anonymous `clientId` for multi-browser routing, the optional AI tab-group toggle, and an optional local pairing token, and via in-memory `chrome.storage.session` to preserve short-lived Snapshot element refs/diff baselines and active action-recorder steps across MV3 service worker suspension (cleared on tab close or browser exit). |
 | `alarms` | Used to maintain a lightweight 30-second periodic alarm so the Manifest V3 service worker automatically reconnects to the user's local bridge (`127.0.0.1:9223`) after browser idle or OS sleep/resume. |
 | `downloads` | Used when the user's local agent explicitly invokes audio capture or authenticated file download tools. Files are saved exclusively inside isolated subdirectories (`Downloads/agent_edge_audio/` and `Downloads/agent_edge_downloads/`), and `chrome.downloads.erase`/`removeFile` is used only during explicit cleanup of those isolated files. |
 | `activeTab` | Used as a minimal fallback to inspect or interact with the currently active tab when the user's local CLI or MCP command targets the active tab without specifying a `tabId`. |
@@ -87,13 +88,13 @@ Recommended 5-screenshot storyboard:
 
 1. Install Node.js `>=18` and start the open-source companion local bridge (no login or remote server required):
    ```bash
-   npx -y agent-edge-bridge@2.2.3 start
+   npx -y agent-edge-bridge@2.3.0 start
    ```
-2. Install/load the extension and click the toolbar icon. On first connect, approve the extension once via `npx -y agent-edge-bridge@2.2.3 allow-ext pin-connected` (or paste the local token from `npx -y agent-edge-bridge@2.2.3 token show`), and verify the popup dashboard shows **Connected (`Primary`)** on `ws://127.0.0.1:9223`, bridge version `v2.2.3`, and zero attached debugger tabs.
+2. Install/load the extension and click the toolbar icon. On first connect, approve the extension once via `npx -y agent-edge-bridge@2.3.0 allow-ext pin-connected` (or paste the local token from `npx -y agent-edge-bridge@2.3.0 token show`), and verify the popup dashboard shows **Connected (`Primary`)** on `ws://127.0.0.1:9223`, bridge version `v2.3.0`, and zero attached debugger tabs.
 3. Open any normal page (e.g. `https://example.com`) and run:
    ```bash
-   npx -y agent-edge-bridge@2.2.3 doctor
-   npx -y agent-edge-bridge@2.2.3 tabs
+   npx -y agent-edge-bridge@2.3.0 doctor
+   npx -y agent-edge-bridge@2.3.0 tabs
    ```
    Observe local-only 11/11 health checks and tab listing with zero external network traffic.
 4. Optional CDP test: invoke a screenshot command via CLI or MCP to verify `chrome.debugger` attaches strictly on demand, then click **Detach Debugger** in the popup to confirm immediate cleanup.

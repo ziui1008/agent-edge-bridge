@@ -1,4 +1,4 @@
-// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v2.2.2）
+// smoke.mjs — 对真实 Edge 浏览器跑一遍端到端关键路径（v2.3.0）
 //
 //   node smoke.mjs [tabId | --tab <tabId>] [--require-audio]
 
@@ -126,7 +126,7 @@ const main = async () => {
   } catch (e) {
     if (!extV17 && /超时|timeout/i.test(String(e?.message || e))) {
       preReloadScriptingFrozen = true;
-      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 2.2.2），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
+      log(`  [提示] Edge 扩展当前仍为 v${extVer}（磁盘 manifest 已更新至 2.3.0），chrome.scripting 需在 edge://extensions/ 点击刷新 🔄 后恢复。`);
     } else {
       throw e;
     }
@@ -319,10 +319,10 @@ const main = async () => {
         check('downloadCleanup 越界路径拦截', badDlRejected);
       }
     } else {
-      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.2.2 全部新特性。`);
+      log(`\n  [提示] Edge 当前运行扩展 v${extVer}；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.3.0 全部新特性。`);
     }
   } else {
-    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.2.2 全部新特性。');
+    log('\n  [提示] Edge 当前运行扩展 v' + extVer + '；在 edge://extensions/ 点一下「Agent Edge Bridge」刷新 🔄 即可激活 v2.3.0 全部新特性。');
   }
 
   await detach(tabId).catch(() => {});

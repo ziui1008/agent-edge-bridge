@@ -7032,6 +7032,407 @@ try {
     }
   }
 
+  console.log('\n[23] v2.3.0 AI 任务标签组（chrome.tabGroups）与零黄条动作录制器回归');
+  {
+    // 23.1 extension/src/tabs.js: normalizeGroupColor / buildAgentGroupTitle + tab.group / tab.ungroup / tab.groups
+    const tabsMod23 = await import(new URL('../extension/src/tabs.js', import.meta.url).href);
+    const cValid = tabsMod23.normalizeGroupColor('PURPLE', 'ignored');
+    const cHash1 = tabsMod23.normalizeGroupColor('not-a-color', 'worker-alpha');
+    const cHash2 = tabsMod23.normalizeGroupColor('', 'worker-alpha');
+    const tLabel = tabsMod23.buildAgentGroupTitle({ label: '电商比价', agentId: 'mcp-999-abcd' });
+    const tMcp = tabsMod23.buildAgentGroupTitle({ agentId: 'mcp-12345-xy9z' });
+    const tExplicit = tabsMod23.buildAgentGroupTitle({ title: '自定义组', label: 'ignored', agentId: 'ignored' });
+    assert(
+      cValid === 'purple' &&
+        tabsMod23.TAB_GROUP_COLORS.includes(cHash1) &&
+        cHash1 === cHash2 &&
+        tLabel === 'Agent: 电商比价' &&
+        tMcp === 'Agent: mcp-xy9z' &&
+        tExplicit === '自定义组',
+      'v2.3.0 标签组标题与颜色归一化（确定性哈希回退 + mcp- 短 ID 压缩）正确',
+      `cValid=${cValid} cHash=${cHash1} tLabel=${tLabel} tMcp=${tMcp}`,
+    );
+
+    const prevChrome23 = globalThis.chrome;
+    try {
+      const mockTabs23 = new Map([
+        [101, { id: 101, windowId: 10, active: false, title: 'T1', url: 'https://a.example/', groupId: -1 }],
+        [102, { id: 102, windowId: 10, active: false, title: 'T2', url: 'https://b.example/', groupId: -1 }],
+      ]);
+      const mockGroups23 = new Map();
+      let nextGid23 = 700;
+      globalThis.chrome = {
+        tabs: {
+          async get(id) {
+            const t = mockTabs23.get(id);
+            if (!t) throw new Error('missing tab');
+            return { ...t };
+          },
+          async query() {
+            return [...mockTabs23.values()].map((t) => ({ ...t }));
+          },
+          async group(opts) {
+            const gid = opts.groupId != null ? opts.groupId : ++nextGid23;
+            if (!mockGroups23.has(gid)) {
+              mockGroups23.set(gid, { id: gid, windowId: 10, title: '', color: 'grey', collapsed: false });
+            }
+            const list = Array.isArray(opts.tabIds) ? opts.tabIds : [opts.tabIds];
+            for (const id of list) {
+              const t = mockTabs23.get(id);
+              if (t) t.groupId = gid;
+            }
+            return gid;
+          },
+          async ungroup(ids) {
+            const list = Array.isArray(ids) ? ids : [ids];
+            for (const id of list) {
+              const t = mockTabs23.get(id);
+              if (t) t.groupId = -1;
+            }
+          },
+        },
+        tabGroups: {
+          async query(q = {}) {
+            return [...mockGroups23.values()].filter((g) => {
+              if (q.windowId != null && g.windowId !== q.windowId) return false;
+              if (q.title && g.title !== q.title) return false;
+              if (q.color && g.color !== q.color) return false;
+              return true;
+            });
+          },
+          async update(gid, props) {
+            const g = mockGroups23.get(gid);
+            if (g) Object.assign(g, props);
+            return g;
+          },
+        },
+      };
+
+      const g1 = await tabsMod23.handleTabRpc('tab.group', { tabId: 101, label: 'research', color: 'cyan' });
+      const g2 = await tabsMod23.handleTabRpc('tab.group', { tabId: 102, label: 'research' });
+      const glist = await tabsMod23.handleTabRpc('tab.groups', {});
+      const tlist23 = await tabsMod23.handleTabRpc('tabs.list', {});
+      const ug1 = await tabsMod23.handleTabRpc('tab.ungroup', { tabIds: [101, 102] });
+      const afterUgGroupId = mockTabs23.get(101).groupId;
+      // 并发建组互斥：同窗口同标题并发 tab.group 必须单飞串行，只创建 1 个分组不重复建组
+      const origGroup = globalThis.chrome.tabs.group;
+      globalThis.chrome.tabs.group = async (opts) => {
+        await sleep(25);
+        return await origGroup(opts);
+      };
+      const [cg1, cg2] = await Promise.all([
+        tabsMod23.handleTabRpc('tab.group', { tabId: 101, label: 'parallel-race', color: 'purple' }),
+        tabsMod23.handleTabRpc('tab.group', { tabId: 102, label: 'parallel-race', color: 'purple' }),
+      ]);
+      const glistRace = await tabsMod23.handleTabRpc('tab.groups', { title: 'Agent: parallel-race' });
+      assert(
+        g1.grouped === true &&
+          g1.groupId === 701 &&
+          g1.title === 'Agent: research' &&
+          g1.color === 'cyan' &&
+          g1.reused === false &&
+          g2.grouped === true &&
+          g2.groupId === 701 &&
+          g2.reused === true &&
+          glist.count === 1 &&
+          glist.groups[0].tabIds.length === 2 &&
+          tlist23.find((x) => x.id === 101)?.groupId === 701 &&
+          ug1.ungrouped === true &&
+          ug1.count === 2 &&
+          afterUgGroupId === -1 &&
+          cg1.grouped === true &&
+          cg2.grouped === true &&
+          cg1.groupId === cg2.groupId &&
+          cg1.reused === false &&
+          cg2.reused === true &&
+          glistRace.count === 1 &&
+          glistRace.groups[0].tabIds.length === 2,
+        'v2.3.0 tab.group 同名复用、并发建组互斥、tab.groups 聚合 tabIds、tabs.list 暴露 groupId 与 tab.ungroup 全链路通过',
+        `g1=${JSON.stringify(g1)} g2=${JSON.stringify(g2)} cg1=${JSON.stringify(cg1)} cg2=${JSON.stringify(cg2)}`,
+      );
+    } finally {
+      globalThis.chrome = prevChrome23;
+    }
+
+    // 23.2 bridge.mjs tab.claim + config.update(autoTabGroup) + tab.release 自动 ungroup 集成验证
+    if (mainBridge) {
+      const tok23 = existsSync(TEST_TOKEN_FILE) ? readFileSync(TEST_TOKEN_FILE, 'utf8').trim() : '';
+      const grpExt = await wsHandshake(WS_PORT, { origin: 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', rawOrigin: true });
+      const grpRpcLog = [];
+      let nextBridgeGid = 880;
+      let grpNonce = '';
+      grpExt.setOnFrame((f) => {
+        if (!f || f.opcode !== 0x1) return;
+        try {
+          const m = JSON.parse(f.payload.toString('utf8'));
+          if (m.type === 'auth.challenge' && m.nonce) {
+            grpNonce = m.nonce;
+            return;
+          }
+          if (!m.id) return;
+          grpRpcLog.push({ method: m.method, params: m.params });
+          if (m.method === 'tab.create') {
+            grpExt.sendJson({ id: m.id, ok: true, result: { id: 901, windowId: 1, url: m.params.url, title: 'New' } });
+            return;
+          }
+          if (m.method === 'tab.keepAwake') {
+            grpExt.sendJson({ id: m.id, ok: true, result: { tabId: m.params.tabId, keepAwake: m.params.keepAwake } });
+            return;
+          }
+          if (m.method === 'tab.group') {
+            const gid = ++nextBridgeGid;
+            grpExt.sendJson({
+              id: m.id,
+              ok: true,
+              result: {
+                grouped: true,
+                groupId: gid,
+                title: m.params.title || `Agent: ${m.params.label || m.params.agentId}`,
+                color: m.params.color || 'blue',
+                tabIds: [m.params.tabId],
+                reused: false,
+              },
+            });
+            return;
+          }
+          if (m.method === 'tab.ungroup') {
+            grpExt.sendJson({ id: m.id, ok: true, result: { ungrouped: true, tabIds: m.params.tabIds || [], count: (m.params.tabIds || []).length } });
+            return;
+          }
+          grpExt.sendJson({ id: m.id, ok: true, result: {} });
+        } catch {
+          /* ignore */
+        }
+      });
+      try {
+        await sleep(60);
+        const grpProof = grpNonce && tok23 ? createHmac('sha256', tok23).update(grpNonce).digest('hex') : '';
+        grpExt.sendJson({
+          type: 'hello',
+          version: PKG_VERSION,
+          clientId: 'cid-grp-23',
+          ua: 'Mozilla/5.0 Edg/135.0.0.0',
+          autoTabGroup: false,
+          ...(grpProof ? { authProof: grpProof } : {}),
+        });
+        await sleep(100);
+        // 默认 autoTabGroup=false 时不调用 tab.group
+        const cNoGrp = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.claim', params: { tabId: 901, label: 'plain' }, agentId: 'ag-23-a', clientId: 'cid-grp-23' },
+        });
+        const cNoGrpJ = JSON.parse(cNoGrp.text || '{}');
+        // 通过 WS config.update 热开启 autoTabGroup=true
+        grpExt.sendJson({ type: 'config.update', autoTabGroup: true });
+        await sleep(60);
+        const cAutoGrp = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.claim', params: { tabId: 902, label: 'grouped-work', groupColor: 'green' }, agentId: 'ag-23-b', clientId: 'cid-grp-23' },
+        });
+        const cAutoGrpJ = JSON.parse(cAutoGrp.text || '{}');
+        // 显式 group:false 覆盖全局 autoTabGroup=true
+        const cOptOut = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.claim', params: { tabId: 903, group: false }, agentId: 'ag-23-c', clientId: 'cid-grp-23' },
+        });
+        const cOptOutJ = JSON.parse(cOptOut.text || '{}');
+        // 租约隔离校验：他人调用 tab.group / tab.ungroup / recorder.start 命中 902 必须被 409 拦截
+        const intrGroup = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.group', params: { tabIds: [902], title: 'hijack' }, agentId: 'ag-23-intruder', clientId: 'cid-grp-23' },
+        });
+        const intrUngroup = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.ungroup', params: { tabIds: [902] }, agentId: 'ag-23-intruder', clientId: 'cid-grp-23' },
+        });
+        const intrRec = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'recorder.start', params: { tabId: 902 }, agentId: 'ag-23-intruder', clientId: 'cid-grp-23' },
+        });
+        // 释放 902 应确定性等待 tab.ungroup 完成后再返回
+        const relAuto = await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.release', params: { tabId: 902 }, agentId: 'ag-23-b', clientId: 'cid-grp-23' },
+        });
+        const ungrpImmediatelyAfterRelease = grpRpcLog.filter((x) => x.method === 'tab.ungroup').length;
+        // 清理其余租约
+        await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.release', params: { tabId: 901 }, agentId: 'ag-23-a', clientId: 'cid-grp-23' },
+        });
+        await httpReq(HTTP_PORT, 'POST', '/rpc', {
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${tok23}` },
+          body: { method: 'tab.release', params: { tabId: 903 }, agentId: 'ag-23-c', clientId: 'cid-grp-23' },
+        });
+        const grpCalls = grpRpcLog.filter((x) => x.method === 'tab.group');
+        const ungrpCalls = grpRpcLog.filter((x) => x.method === 'tab.ungroup');
+        assert(
+          cNoGrp.status === 200 &&
+            !cNoGrpJ?.result?.group &&
+            cAutoGrp.status === 200 &&
+            cAutoGrpJ?.result?.group?.groupId === 881 &&
+            cAutoGrpJ?.result?.lease?.groupId === 881 &&
+            cAutoGrpJ?.result?.group?.color === 'green' &&
+            cOptOut.status === 200 &&
+            !cOptOutJ?.result?.group &&
+            intrGroup.status === 409 &&
+            intrUngroup.status === 409 &&
+            intrRec.status === 409 &&
+            relAuto.status === 200 &&
+            ungrpImmediatelyAfterRelease === 1 &&
+            grpCalls.length === 1 &&
+            grpCalls[0].params.tabId === 902 &&
+            ungrpCalls.length === 1 &&
+            ungrpCalls[0].params.tabIds?.includes(902),
+          'v2.3.0 Bridge config.update 热开 autoTabGroup、group:false 覆盖、租约 409 隔离与确定性 release ungroup 全链路通过',
+          `intr=${intrGroup.status}/${intrUngroup.status}/${intrRec.status} grpCalls=${grpCalls.length} ungrpNow=${ungrpImmediatelyAfterRelease}`,
+        );
+      } finally {
+        try { grpExt.socket.destroy(); } catch {}
+      }
+    }
+
+    // 23.3 extension/src/recorder.js 纯函数归一化、密码脱敏、连续输入合并与双格式导出
+    const recMod23 = await import(new URL('../extension/src/recorder.js', import.meta.url).href);
+    const recSteps = [];
+    recMod23.appendRecordedStep(recSteps, { action: 'nav', url: 'https://example.com/login', ts: 1000 });
+    recMod23.appendRecordedStep(recSteps, { action: 'nav', url: 'https://example.com/login', ts: 1010 }); // 去重
+    recMod23.appendRecordedStep(recSteps, { action: 'dom_click', selector: '#email', locator: { role: 'textbox', label: '邮箱' }, ts: 1100 });
+    recMod23.appendRecordedStep(recSteps, { action: 'fill', selector: '#email', locator: { role: 'textbox', label: '邮箱' }, text: 'u', ts: 1200 });
+    recMod23.appendRecordedStep(recSteps, { action: 'fill', selector: '#email', locator: { role: 'textbox', label: '邮箱' }, text: 'user@example.com', ts: 1400 });
+    recMod23.appendRecordedStep(recSteps, { action: 'fill', selector: '#pwd', locator: { role: 'textbox', label: '密码' }, inputType: 'password', text: 'super-secret-123', ts: 1600 });
+    recMod23.appendRecordedStep(recSteps, { action: 'select', selector: '#region', locator: { role: 'combobox', label: '地区' }, value: 'sh', label: '上海', ts: 1800 });
+    recMod23.appendRecordedStep(recSteps, { action: 'dom_click', selector: 'button.submit', shadowPath: ['app-root', 'login-card'], locator: { role: 'button', name: '登录', exact: true }, ts: 2000 });
+    recMod23.appendRecordedStep(recSteps, { action: 'press', key: 'Enter', ts: 2100 });
+
+    const mcpExp = recMod23.exportStepsAsMcp(recSteps, { tabId: 555 });
+    const cliExp = recMod23.exportStepsAsCliBatch(recSteps, { tabId: 555 });
+    assert(
+      recSteps.length === 6 &&
+        recSteps[0].action === 'nav' &&
+        recSteps[1].action === 'fill' &&
+        recSteps[1].text === 'user@example.com' &&
+        recSteps[2].redacted === true &&
+        recSteps[2].text === '<PASSWORD_REDACTED>' &&
+        !JSON.stringify(mcpExp).includes('super-secret-123') &&
+        mcpExp.tab === 555 &&
+        mcpExp.steps.length === 6 &&
+        mcpExp.steps[1].locator?.label === '邮箱' &&
+        !mcpExp.steps[1].selector &&
+        mcpExp.steps[4].selector === 'button.submit' &&
+        Array.isArray(mcpExp.steps[4].shadowPath) &&
+        mcpExp.steps[4].shadowPath.length === 2 &&
+        Array.isArray(cliExp) &&
+        cliExp.length === 6 &&
+        cliExp[0].tab === 555 &&
+        cliExp[0].op === 'nav' &&
+        cliExp[3].op === 'select' &&
+        cliExp[3].label === '上海' &&
+        cliExp[5].op === 'press' &&
+        cliExp[5].key === 'Enter',
+      'v2.3.0 recorder.js 导航去重、点击+输入合并、密码自动脱敏、Shadow DOM 保留与 MCP/CLI 双格式导出全部通过',
+      `len=${recSteps.length} mcp=${JSON.stringify(mcpExp.steps)}`,
+    );
+
+    // 23.4 recorder.js RPC 受限页拒绝与会话生命周期校验
+    const prevChromeRec = globalThis.chrome;
+    try {
+      const memSession = {};
+      let badgeText = '';
+      let injectedTabs = [];
+      globalThis.chrome = {
+        storage: {
+          session: {
+            async get(k) {
+              return { [k]: memSession[k] };
+            },
+            async set(obj) {
+              Object.assign(memSession, obj);
+            },
+          },
+        },
+        action: {
+          async setBadgeText({ text }) {
+            badgeText = text;
+          },
+          async setBadgeBackgroundColor() {},
+        },
+        tabs: {
+          async get(id) {
+            if (id === 301) return { id: 301, url: 'edge://settings' };
+            if (id === 302) return { id: 302, url: 'https://demo.example/form' };
+            throw new Error('no tab');
+          },
+        },
+        scripting: {
+          async executeScript({ target }) {
+            injectedTabs.push(target.tabId);
+            return [{ result: { installed: true } }];
+          },
+        },
+      };
+      recMod23.recorderState.hydrated = false;
+      let restrictedErr = '';
+      try {
+        await recMod23.handleRecorderRpc('recorder.start', { tabId: 301 });
+      } catch (e) {
+        restrictedErr = String(e?.message || e);
+      }
+      const stStart = await recMod23.handleRecorderRpc('recorder.start', { tabId: 302 });
+      await recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#go', locator: { role: 'button', name: 'Go', exact: true } }, 302);
+      const expRes = await recMod23.handleRecorderRpc('recorder.export', { format: 'mcp' });
+      const stStop = await recMod23.handleRecorderRpc('recorder.stop', {});
+      const stClear = await recMod23.handleRecorderRpc('recorder.clear', {});
+      // 注入失败时绝不把 recorderState.active 置为 true（防假录制僵尸态）
+      const prevExec = globalThis.chrome.scripting.executeScript;
+      globalThis.chrome.scripting.executeScript = async () => {
+        throw new Error('Cannot access contents of url');
+      };
+      let injectFailCaught = false;
+      try {
+        await recMod23.handleRecorderRpc('recorder.start', { tabId: 302 });
+      } catch {
+        injectFailCaught = true;
+      } finally {
+        globalThis.chrome.scripting.executeScript = prevExec;
+      }
+      const stAfterInjectFail = await recMod23.handleRecorderRpc('recorder.status', {});
+      // 单飞并发 hydrate 校验：异步 storage.get 未完成前并发调用不能读到空态
+      memSession.ae_recorder_state = { active: true, tabId: 302, startedAt: 1234, startUrl: 'https://demo.example/', lastUrl: 'https://demo.example/', steps: [{ ts: 1, action: 'nav', url: 'https://demo.example/' }] };
+      const origGet = globalThis.chrome.storage.session.get;
+      globalThis.chrome.storage.session.get = async (k) => {
+        await sleep(25);
+        return await origGet(k);
+      };
+      recMod23.recorderState.hydrated = false;
+      recMod23.recorderState.active = false;
+      recMod23.recorderState.steps = [];
+      const [h1, h2] = await Promise.all([recMod23.getRecorderStatus(), recMod23.getRecorderStatus()]);
+      await recMod23.handleRecorderRpc('recorder.stop', {});
+      await recMod23.handleRecorderRpc('recorder.clear', {});
+      assert(
+        /内置页|商店页|无法录制/.test(restrictedErr) &&
+          stStart.active === true &&
+          stStart.count === 1 &&
+          badgeText === '' &&
+          injectedTabs.includes(302) &&
+          expRes.count === 2 &&
+          stStop.active === false &&
+          stClear.count === 0 &&
+          injectFailCaught &&
+          stAfterInjectFail.active === false &&
+          h1.active === true &&
+          h2.active === true &&
+          h1.count === 1 &&
+          h2.count === 1,
+        'v2.3.0 recorder RPC 拒绝内置受限页、注入失败回滚、单飞 hydrate 与录制导出清空全链路通过',
+        `err=${restrictedErr} injectFail=${injectFailCaught} h=${h1.count}/${h2.count}`,
+      );
+    } finally {
+      globalThis.chrome = prevChromeRec;
+    }
+  }
+
   if (mainBridge) {
     const sd = await httpReq(HTTP_PORT, 'POST', '/shutdown', {
       headers: { 'content-type': 'application/json' },

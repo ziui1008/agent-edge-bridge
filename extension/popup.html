@@ -51,6 +51,21 @@
       background: transparent; color: inherit;
     }
     .ws-edit button { flex: 0 0 auto; padding: 4px 10px; font-size: 12px; }
+    .toggle-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 0; margin-top: 4px; }
+    .toggle-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12.5px; }
+    .rec-box {
+      margin-top: 8px; padding: 8px 10px; border-radius: 7px;
+      border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+      background: color-mix(in srgb, currentColor 3%, transparent);
+    }
+    .rec-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12.5px; font-weight: 600; }
+    .rec-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #d92b2b; margin-right: 5px; vertical-align: middle; }
+    .rec-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+    .rec-btns button { padding: 4px 8px; font-size: 11.5px; }
+    .rec-btns button.rec-active { color: #c22b2b; border-color: #c22b2b66; background: #c22b2b14; font-weight: 600; }
+    .rec-list { margin: 6px 0 0; padding: 0; list-style: none; max-height: 115px; overflow-y: auto; }
+    .rec-list li { padding: 2px 5px; margin-bottom: 2px; border-radius: 4px; background: color-mix(in srgb, currentColor 5%, transparent); font-size: 11px; font-family: Consolas, ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rec-msg { margin-top: 5px; font-size: 11px; opacity: .78; }
   </style>
 </head>
 <body>
@@ -73,6 +88,27 @@
   <div class="btns">
     <button id="reconnect">重新连接</button>
     <button id="detachAll">断开调试条</button>
+  </div>
+  <div class="toggle-row">
+    <label for="autoTabGroupToggle">
+      <input id="autoTabGroupToggle" type="checkbox">
+      <span>认领自动归入 AI 标签组（Tab Groups）</span>
+    </label>
+  </div>
+  <div class="rec-box">
+    <div class="rec-hdr">
+      <span><span id="recDot" class="rec-dot" hidden></span>动作录制（零黄条 → steps[]）</span>
+      <span id="recCount" class="k">0 步</span>
+    </div>
+    <div class="rec-btns">
+      <button id="recToggle">开始录制</button>
+      <button id="recCopyMcp" disabled>复制 steps[]</button>
+      <button id="recCopyBatch" disabled>复制 batch</button>
+      <button id="recUndo" disabled>撤销</button>
+      <button id="recClear" disabled>清空</button>
+    </div>
+    <ul id="recList" class="rec-list" hidden></ul>
+    <div id="recMsg" class="rec-msg" hidden></div>
   </div>
   <details>
     <summary>桥地址与安全令牌（Strict 模式配对）</summary>

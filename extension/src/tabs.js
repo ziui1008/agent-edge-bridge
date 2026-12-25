@@ -11,8 +11,51 @@ export const TAB_METHODS = new Set([
   'tab.keepAwake',
   'tab.close',
   'tab.activate',
+  'tab.group',
+  'tab.ungroup',
+  'tab.groups',
   'nav.history',
 ]);
+
+export const TAB_GROUP_COLORS = Object.freeze([
+  'grey',
+  'blue',
+  'red',
+  'yellow',
+  'green',
+  'pink',
+  'purple',
+  'cyan',
+  'orange',
+]);
+const TAB_GROUP_COLOR_SET = new Set(TAB_GROUP_COLORS);
+const VIBRANT_GROUP_COLORS = ['blue', 'cyan', 'green', 'purple', 'orange', 'pink', 'yellow', 'red'];
+
+export function normalizeGroupColor(color, fallbackKey = '') {
+  const c = String(color || '').trim().toLowerCase();
+  if (c && TAB_GROUP_COLOR_SET.has(c)) return c;
+  const key = String(fallbackKey || '').trim();
+  if (!key) return 'blue';
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return VIBRANT_GROUP_COLORS[h % VIBRANT_GROUP_COLORS.length];
+}
+
+export function buildAgentGroupTitle({ title = '', label = '', agentId = '' } = {}) {
+  const explicit = String(title || '').trim();
+  if (explicit) return explicit.slice(0, 40);
+  const lbl = String(label || '').trim();
+  if (lbl) return `Agent: ${lbl}`.slice(0, 32);
+  const aid = String(agentId || '').trim();
+  if (aid) {
+    const shortAid = /^mcp-\d+-([a-z0-9]+)$/i.test(aid) ? aid.replace(/^mcp-\d+-/i, 'mcp-') : aid;
+    return `Agent: ${shortAid}`.slice(0, 32);
+  }
+  return 'Agent';
+}
 
 export async function listTabs() {
   const [tabs, lastWin, allWins] = await Promise.all([
@@ -36,6 +79,7 @@ export async function listTabs() {
       discarded: !!t.discarded,
       frozen: !!t.frozen,
       autoDiscardable: t.autoDiscardable !== undefined ? !!t.autoDiscardable : true,
+      ...(t.groupId != null && t.groupId >= 0 ? { groupId: t.groupId } : {}),
       ...(t.pinned ? { pinned: true } : {}),
       ...(t.incognito ? { incognito: true } : {}),
       ...(fav ? { favIconUrl: fav } : {}),
@@ -351,6 +395,22 @@ export async function ensureTabAwake(tabId, { wake = false, timeoutMs = 15000 } 
 }
 
 const tabOriginPaths = new Map();
+const tabGroupLocks = new Map(); // "${windowId}:${title}" -> tail Promise (prevents duplicate groups on concurrent claim)
+
+function enqueueTabGroupOp(lockKey, fn) {
+  const prev = tabGroupLocks.get(lockKey) || Promise.resolve();
+  const cur = prev.then(fn, fn);
+  const cleanup = cur.then(
+    () => {
+      if (tabGroupLocks.get(lockKey) === cleanup) tabGroupLocks.delete(lockKey);
+    },
+    () => {
+      if (tabGroupLocks.get(lockKey) === cleanup) tabGroupLocks.delete(lockKey);
+    },
+  );
+  tabGroupLocks.set(lockKey, cleanup);
+  return cur;
+}
 
 function extractOriginPath(rawUrl) {
   try {
@@ -451,6 +511,159 @@ export async function handleTabRpc(method, params) {
     case 'tab.activate':
       await chrome.tabs.update(params.tabId, { active: true });
       return { activated: true, tabId: params.tabId };
+
+    case 'tab.group': {
+      if (!chrome?.tabs?.group) {
+        return { grouped: false, unsupported: true, reason: 'chrome.tabs.group API unavailable' };
+      }
+      const rawIds = Array.isArray(params.tabIds)
+        ? params.tabIds
+        : params.tabId != null
+          ? [params.tabId]
+          : [];
+      const ids = [];
+      for (const raw of rawIds) {
+        const n = Number(raw);
+        if (Number.isInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
+      }
+      if (!ids.length) throw new Error('tab.group 需要有效的 tabId 或 tabIds');
+
+      let windowId = params.windowId != null ? Number(params.windowId) : null;
+      if (!Number.isInteger(windowId) || windowId <= 0) {
+        const firstTab = await chrome.tabs.get(ids[0]);
+        windowId = firstTab?.windowId ?? null;
+      }
+
+      const finalTitle =
+        params.title !== undefined || params.label !== undefined || params.agentId !== undefined
+          ? buildAgentGroupTitle({ title: params.title, label: params.label, agentId: params.agentId })
+          : '';
+      const hasExplicitColor = typeof params.color === 'string' && TAB_GROUP_COLOR_SET.has(params.color.trim().toLowerCase());
+      const finalColor = normalizeGroupColor(params.color, finalTitle || params.agentId || '');
+
+      const lockKey = `${windowId ?? 'any'}:${finalTitle || '__anon__'}`;
+      return await enqueueTabGroupOp(lockKey, async () => {
+        let targetGroupId = params.groupId != null && Number(params.groupId) >= 0 ? Number(params.groupId) : null;
+        let reused = false;
+
+        if (targetGroupId == null && params.reuseByTitle !== false && finalTitle && chrome?.tabGroups?.query) {
+          try {
+            const queryObj = windowId != null ? { windowId, title: finalTitle } : { title: finalTitle };
+            const existing = await chrome.tabGroups.query(queryObj);
+            if (Array.isArray(existing) && existing.length > 0 && existing[0]?.id != null) {
+              targetGroupId = existing[0].id;
+              reused = true;
+            }
+          } catch {
+            /* fallback to creating new group */
+          }
+        }
+
+        let groupId;
+        if (targetGroupId != null) {
+          try {
+            groupId = await chrome.tabs.group({ groupId: targetGroupId, tabIds: ids });
+          } catch (e) {
+            if (params.groupId != null) throw e;
+            reused = false;
+            groupId = await chrome.tabs.group({ tabIds: ids });
+          }
+        } else {
+          groupId = await chrome.tabs.group({ tabIds: ids });
+        }
+
+        if (chrome?.tabGroups?.update) {
+          const updateProps = {};
+          if (!reused || params.title !== undefined) {
+            if (finalTitle) updateProps.title = finalTitle;
+          }
+          if (!reused || hasExplicitColor) {
+            if (finalColor) updateProps.color = finalColor;
+          }
+          if (params.collapsed !== undefined) {
+            updateProps.collapsed = !!params.collapsed;
+          }
+          if (Object.keys(updateProps).length > 0) {
+            await chrome.tabGroups.update(groupId, updateProps).catch(() => {});
+          }
+        }
+
+        return {
+          grouped: true,
+          groupId,
+          title: finalTitle || undefined,
+          color: finalColor,
+          ...(params.collapsed !== undefined ? { collapsed: !!params.collapsed } : {}),
+          tabIds: ids,
+          reused,
+        };
+      });
+    }
+
+    case 'tab.ungroup': {
+      if (!chrome?.tabs?.ungroup) {
+        return { ungrouped: false, unsupported: true, count: 0, tabIds: [] };
+      }
+      const rawIds = Array.isArray(params.tabIds)
+        ? params.tabIds
+        : params.tabId != null
+          ? [params.tabId]
+          : [];
+      const ids = [];
+      for (const raw of rawIds) {
+        const n = Number(raw);
+        if (Number.isInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
+      }
+      if (!ids.length) throw new Error('tab.ungroup 需要有效的 tabId 或 tabIds');
+
+      const ungrouped = [];
+      try {
+        await chrome.tabs.ungroup(ids.length === 1 ? ids[0] : ids);
+        ungrouped.push(...ids);
+      } catch {
+        for (const id of ids) {
+          try {
+            await chrome.tabs.ungroup(id);
+            ungrouped.push(id);
+          } catch {
+            /* tab may already be ungrouped or closed */
+          }
+        }
+      }
+      return { ungrouped: true, tabIds: ungrouped, count: ungrouped.length };
+    }
+
+    case 'tab.groups': {
+      if (!chrome?.tabGroups?.query) {
+        return { count: 0, groups: [], unsupported: true };
+      }
+      const q = {};
+      if (params.windowId != null && Number.isInteger(Number(params.windowId))) q.windowId = Number(params.windowId);
+      if (typeof params.title === 'string' && params.title.trim()) q.title = params.title.trim();
+      if (typeof params.color === 'string' && TAB_GROUP_COLOR_SET.has(params.color.trim().toLowerCase())) {
+        q.color = params.color.trim().toLowerCase();
+      }
+      const [groups, allTabs] = await Promise.all([
+        chrome.tabGroups.query(q),
+        chrome.tabs.query({}).catch(() => []),
+      ]);
+      const tabsByGroup = new Map();
+      for (const t of allTabs || []) {
+        if (t && t.groupId != null && t.groupId >= 0) {
+          if (!tabsByGroup.has(t.groupId)) tabsByGroup.set(t.groupId, []);
+          tabsByGroup.get(t.groupId).push(t.id);
+        }
+      }
+      const list = (groups || []).map((g) => ({
+        id: g.id,
+        windowId: g.windowId,
+        title: g.title || '',
+        color: g.color || 'grey',
+        collapsed: !!g.collapsed,
+        tabIds: tabsByGroup.get(g.id) || [],
+      }));
+      return { count: list.length, groups: list };
+    }
 
     case 'nav.history': {
       const op = params.op;

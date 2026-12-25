@@ -1,8 +1,60 @@
-// popup.js — v2.2.1-beta 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/近况错误/一键摘除调试条）
+// popup.js — v2.3.0 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/AI 标签组开关/零黄条动作录制导出 steps[]）
 const $ = (id) => document.getElementById(id);
 
 let wsInputInitialized = false;
 let refreshing = false;
+let autoTabGroupPending = false;
+let cachedBridgeToken = null;
+let initialHealthChecked = false;
+let recFlashTimer = null;
+
+function showRecMsg(text, isError = false) {
+  const el = $('recMsg');
+  if (!el) return;
+  if (recFlashTimer) clearTimeout(recFlashTimer);
+  el.hidden = !text;
+  el.textContent = text || '';
+  el.style.color = isError ? '#c22b2b' : '#128a3d';
+  if (text) {
+    recFlashTimer = setTimeout(() => {
+      el.hidden = true;
+    }, 3500);
+  }
+}
+
+function renderRecorder(rec) {
+  if (!rec || typeof rec !== 'object') return;
+  const active = !!rec.active;
+  const steps = Array.isArray(rec.steps) ? rec.steps : [];
+  const count = Number(rec.count ?? steps.length) || 0;
+  const dot = $('recDot');
+  if (dot) dot.hidden = !active;
+  const countEl = $('recCount');
+  if (countEl) countEl.textContent = active ? `录制中 · ${count} 步` : `${count} 步`;
+  const toggleBtn = $('recToggle');
+  if (toggleBtn) {
+    toggleBtn.textContent = active ? '停止录制' : '开始录制';
+    toggleBtn.className = active ? 'rec-active' : '';
+  }
+  const hasSteps = count > 0;
+  if ($('recCopyMcp')) $('recCopyMcp').disabled = !hasSteps;
+  if ($('recCopyBatch')) $('recCopyBatch').disabled = !hasSteps;
+  if ($('recUndo')) $('recUndo').disabled = !hasSteps;
+  if ($('recClear')) $('recClear').disabled = !hasSteps;
+
+  const ul = $('recList');
+  if (ul) {
+    ul.hidden = !hasSteps;
+    ul.textContent = '';
+    for (const s of steps.slice(-12)) {
+      const li = document.createElement('li');
+      li.textContent = `${s.idx}. ${s.summary || s.action}`;
+      li.title = li.textContent;
+      ul.appendChild(li);
+    }
+    ul.scrollTop = ul.scrollHeight;
+  }
+}
 
 function deriveHttpHealthUrl(wsUrl) {
   try {
@@ -38,10 +90,12 @@ async function fetchBridgeHealth(wsUrl, token = '') {
   }
 }
 
-async function readStoredBridgeToken() {
+async function readStoredBridgeToken({ force = false } = {}) {
+  if (!force && cachedBridgeToken !== null) return cachedBridgeToken;
   try {
     const data = await chrome.storage.local.get(['bridgeToken']);
-    return typeof data?.bridgeToken === 'string' ? data.bridgeToken.trim() : '';
+    cachedBridgeToken = typeof data?.bridgeToken === 'string' ? data.bridgeToken.trim() : '';
+    return cachedBridgeToken;
   } catch {
     return '';
   }
@@ -76,9 +130,28 @@ async function refresh() {
       $('wsInput').value = st.wsUrl;
       wsInputInitialized = true;
     }
+    const groupToggle = $('autoTabGroupToggle');
+    if (groupToggle && !autoTabGroupPending) {
+      groupToggle.checked = !!st.autoTabGroup;
+    }
+    if (st.recorder && typeof st.recorder === 'object') {
+      renderRecorder(st.recorder);
+    } else {
+      try {
+        const rec = await chrome.runtime.sendMessage({ type: 'recorder.status' });
+        if (rec && rec.ok) renderRecorder(rec);
+      } catch {
+        /* ignore */
+      }
+    }
 
-    const storedToken = await readStoredBridgeToken();
-    const health = await fetchBridgeHealth(st.wsUrl, storedToken);
+    const needHttpHealth =
+      !initialHealthChecked || !on || !wsSummary || !st.authState || st.authState === 'unknown' || !!st.hasToken;
+    const storedToken = needHttpHealth
+      ? await readStoredBridgeToken({ force: !!st.hasToken && !cachedBridgeToken })
+      : '';
+    const health = needHttpHealth ? await fetchBridgeHealth(st.wsUrl, storedToken) : null;
+    initialHealthChecked = true;
     const hasFullHealth = !!(health && health.ok && !health.authRequired && Array.isArray(health.extensions));
     const selfExt = hasFullHealth
       ? health.extensions.find((e) => e && e.clientId === st.clientId)
@@ -221,12 +294,78 @@ $('saveToken').addEventListener('click', async () => {
   const val = $('tokenInput').value.trim();
   try {
     await chrome.runtime.sendMessage({ type: 'setToken', token: val });
+    cachedBridgeToken = val;
     $('tokenInput').value = '';
     $('tokenInput').placeholder = val ? '已保存并重新配对' : '已清除令牌';
   } catch {
     /* ignore */
   }
   setTimeout(refresh, 700);
+});
+
+$('autoTabGroupToggle')?.addEventListener('change', async (ev) => {
+  const enabled = !!ev.target.checked;
+  autoTabGroupPending = true;
+  try {
+    await chrome.runtime.sendMessage({ type: 'setAutoTabGroup', enabled });
+  } catch {
+    /* ignore */
+  } finally {
+    autoTabGroupPending = false;
+  }
+});
+
+$('recToggle')?.addEventListener('click', async () => {
+  const isRecording = $('recToggle').className.includes('rec-active');
+  try {
+    const res = await chrome.runtime.sendMessage({ type: isRecording ? 'recorder.stop' : 'recorder.start' });
+    if (res && res.ok) {
+      renderRecorder(res);
+      showRecMsg(isRecording ? `已停止录制（共 ${res.count} 步）` : '已开始录制当前标签页（零黄条）');
+    } else {
+      showRecMsg((res && res.error) || '录制操作失败', true);
+    }
+  } catch (e) {
+    showRecMsg(String((e && e.message) || e), true);
+  }
+});
+
+async function copyRecordedFormat(format, label) {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'recorder.export', format });
+    if (!res || !res.ok || !res.json) {
+      showRecMsg((res && res.error) || '导出失败', true);
+      return;
+    }
+    await navigator.clipboard.writeText(res.json);
+    showRecMsg(`已复制 ${res.count} 步（${label}）到剪贴板`);
+  } catch (e) {
+    showRecMsg(`复制失败: ${String((e && e.message) || e)}`, true);
+  }
+}
+
+$('recCopyMcp')?.addEventListener('click', () => copyRecordedFormat('mcp', 'MCP edge_act steps[]'));
+$('recCopyBatch')?.addEventListener('click', () => copyRecordedFormat('batch', 'CLI edge-ctl batch'));
+
+$('recUndo')?.addEventListener('click', async () => {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'recorder.removeLast' });
+    if (res && res.ok) renderRecorder(res);
+  } catch {
+    /* ignore */
+  }
+});
+
+$('recClear')?.addEventListener('click', async () => {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'recorder.clear' });
+    if (res && res.ok) {
+      renderRecorder(res);
+      showRecMsg('已清空录制步骤');
+    }
+  } catch {
+    /* ignore */
+  }
 });
 
 refresh();

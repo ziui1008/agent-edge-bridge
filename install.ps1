@@ -1,4 +1,4 @@
-﻿# install.ps1 — Agent Edge Bridge (v2.2.2-alpha) 一键安装/卸载脚本（Windows）
+﻿# install.ps1 — Agent Edge Bridge (v2.3.0) 一键安装/卸载脚本（Windows）
 #
 # 用法：
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1

@@ -1,4 +1,4 @@
-// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.2.2）
+// client.mjs — Agent Edge Bridge 客户端库（零依赖 v2.3.0）
 //
 // 设计要点：
 //   1) 默认走 windowFocusLock 自动短切前台截图，截完立刻切回，多 Agent 并发截图不卡死
@@ -1758,6 +1758,10 @@ export async function claimTab({
   ttlMs = null,
   force = false,
   label = '',
+  group = undefined,
+  groupTitle = '',
+  groupColor = '',
+  collapsed = undefined,
   settleMs = 80,
 } = {}) {
   const owner = agentId || defaultAgentId || `cli-${process.pid}`;
@@ -1772,6 +1776,10 @@ export async function claimTab({
       ...(ttlMs != null ? { ttlMs } : {}),
       force: !!force,
       ...(label ? { label } : {}),
+      ...(group !== undefined ? { group: !!group } : {}),
+      ...(groupTitle ? { groupTitle } : {}),
+      ...(groupColor ? { groupColor } : {}),
+      ...(collapsed !== undefined ? { collapsed: !!collapsed } : {}),
     },
     15000,
     0,
@@ -1792,18 +1800,85 @@ export async function renewLease({ tabId, agentId = defaultAgentId, ttlMs = null
   });
 }
 
-export async function releaseTab({ tabId = null, agentId = defaultAgentId, all = false, close = false, force = false } = {}) {
+export async function releaseTab({
+  tabId = null,
+  agentId = defaultAgentId,
+  all = false,
+  close = false,
+  force = false,
+  ungroup = undefined,
+} = {}) {
   return await rpc('tab.release', {
     ...(tabId != null ? { tabId } : {}),
     ...(agentId ? { agentId } : {}),
     all: !!all,
     close: !!close,
     force: !!force,
+    ...(ungroup !== undefined ? { ungroup: !!ungroup } : {}),
   });
 }
 
 export async function listLeases({ agentId = '' } = {}) {
   return await rpc('tab.leases', { ...(agentId ? { agentId } : {}) });
+}
+
+export async function groupTabs({
+  tabId = null,
+  tabIds = null,
+  groupId = null,
+  title = undefined,
+  label = undefined,
+  agentId = undefined,
+  color = undefined,
+  collapsed = undefined,
+  reuseByTitle = true,
+} = {}) {
+  return await rpc('tab.group', {
+    ...(tabId != null ? { tabId } : {}),
+    ...(Array.isArray(tabIds) && tabIds.length ? { tabIds } : {}),
+    ...(groupId != null ? { groupId } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(agentId !== undefined ? { agentId } : {}),
+    ...(color !== undefined ? { color } : {}),
+    ...(collapsed !== undefined ? { collapsed: !!collapsed } : {}),
+    reuseByTitle: reuseByTitle !== false,
+  });
+}
+
+export async function ungroupTabs({ tabId = null, tabIds = null } = {}) {
+  return await rpc('tab.ungroup', {
+    ...(tabId != null ? { tabId } : {}),
+    ...(Array.isArray(tabIds) && tabIds.length ? { tabIds } : {}),
+  });
+}
+
+export async function listTabGroups({ windowId = null, title = '', color = '' } = {}) {
+  return await rpc('tab.groups', {
+    ...(windowId != null ? { windowId } : {}),
+    ...(title ? { title } : {}),
+    ...(color ? { color } : {}),
+  });
+}
+
+export async function recorderStart({ tabId = 'active', reset = true, includeStartNav = true } = {}) {
+  return await rpc('recorder.start', { tabId, reset: reset !== false, includeStartNav: includeStartNav !== false });
+}
+
+export async function recorderStop() {
+  return await rpc('recorder.stop', {});
+}
+
+export async function recorderStatus() {
+  return await rpc('recorder.status', {});
+}
+
+export async function recorderClear() {
+  return await rpc('recorder.clear', {});
+}
+
+export async function recorderExport({ format = 'mcp', tabId = null } = {}) {
+  return await rpc('recorder.export', { format, ...(tabId != null ? { tabId } : {}) });
 }
 
 export async function closeTabs(tabIds) {

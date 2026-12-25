@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.2.3）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.3.0）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -105,7 +105,8 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.2.3';
+const VERSION = '2.3.0';
+const AUTO_TAB_GROUP = hasFlag('--auto-tab-group') || process.env.BRIDGE_AUTO_TAB_GROUP === '1';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {
   const raw = String(argOf('--prefer-browser', process.env.BRIDGE_PREFER_BROWSER || 'edge')).trim().toLowerCase();
@@ -309,7 +310,8 @@ const SERIALIZED_METHODS = new Set([
   'click', 'hover', 'drag', 'type', 'press', 'keys', 'scroll', 'nav', 'nav.history', 'file.upload',
   'dom.snapshot', 'dom.unmark', 'dom.resolveRef', 'dom.locate', 'dom.locateText', 'dom.fillPrep', 'dom.fill',
   'dom.select', 'dom.click', 'screenshot', 'page.pdf', 'storage.set', 'dialog.config', 'dialog.handle',
-  'tab.activate', 'tab.attach', 'tab.detach', 'tab.close', 'tab.keepAwake',
+  'tab.activate', 'tab.attach', 'tab.detach', 'tab.close', 'tab.keepAwake', 'tab.group', 'tab.ungroup',
+  'recorder.start', 'recorder.stop', 'recorder.clear',
   'net.lightStart', 'net.lightStop', 'mock.add', 'mock.clear',
   'audio.capture', 'capture_page_audio', 'download.start', 'download.waitClick',
 ]);
@@ -1016,6 +1018,7 @@ const ws = createWsServer({
         entry.info = { ...entry.info, ...msg, connectedAt: entry.connectedAt };
         entry.clientId = claimedClientId;
         entry.browser = detectBrowserFromUa(msg.ua);
+        entry.autoTabGroup = !!msg.autoTabGroup;
 
         if (!integrateAuthenticatedHello(entry, conn, claimedClientId)) return;
 
@@ -1037,6 +1040,13 @@ const ws = createWsServer({
 
       // 严禁未鉴权 / 隔离配对态连接触发租约清理或兑现任何 RPC
       if (entry.authState !== 'authenticated') return;
+
+      if (msg.type === 'config.update') {
+        if (msg.autoTabGroup !== undefined) {
+          entry.autoTabGroup = !!msg.autoTabGroup;
+        }
+        return;
+      }
 
       if (msg.type === 'tab.removed') {
         const tid = Number(msg.tabId);
@@ -1841,6 +1851,9 @@ function formatLease(lease, now = Date.now()) {
     clientId: lease.clientId || null,
     browser: lease.browser || null,
     ...(lease.label ? { label: lease.label } : {}),
+    ...(lease.groupId != null ? { groupId: lease.groupId } : {}),
+    ...(lease.groupTitle ? { groupTitle: lease.groupTitle } : {}),
+    ...(lease.groupColor ? { groupColor: lease.groupColor } : {}),
     acquiredAt: lease.acquiredAt,
     ttlMs: lease.ttlMs,
     expiresInSec: Math.max(0, Math.round((lease.expiresAt - now) / 1000)),
@@ -2114,12 +2127,50 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     };
     tabLeases.set(leaseKey, lease);
     rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId, browser).catch(() => {});
+    const shouldGroup =
+      params.group === true ||
+      (params.group !== false && (AUTO_TAB_GROUP || !!targetEntry?.autoTabGroup));
+    let groupInfo = null;
+    if (shouldGroup) {
+      try {
+        const gRes = await rpc(
+          'tab.group',
+          {
+            tabId,
+            ...(params.groupTitle ? { title: String(params.groupTitle) } : {}),
+            ...(lease.label ? { label: lease.label } : {}),
+            agentId: owner,
+            ...(params.groupColor ? { color: String(params.groupColor) } : {}),
+            ...(params.collapsed !== undefined ? { collapsed: !!params.collapsed } : {}),
+            reuseByTitle: params.reuseByTitle !== false,
+          },
+          5000,
+          0,
+          effClientId || clientId,
+          effClientId ? '' : browser,
+        );
+        if (gRes && gRes.grouped && gRes.groupId != null) {
+          lease.groupId = gRes.groupId;
+          if (gRes.title) lease.groupTitle = gRes.title;
+          if (gRes.color) lease.groupColor = gRes.color;
+          groupInfo = {
+            groupId: gRes.groupId,
+            ...(gRes.title ? { title: gRes.title } : {}),
+            ...(gRes.color ? { color: gRes.color } : {}),
+            reused: !!gRes.reused,
+          };
+        }
+      } catch {
+        /* tab grouping is best-effort; never fail claim */
+      }
+    }
     return {
       claimed: true,
       created,
       tabId,
       leaseKey,
       ...(createdUrl ? { url: createdUrl } : {}),
+      ...(groupInfo ? { group: groupInfo } : {}),
       lease: formatLease(lease, now),
     };
   }
@@ -2171,11 +2222,16 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     const effCid = resolveLeaseClientId(targetSpec);
     const released = [];
     const releasedByClient = new Map(); // clientId -> tabId[]
+    const ungroupByClient = new Map(); // clientId -> tabId[]
     const recordReleased = (lease) => {
       released.push(lease.tabId);
       const cid = lease.clientId || '';
       if (!releasedByClient.has(cid)) releasedByClient.set(cid, []);
       releasedByClient.get(cid).push(lease.tabId);
+      if (lease.groupId != null) {
+        if (!ungroupByClient.has(cid)) ungroupByClient.set(cid, []);
+        ungroupByClient.get(cid).push(lease.tabId);
+      }
     };
 
     if (params.leaseKey && !params.all) {
@@ -2233,6 +2289,13 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
         for (const id of ids) {
           rpc('tab.keepAwake', { tabId: id, keepAwake: false }, 3000, 0, cid || clientId, cid ? '' : browser).catch(() => {});
         }
+      }
+      if (params.ungroup !== false && ungroupByClient.size > 0) {
+        await Promise.all(
+          [...ungroupByClient.entries()].map(([cid, ids]) =>
+            rpc('tab.ungroup', { tabIds: ids }, 3000, 0, cid || clientId, cid ? '' : browser).catch(() => {}),
+          ),
+        );
       }
     }
     return { released, count: released.length, closed: !!params.close && released.length > 0 };
@@ -2640,10 +2703,69 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
     return await runClose();
   }
 
+  if (method === 'tab.group' || method === 'tab.ungroup') {
+    const rawList = Array.isArray(params.tabIds)
+      ? params.tabIds
+      : params.tabId != null
+        ? [params.tabId]
+        : [];
+    if (!rawList.length) {
+      throw new HttpError(400, `${method} 需要提供 tabId 或 tabIds`, 'BAD_REQUEST');
+    }
+    const ids = [];
+    let hadActive = false;
+    for (const raw of rawList) {
+      if (raw === 'active' || raw === '--active') {
+        hadActive = true;
+        const resolvedId = await resolveActiveTabForLease({
+          waitConnectMs,
+          clientId,
+          browser,
+          effAgent,
+          effLeaseCid,
+          method,
+          params,
+        });
+        if (!resolvedId) {
+          throw new HttpError(400, `${method} 无法解析 active 标签页`, 'BAD_REQUEST');
+        }
+        ids.push(resolvedId);
+      } else {
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n <= 0) {
+          throw new HttpError(400, `${method} 包含非法 tabId: ${String(raw)}`, 'BAD_REQUEST');
+        }
+        ids.push(n);
+      }
+    }
+    const uniqueIds = [...new Set(ids)];
+    for (const id of uniqueIds) assertTabAccess(id, effAgent, method, params, effLeaseCid);
+    const nextParams = hadActive
+      ? Array.isArray(params.tabIds)
+        ? { ...params, tabIds: uniqueIds }
+        : { ...params, tabId: uniqueIds[0] }
+      : params;
+    const runGroupOp = async () => {
+      const curCid = resolveLeaseClientId(targetSpec);
+      for (const id of uniqueIds) assertTabAccess(id, effAgent, method, nextParams, curCid);
+      return await rpc(method, nextParams, timeoutMs, waitConnectMs, clientId, browser);
+    };
+    if (uniqueIds.length === 1) {
+      return await enqueueTabOp(uniqueIds[0], runGroupOp, effLeaseCid);
+    }
+    const tails = uniqueIds.map((id) => tabQueues.get(makeLeaseKey(effLeaseCid || 'default', id))).filter(Boolean);
+    if (tails.length) await Promise.allSettled(tails);
+    return await runGroupOp();
+  }
+
   let res;
-  if (params && params.tabId !== undefined) {
-    let effectiveTabId = params.tabId;
-    let effectiveParams = params;
+  const effectiveMethodParams =
+    method === 'recorder.start' && (!params || params.tabId === undefined)
+      ? { ...(params || {}), tabId: 'active' }
+      : params;
+  if (effectiveMethodParams && effectiveMethodParams.tabId !== undefined) {
+    let effectiveTabId = effectiveMethodParams.tabId;
+    let effectiveParams = effectiveMethodParams;
     // 仅当目标为 'active' 且存在其他 agent 活跃租约时，解析真实 active tabId 防止绕过独占锁
     if ((effectiveTabId === 'active' || effectiveTabId === '--active') && hasForeignActiveLeaseForClient(effAgent, effLeaseCid)) {
       const resolvedId = await resolveActiveTabForLease({
@@ -2811,6 +2933,7 @@ function buildHealthPayload() {
     pendingExtensionCount: pendingApproval.length,
     multiProfileDetected: alive.length > 1,
     preferredBrowser: PREFER_BROWSER,
+    autoTabGroup: AUTO_TAB_GROUP,
     tofuAllowExt: TOFU_ALLOW_EXT,
     allowedExtensionCount: ALLOWED_EXT_IDS.size,
     allowExtFile: ALLOW_EXT_FILE,
@@ -2822,6 +2945,7 @@ function buildHealthPayload() {
       authState: e.authState,
       browser: e.browser || 'unknown',
       version: e.info?.version || null,
+      autoTabGroup: !!e.autoTabGroup,
       isPrimary: !!activePrimary && e === activePrimary,
       lastSeenAgoSec: Math.round((now - e.lastSeen) / 1000),
       ua: e.info?.ua || null,
@@ -3371,6 +3495,7 @@ function shutdown(sig) {
   }
   failPendingForConn(null, 'bridge shutting down');
   for (const entry of [...clients.values()]) {
+    clearEntryAuthTimer(entry);
     clearEntryPingTimer(entry);
     try {
       entry.conn.close();
