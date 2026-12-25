@@ -1,4 +1,4 @@
-// popup.js — v2.3.0 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/AI 标签组开关/零黄条动作录制导出 steps[]）
+// popup.js — v2.3.1 扩展实时状态看板（主备/租约/鉴权模式/令牌配对/AI 标签组开关/零黄条动作录制导出 steps[]）
 const $ = (id) => document.getElementById(id);
 
 let wsInputInitialized = false;

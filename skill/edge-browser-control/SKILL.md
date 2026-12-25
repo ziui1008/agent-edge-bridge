@@ -1,9 +1,9 @@
 ---
 name: edge-browser-control
-description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.3.0 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes, contenteditable), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], Popup zero-bar action recorder (export MCP steps[] / CLI batch), AI task chrome.tabGroups auto-grouping, zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture & ffmpeg remux, multi-agent concurrent tab leases, Challenge-Response WS auth & isolated pairing quarantine, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
+description: Controls the user's real, already-logged-in Edge (edge-bridge) or Chrome (chrome-bridge) via local extension bridge v2.3.1 — zero-yellow-bar DOM reading, Snapshot 3.0 (incremental diff, semantic locators, Shadow DOM/iframes, contenteditable), Vue/React self-healing forms, element-driven drag/upload/anyOf wait & batched steps[], Popup zero-bar action recorder (export MCP steps[] / CLI batch), AI task chrome.tabGroups auto-grouping, zero-bar Fetch/XHR API sniffing (light_net) & logged-in fetch, CDP Fetch mocking, authenticated downloads (edge_download), silent audio/HLS capture & ffmpeg remux, multi-agent concurrent tab leases, Challenge-Response WS auth & isolated pairing quarantine, tiered wakeup, Set-of-Mark screenshots/PDF, MCP tool annotations, and doctor/trace diagnostics. Use for logged-in Edge/Chrome automation; use chrome-devtools for LCP/CSS/memory/Lighthouse debugging.
 ---
 
-# 控制用户真实的 Edge / Chrome（扩展桥 v2.3.0）
+# 控制用户真实的 Edge / Chrome（扩展桥 v2.3.1）
 
 在不重启浏览器、不丢失真实登录态的前提下操控用户正在使用的 Edge / Chrome，支持**同窗口多 Agent 并发隔离**。
 权威运行时：`~/.agents/skills/edge-browser-control/runtime/`（或 `npx -y agent-edge-bridge`；全局命令 `edge-ctl`，三端守护 `edge-ctl service`）。完整 CLI 标志、HTTP `/v2/*` 与 `client.mjs` API 见 [cli-and-mcp-reference.md](./references/cli-and-mcp-reference.md)。

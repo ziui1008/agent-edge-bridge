@@ -1,4 +1,4 @@
-// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.3.0）
+// background.js — Agent Edge Bridge MV3 ESM 入口（扩展侧 v2.3.1）
 //
 // 两条通道：
 //   1) 轻量通道：chrome.scripting / chrome.tabs / chrome.tabGroups（dom.read / dom.snapshot 3.0 / dom.fill / dom.wait / dom.locateText / dom.select / dom.click / net.light* / audio.capture / download.* / page.fetch / storage / nav.history / tab.group* / recorder.*，不弹黄条）
@@ -37,7 +37,7 @@ import {
   exportRecording,
 } from './src/recorder.js';
 
-export const VERSION = STATE_VERSION || '2.3.0';
+export const VERSION = STATE_VERSION || '2.3.1';
 
 async function handle(msg) {
   const { method } = msg;

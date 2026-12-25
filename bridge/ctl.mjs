@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.3.0）
+// ctl.mjs — Agent Edge Bridge 超级命令行客户端（v2.3.1）
 //
 // 支持 <tabId> | --active | --url <regex> 与双浏览器复合租约 (--agent / --browser)
 // 支持 zero-bar 只读 / Snapshot 3.0 / 休眠唤醒 (--wake) / 无黄条抓包 & CDP Mock / 通用下载 & HLS / service / token / trace & doctor
@@ -712,7 +712,7 @@ const cmds = {
     } else if (tokSt.exists && !tokSt.modeOk) {
       push('local_auth_token', 'warn', `${tokSt.path} 权限过宽 (mode ${tokSt.modeOctal})`, `运行 chmod 600 ${tokSt.path}`);
     } else {
-      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.3.0 首次启动时自动创建）`);
+      push('local_auth_token', 'info', `${tokSt.path} 尚未生成（桥接 v2.3.1 首次启动时自动创建）`);
     }
 
     let h = null;
@@ -836,7 +836,7 @@ const cmds = {
       console.log(JSON.stringify(report, null, 2));
     } else {
       const icon = { pass: '✓', warn: '!', fail: '✗', info: 'i' };
-      console.log(`Agent Edge Bridge Doctor (v2.3.0) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
+      console.log(`Agent Edge Bridge Doctor (v2.3.1) — ${failCount === 0 ? '健康' : `发现 ${failCount} 项异常`}`);
       for (const c of checks) {
         console.log(`  [${icon[c.status] || '?'}] ${c.name}: ${c.detail}`);
         if (c.fix) console.log(`      -> 建议: ${c.fix}`);
@@ -1915,7 +1915,7 @@ const cmds = {
 
 const fn = cmds[cmd];
 if (!fn) {
-  console.log(`Agent Edge Bridge CLI (v2.3.0) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
+  console.log(`Agent Edge Bridge CLI (v2.3.1) — 用法: edge-ctl [--browser edge|chrome] [--client <id>] [--agent <id>] <命令> [参数]
 
 标签页参数 <tab> 支持: <tabId> | --active | --url <regex>  （支持 --browser <edge|chrome> / --client <id> 路由与 --agent <id> 并发租约）
 

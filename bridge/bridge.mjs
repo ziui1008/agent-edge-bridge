@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.3.0）
+// bridge.mjs — Agent Edge Bridge 本地服务端（零依赖 v2.3.1）
 //
 // 特性：
 //   - HTTP 127.0.0.1:9224 + WebSocket 127.0.0.1:9223（支持 /v2/* 规范协议 + v1 兼容双轨）
@@ -105,7 +105,7 @@ if (AUTH_MODE !== 'none') {
     TOKEN_FILE_PATH = ensured.path;
   }
 }
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const AUTO_TAB_GROUP = hasFlag('--auto-tab-group') || process.env.BRIDGE_AUTO_TAB_GROUP === '1';
 const V1_DEPRECATION_HEADER = 'v1 compatibility track; migrate to /v2/* with Bearer token';
 const PREFER_BROWSER = (() => {

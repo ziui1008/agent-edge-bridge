@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.3.0）
+// mcp-server.mjs — Agent Edge Bridge 零依赖 Stdio MCP Server（v2.3.1）
 //
 // 暴露 10 个高内聚懒加载工具：
 //   edge_tabs / edge_read / edge_eval / edge_act / edge_shot / edge_net / edge_rpc / capture_page_audio / cleanup_downloaded_audio / edge_download
@@ -84,7 +84,7 @@ import {
   downloadCleanup,
 } from './client.mjs';
 
-const SERVER_INFO = { name: 'edge-bridge', version: '2.3.0' };
+const SERVER_INFO = { name: 'edge-bridge', version: '2.3.1' };
 const LOCATOR_SCHEMA = {
   type: 'object',
   properties: {

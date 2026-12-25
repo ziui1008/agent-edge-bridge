@@ -199,7 +199,7 @@ try {
   );
   const snapText = snapRes.result?.content?.[0]?.text || '{}';
   if (snapRes.result?.isError && !extIsV17 && /超时|timeout/i.test(snapText)) {
-    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.3.0）`);
+    ok(`edge_read(snapshot) 预重载兼容跳过（Edge 扩展仍为 v${extVer || '?'}，待用户在 edge://extensions/ 刷新为 v2.3.1）`);
   } else {
     let snap = {};
     try {

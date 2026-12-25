@@ -1,4 +1,4 @@
-// auth.mjs — 本地安全令牌与扩展白名单管理（零依赖 v2.3.0）
+// auth.mjs — 本地安全令牌与扩展白名单管理（零依赖 v2.3.1）
 //
 // 负责在用户目录 ~/.agent-edge-bridge/token 生成/读取/轮换仅当前用户可读的本地密钥，
 // 并提供常量时间比对，供 bridge.mjs / client.mjs / ctl.mjs / mcp-server.mjs 共享。

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// verify-release.mjs — Agent Edge Bridge 发布不变量一键校验脚本（零依赖 v2.3.0）
+// verify-release.mjs — Agent Edge Bridge 发布不变量一键校验脚本（零依赖 v2.3.1）
 //
 // 校验清单：
 //   1. 全模块版本号一致性（package.json / manifest.json / state.js / bridge.mjs / mcp-server.mjs / ctl.mjs / cli.mjs）
