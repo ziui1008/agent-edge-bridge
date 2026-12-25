@@ -57,17 +57,194 @@ export function computeElementFingerprint(item) {
 const GEOM_DIFF_TOLERANCE_PX = 3;
 const GEOM_DIFF_FIELDS = new Set(['x', 'y', 'w', 'h']);
 
-function buildItemsByKey(items) {
+function computeSemanticIdentity(item) {
+  if (!item || typeof item !== 'object') return '';
+  const text = item.text ?? '';
+  const name = item.name ?? '';
+  const label = item.label ?? '';
+  const placeholder = item.placeholder ?? '';
+  if (!text && !name && !label && !placeholder) return '';
+  return JSON.stringify([text, name, label, placeholder]);
+}
+
+function buildItemsIndex(items) {
   const itemsByKey = new Map();
+  const itemsByBase = new Map();
   const dupCounts = new Map();
   for (const item of items || []) {
     const base = computeElementKey(item);
     const n = dupCounts.get(base) || 0;
     dupCounts.set(base, n + 1);
     const key = n === 0 ? base : `${base}#${n}`;
-    itemsByKey.set(key, { item, fp: computeElementFingerprint(item) });
+    const entry = {
+      item,
+      fp: computeElementFingerprint(item),
+      semKey: computeSemanticIdentity(item),
+    };
+    itemsByKey.set(key, entry);
+    let bucket = itemsByBase.get(base);
+    if (!bucket) {
+      bucket = [];
+      itemsByBase.set(base, bucket);
+    }
+    bucket.push(entry);
   }
-  return itemsByKey;
+  return { itemsByKey, itemsByBase };
+}
+
+function isGeomChanged(prevItem, curItem) {
+  return (
+    Math.abs((Number(prevItem.x) || 0) - (Number(curItem.x) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+    Math.abs((Number(prevItem.y) || 0) - (Number(curItem.y) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+    Math.abs((Number(prevItem.w) || 0) - (Number(curItem.w) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
+    Math.abs((Number(prevItem.h) || 0) - (Number(curItem.h) || 0)) > GEOM_DIFF_TOLERANCE_PX
+  );
+}
+
+function diffEntryPair(prevEntry, curEntry) {
+  const geomChanged = isGeomChanged(prevEntry.item, curEntry.item);
+  if (prevEntry.fp === curEntry.fp && !geomChanged) return null;
+  const changedFields = [];
+  for (const f of DIFF_COMPARE_FIELDS) {
+    if (GEOM_DIFF_FIELDS.has(f)) {
+      if (Math.abs((Number(prevEntry.item[f]) || 0) - (Number(curEntry.item[f]) || 0)) > GEOM_DIFF_TOLERANCE_PX) {
+        changedFields.push(f);
+      }
+    } else if (prevEntry.item[f] !== curEntry.item[f]) {
+      changedFields.push(f);
+    }
+  }
+  return { ...curEntry.item, changedFields };
+}
+
+function toRemovedSummary(p) {
+  return {
+    ref: p.ref,
+    tag: p.tag,
+    ...(p.role ? { role: p.role } : {}),
+    ...(p.text ? { text: p.text } : {}),
+    selector: p.selector,
+  };
+}
+
+function matchDuplicateBucket(prevBucket, curBucket, added, changed, removed) {
+  const pLen = prevBucket.length;
+  const cLen = curBucket.length;
+  const prevUsed = new Uint8Array(pLen);
+  const curMatch = new Int32Array(cLen).fill(-1);
+
+  const prevByFp = new Map();
+  for (let pi = 0; pi < pLen; pi++) {
+    const fp = prevBucket[pi].fp;
+    let list = prevByFp.get(fp);
+    if (!list) {
+      list = [];
+      prevByFp.set(fp, list);
+    }
+    list.push(pi);
+  }
+
+  // Pass 1: exact fingerprint + geometry within tolerance (zero-diff unchanged)
+  for (let ci = 0; ci < cLen; ci++) {
+    const cands = prevByFp.get(curBucket[ci].fp);
+    if (!cands) continue;
+    for (let j = 0; j < cands.length; j++) {
+      const pi = cands[j];
+      if (prevUsed[pi]) continue;
+      if (!isGeomChanged(prevBucket[pi].item, curBucket[ci].item)) {
+        prevUsed[pi] = 1;
+        curMatch[ci] = pi;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: exact fingerprint with geometry shift (e.g. list item inserted/deleted above)
+  const fpCursor = new Map();
+  for (let ci = 0; ci < cLen; ci++) {
+    if (curMatch[ci] !== -1) continue;
+    const fp = curBucket[ci].fp;
+    const cands = prevByFp.get(fp);
+    if (!cands) continue;
+    let cursor = fpCursor.get(fp) || 0;
+    while (cursor < cands.length && prevUsed[cands[cursor]]) cursor++;
+    if (cursor < cands.length) {
+      const pi = cands[cursor];
+      prevUsed[pi] = 1;
+      curMatch[ci] = pi;
+      fpCursor.set(fp, cursor + 1);
+    } else {
+      fpCursor.set(fp, cands.length);
+    }
+  }
+
+  // Pass 3: same non-empty semantic identity (text/name/label/placeholder) for state toggles/value edits
+  const prevBySem = new Map();
+  for (let pi = 0; pi < pLen; pi++) {
+    if (prevUsed[pi]) continue;
+    const sk = prevBucket[pi].semKey;
+    if (!sk) continue;
+    let list = prevBySem.get(sk);
+    if (!list) {
+      list = [];
+      prevBySem.set(sk, list);
+    }
+    list.push(pi);
+  }
+  const semCursor = new Map();
+  for (let ci = 0; ci < cLen; ci++) {
+    if (curMatch[ci] !== -1) continue;
+    const sk = curBucket[ci].semKey;
+    if (!sk) continue;
+    const cands = prevBySem.get(sk);
+    if (!cands) continue;
+    let cursor = semCursor.get(sk) || 0;
+    while (cursor < cands.length && prevUsed[cands[cursor]]) cursor++;
+    if (cursor < cands.length) {
+      const pi = cands[cursor];
+      prevUsed[pi] = 1;
+      curMatch[ci] = pi;
+      semCursor.set(sk, cursor + 1);
+    } else {
+      semCursor.set(sk, cands.length);
+    }
+  }
+
+  // Pass 4: positional pairing for remaining unmatched slots (in-place text rewrites)
+  const remPrev = [];
+  const remCur = [];
+  for (let pi = 0; pi < pLen; pi++) {
+    if (!prevUsed[pi]) remPrev.push(pi);
+  }
+  for (let ci = 0; ci < cLen; ci++) {
+    if (curMatch[ci] === -1) remCur.push(ci);
+  }
+  const pairCount = Math.min(remPrev.length, remCur.length);
+  for (let k = 0; k < pairCount; k++) {
+    const pi = remPrev[k];
+    const ci = remCur[k];
+    prevUsed[pi] = 1;
+    curMatch[ci] = pi;
+  }
+
+  // Single DOM-order emission pass
+  let unchanged = 0;
+  for (let ci = 0; ci < cLen; ci++) {
+    const pi = curMatch[ci];
+    if (pi === -1) {
+      added.push(curBucket[ci].item);
+    } else {
+      const diffItem = diffEntryPair(prevBucket[pi], curBucket[ci]);
+      if (diffItem) changed.push(diffItem);
+      else unchanged++;
+    }
+  }
+  for (let pi = 0; pi < pLen; pi++) {
+    if (!prevUsed[pi]) {
+      removed.push(toRemovedSummary(prevBucket[pi].item));
+    }
+  }
+  return unchanged;
 }
 
 const DIFF_COMPARE_FIELDS = [
@@ -96,7 +273,7 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
   const curLocKey = curSnap?.locatorKey || (curSnap?.locator ? JSON.stringify(curSnap.locator) : '');
   const curMaxItems = curSnap?.maxItems != null ? Number(curSnap.maxItems) : null;
   const curIncludeFrames = curSnap?.includeFrames !== undefined ? !!curSnap.includeFrames : null;
-  const curMap = buildItemsByKey(curItems);
+  const { itemsByKey: curMap, itemsByBase: curBuckets } = buildItemsIndex(curItems);
 
   const cacheEntry = {
     url: curUrl,
@@ -108,9 +285,10 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
     includeFrames: curIncludeFrames,
     ts: Date.now(),
     itemsByKey: curMap,
+    itemsByBase: curBuckets,
   };
 
-  let prevMap = null;
+  let prevBuckets = null;
   let baselineMatches = false;
   let baselineReason = 'no-cache';
   const changedParams = [];
@@ -132,17 +310,19 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
     if (prevIncludeFrames !== null && curIncludeFrames !== null && prevIncludeFrames !== curIncludeFrames) changedParams.push('includeFrames');
     baselineMatches = changedParams.length === 0;
     if (baselineMatches) {
-      if (prevSnapOrEntry.itemsByKey instanceof Map) {
-        prevMap = prevSnapOrEntry.itemsByKey;
+      if (prevSnapOrEntry.itemsByBase instanceof Map) {
+        prevBuckets = prevSnapOrEntry.itemsByBase;
+      } else if (prevSnapOrEntry.itemsByKey instanceof Map) {
+        prevBuckets = buildItemsIndex([...prevSnapOrEntry.itemsByKey.values()].map((v) => v.item)).itemsByBase;
       } else if (Array.isArray(prevSnapOrEntry.items)) {
-        prevMap = buildItemsByKey(prevSnapOrEntry.items);
+        prevBuckets = buildItemsIndex(prevSnapOrEntry.items).itemsByBase;
       }
     } else {
       baselineReason = 'params-changed';
     }
   }
 
-  if (!baselineMatches || !prevMap) {
+  if (!baselineMatches || !prevBuckets) {
     return {
       baseline: true,
       baselineReason,
@@ -168,44 +348,24 @@ export function computeSnapshotDiff(prevSnapOrEntry, curSnap) {
   const removed = [];
   let unchangedCount = 0;
 
-  for (const [key, curEntry] of curMap.entries()) {
-    const prevEntry = prevMap.get(key);
-    if (!prevEntry) {
-      added.push(curEntry.item);
+  for (const [base, curBucket] of curBuckets.entries()) {
+    const prevBucket = prevBuckets.get(base);
+    if (!prevBucket || prevBucket.length === 0) {
+      for (const curEntry of curBucket) added.push(curEntry.item);
+    } else if (prevBucket.length === 1 && curBucket.length === 1) {
+      const diffItem = diffEntryPair(prevBucket[0], curBucket[0]);
+      if (diffItem) changed.push(diffItem);
+      else unchangedCount++;
     } else {
-      const geomChanged =
-        Math.abs((Number(prevEntry.item.x) || 0) - (Number(curEntry.item.x) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
-        Math.abs((Number(prevEntry.item.y) || 0) - (Number(curEntry.item.y) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
-        Math.abs((Number(prevEntry.item.w) || 0) - (Number(curEntry.item.w) || 0)) > GEOM_DIFF_TOLERANCE_PX ||
-        Math.abs((Number(prevEntry.item.h) || 0) - (Number(curEntry.item.h) || 0)) > GEOM_DIFF_TOLERANCE_PX;
-      if (prevEntry.fp !== curEntry.fp || geomChanged) {
-        const changedFields = [];
-        for (const f of DIFF_COMPARE_FIELDS) {
-          if (GEOM_DIFF_FIELDS.has(f)) {
-            if (Math.abs((Number(prevEntry.item[f]) || 0) - (Number(curEntry.item[f]) || 0)) > GEOM_DIFF_TOLERANCE_PX) {
-              changedFields.push(f);
-            }
-          } else if (prevEntry.item[f] !== curEntry.item[f]) {
-            changedFields.push(f);
-          }
-        }
-        changed.push({ ...curEntry.item, changedFields });
-      } else {
-        unchangedCount++;
-      }
+      unchangedCount += matchDuplicateBucket(prevBucket, curBucket, added, changed, removed);
     }
   }
 
-  for (const [key, prevEntry] of prevMap.entries()) {
-    if (!curMap.has(key)) {
-      const p = prevEntry.item;
-      removed.push({
-        ref: p.ref,
-        tag: p.tag,
-        ...(p.role ? { role: p.role } : {}),
-        ...(p.text ? { text: p.text } : {}),
-        selector: p.selector,
-      });
+  for (const [base, prevBucket] of prevBuckets.entries()) {
+    if (!curBuckets.has(base)) {
+      for (const prevEntry of prevBucket) {
+        removed.push(toRemovedSummary(prevEntry.item));
+      }
     }
   }
 

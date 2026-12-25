@@ -7431,6 +7431,69 @@ try {
     } finally {
       globalThis.chrome = prevChromeRec;
     }
+
+    // 23.5 Snapshot 3.0 重复键列表头插/头删/状态变更内容优先匹配（消除 #n 级联误报）
+    const snapMod23 = await import(new URL('../extension/src/snapshot.js', import.meta.url).href);
+    const dupBase = snapMod23.computeSnapshotDiff(null, {
+      url: 'https://list.example/',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'Alpha', x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Beta', disabled: false, x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e3', tag: 'button', role: 'button', text: 'Gamma', x: 10, y: 180, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+      ],
+    });
+    // 场景 A：头插 New，原有项坐标不变 -> 仅 New 为 added，Alpha/Beta/Gamma 全为 unchanged
+    const dupPrependStatic = snapMod23.computeSnapshotDiff(dupBase._cacheEntry, {
+      url: 'https://list.example/',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'New', x: 10, y: 60, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Alpha', x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e3', tag: 'button', role: 'button', text: 'Beta', disabled: false, x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e4', tag: 'button', role: 'button', text: 'Gamma', x: 10, y: 180, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+      ],
+    });
+    // 场景 B：头插 New 导致原有项整体下移 40px，同时 Beta 置灰 -> added 仅为 New，Alpha/Gamma 仅报 y，Beta 报 disabled+y（不误报 text 变化）
+    const dupPrependShift = snapMod23.computeSnapshotDiff(dupBase._cacheEntry, {
+      url: 'https://list.example/',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'New', x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Alpha', x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e3', tag: 'button', role: 'button', text: 'Beta', disabled: true, x: 10, y: 180, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e4', tag: 'button', role: 'button', text: 'Gamma', x: 10, y: 220, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+      ],
+    });
+    // 场景 C：删除首项 Alpha -> removed 精准为 Alpha，Beta/Gamma 仅报 y（不误报删除 Gamma）
+    const dupDeleteTop = snapMod23.computeSnapshotDiff(dupBase._cacheEntry, {
+      url: 'https://list.example/',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'Beta', disabled: false, x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Gamma', x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
+      ],
+    });
+    const shiftAlpha = dupPrependShift.changed.find((c) => c.text === 'Alpha');
+    const shiftBeta = dupPrependShift.changed.find((c) => c.text === 'Beta');
+    const shiftGamma = dupPrependShift.changed.find((c) => c.text === 'Gamma');
+    assert(
+      dupPrependStatic.added.length === 1 &&
+        dupPrependStatic.added[0].text === 'New' &&
+        dupPrependStatic.changed.length === 0 &&
+        dupPrependStatic.removed.length === 0 &&
+        dupPrependStatic.unchangedCount === 3 &&
+        dupPrependShift.added.length === 1 &&
+        dupPrependShift.added[0].text === 'New' &&
+        dupPrependShift.removed.length === 0 &&
+        dupPrependShift.changed.length === 3 &&
+        shiftAlpha?.changedFields?.join(',') === 'y' &&
+        shiftBeta?.changedFields?.join(',') === 'disabled,y' &&
+        shiftGamma?.changedFields?.join(',') === 'y' &&
+        dupDeleteTop.added.length === 0 &&
+        dupDeleteTop.removed.length === 1 &&
+        dupDeleteTop.removed[0].text === 'Alpha' &&
+        dupDeleteTop.changed.length === 2 &&
+        dupDeleteTop.changed.every((c) => c.changedFields?.join(',') === 'y'),
+      'Snapshot 3.0 重复键内容优先桶匹配消除列表头插/头删 #n 级联误报',
+      `static=${dupPrependStatic.added.length}/${dupPrependStatic.changed.length}/${dupPrependStatic.unchangedCount} shiftAdded=${dupPrependShift.added.map((x) => x.text)} delRem=${dupDeleteTop.removed.map((x) => x.text)}`,
+    );
   }
 
   if (mainBridge) {
