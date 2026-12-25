@@ -57,6 +57,19 @@ export function computeElementFingerprint(item) {
 const GEOM_DIFF_TOLERANCE_PX = 3;
 const GEOM_DIFF_FIELDS = new Set(['x', 'y', 'w', 'h']);
 
+function computeStructuralKey(item) {
+  if (!item || typeof item !== 'object') return '';
+  const framePart = item.frameId ?? 0;
+  const shadowPart =
+    Array.isArray(item.shadowPath) && item.shadowPath.length
+      ? item.shadowPath.join('>')
+      : item.inShadow
+        ? 'shadow'
+        : '';
+  const sel = String(item.selector || '').replace(/:nth-of-type\(\d+\)/g, ':nth-of-type(*)');
+  return `${framePart}|${shadowPart}|${item.tag || ''}|${item.role || ''}|${sel}`;
+}
+
 function computeSemanticIdentity(item) {
   if (!item || typeof item !== 'object') return '';
   const text = item.text ?? '';
@@ -82,10 +95,11 @@ function buildItemsIndex(items) {
       semKey: computeSemanticIdentity(item),
     };
     itemsByKey.set(key, entry);
-    let bucket = itemsByBase.get(base);
+    const bucketKey = computeStructuralKey(item);
+    let bucket = itemsByBase.get(bucketKey);
     if (!bucket) {
       bucket = [];
-      itemsByBase.set(base, bucket);
+      itemsByBase.set(bucketKey, bucket);
     }
     bucket.push(entry);
   }
@@ -144,18 +158,25 @@ function matchDuplicateBucket(prevBucket, curBucket, added, changed, removed) {
     list.push(pi);
   }
 
-  // Pass 1: exact fingerprint + geometry within tolerance (zero-diff unchanged)
+  // Pass 1: exact fingerprint + geometry within tolerance (prefer exact selector match first)
   for (let ci = 0; ci < cLen; ci++) {
     const cands = prevByFp.get(curBucket[ci].fp);
     if (!cands) continue;
+    let fallbackPi = -1;
     for (let j = 0; j < cands.length; j++) {
       const pi = cands[j];
       if (prevUsed[pi]) continue;
       if (!isGeomChanged(prevBucket[pi].item, curBucket[ci].item)) {
-        prevUsed[pi] = 1;
-        curMatch[ci] = pi;
-        break;
+        if (prevBucket[pi].item.selector === curBucket[ci].item.selector) {
+          fallbackPi = pi;
+          break;
+        }
+        if (fallbackPi === -1) fallbackPi = pi;
       }
+    }
+    if (fallbackPi !== -1) {
+      prevUsed[fallbackPi] = 1;
+      curMatch[ci] = fallbackPi;
     }
   }
 

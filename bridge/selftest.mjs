@@ -7470,6 +7470,22 @@ try {
         { ref: 'e2', tag: 'button', role: 'button', text: 'Gamma', x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: 'ul > li > button' },
       ],
     });
+    // 场景 D：真实 DOM :nth-of-type(k) 列表头插（所有兄弟选择器顺移 k->k+1）同样隔离出唯一 added 且零文本误报
+    const nthBase = snapMod23.computeSnapshotDiff(null, {
+      url: 'https://list.example/nth',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'Alpha', x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: '#list > div:nth-of-type(1) > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Beta', x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: '#list > div:nth-of-type(2) > button' },
+      ],
+    });
+    const nthPrepend = snapMod23.computeSnapshotDiff(nthBase._cacheEntry, {
+      url: 'https://list.example/nth',
+      items: [
+        { ref: 'e1', tag: 'button', role: 'button', text: 'New', x: 10, y: 60, w: 80, h: 30, inViewport: true, selector: '#list > div:nth-of-type(1) > button' },
+        { ref: 'e2', tag: 'button', role: 'button', text: 'Alpha', x: 10, y: 100, w: 80, h: 30, inViewport: true, selector: '#list > div:nth-of-type(2) > button' },
+        { ref: 'e3', tag: 'button', role: 'button', text: 'Beta', x: 10, y: 140, w: 80, h: 30, inViewport: true, selector: '#list > div:nth-of-type(3) > button' },
+      ],
+    });
     const shiftAlpha = dupPrependShift.changed.find((c) => c.text === 'Alpha');
     const shiftBeta = dupPrependShift.changed.find((c) => c.text === 'Beta');
     const shiftGamma = dupPrependShift.changed.find((c) => c.text === 'Gamma');
@@ -7490,9 +7506,13 @@ try {
         dupDeleteTop.removed.length === 1 &&
         dupDeleteTop.removed[0].text === 'Alpha' &&
         dupDeleteTop.changed.length === 2 &&
-        dupDeleteTop.changed.every((c) => c.changedFields?.join(',') === 'y'),
-      'Snapshot 3.0 重复键内容优先桶匹配消除列表头插/头删 #n 级联误报',
-      `static=${dupPrependStatic.added.length}/${dupPrependStatic.changed.length}/${dupPrependStatic.unchangedCount} shiftAdded=${dupPrependShift.added.map((x) => x.text)} delRem=${dupDeleteTop.removed.map((x) => x.text)}`,
+        dupDeleteTop.changed.every((c) => c.changedFields?.join(',') === 'y') &&
+        nthPrepend.added.length === 1 &&
+        nthPrepend.added[0].text === 'New' &&
+        nthPrepend.changed.length === 0 &&
+        nthPrepend.unchangedCount === 2,
+      'Snapshot 3.0 重复键与 :nth-of-type 列表内容优先桶匹配消除头插/头删级联误报',
+      `static=${dupPrependStatic.added.length}/${dupPrependStatic.changed.length}/${dupPrependStatic.unchangedCount} shiftAdded=${dupPrependShift.added.map((x) => x.text)} delRem=${dupDeleteTop.removed.map((x) => x.text)} nth=${nthPrepend.added.map((x) => x.text)}/${nthPrepend.unchangedCount}`,
     );
   }
 
