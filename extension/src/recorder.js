@@ -27,7 +27,9 @@ export const recorderState = {
 };
 
 let hydratePromise = null;
-let persistChain = Promise.resolve();
+let persistInFlight = false;
+let persistDirty = false;
+let persistWaiters = [];
 
 function getSessionStorage() {
   return typeof chrome !== 'undefined' && chrome?.storage?.session ? chrome.storage.session : null;
@@ -78,34 +80,60 @@ export async function hydrateRecorderSession() {
   return await p;
 }
 
+async function writeRecorderSnapshotNow(storage) {
+  let steps = recorderState.steps.slice(0, MAX_RECORDED_STEPS);
+  const makeSnap = (list) => ({
+    active: !!recorderState.active,
+    tabId: recorderState.tabId,
+    startedAt: recorderState.startedAt,
+    startUrl: recorderState.startUrl,
+    lastUrl: recorderState.lastUrl,
+    steps: list,
+  });
+  let snapshot = makeSnap(steps);
+  try {
+    while (steps.length > 1 && JSON.stringify(snapshot).length > MAX_SESSION_CHARS) {
+      steps = steps.slice(Math.max(1, Math.floor(steps.length / 4)));
+      snapshot = makeSnap(steps);
+    }
+    await storage.set({ [SESSION_KEY]: snapshot });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function persistRecorderSession() {
   const storage = getSessionStorage();
   if (!storage) return Promise.resolve(false);
-  const run = async () => {
-    let steps = recorderState.steps.slice(0, MAX_RECORDED_STEPS);
-    const makeSnap = (list) => ({
-      active: !!recorderState.active,
-      tabId: recorderState.tabId,
-      startedAt: recorderState.startedAt,
-      startUrl: recorderState.startUrl,
-      lastUrl: recorderState.lastUrl,
-      steps: list,
-    });
-    let snapshot = makeSnap(steps);
-    try {
-      while (steps.length > 1 && JSON.stringify(snapshot).length > MAX_SESSION_CHARS) {
-        steps = steps.slice(Math.max(1, Math.floor(steps.length / 4)));
-        snapshot = makeSnap(steps);
+  return new Promise((resolve) => {
+    persistWaiters.push(resolve);
+    persistDirty = true;
+    if (persistInFlight) return;
+    persistInFlight = true;
+    (async () => {
+      let lastOk = true;
+      try {
+        while (persistDirty) {
+          persistDirty = false;
+          const batchWaiters = persistWaiters;
+          persistWaiters = [];
+          lastOk = await writeRecorderSnapshotNow(storage);
+          if (!persistDirty) {
+            for (const w of batchWaiters) w(lastOk);
+          } else {
+            // 新写入到达：让本批等待者顺延至最新快照落盘后再统一返回，保证强持久语义
+            persistWaiters = batchWaiters.concat(persistWaiters);
+          }
+        }
+      } finally {
+        persistInFlight = false;
+        const leftover = persistWaiters;
+        persistWaiters = [];
+        for (const w of leftover) w(lastOk);
       }
-      await storage.set({ [SESSION_KEY]: snapshot });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-  const next = persistChain.then(run, run);
-  persistChain = next.catch(() => false);
-  return next;
+    })();
+  });
 }
 
 /* --------------------------------------------------- 纯函数：归一化 / 合并 / 导出 */
@@ -830,6 +858,7 @@ export async function handleRecorderPageEvent(event, senderTabId = null) {
 export function registerRecorderListeners() {
   if (chrome?.tabs?.onUpdated?.addListener) {
     chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (recorderState.hydrated && !recorderState.active) return;
       hydrateRecorderSession()
         .then(async () => {
           if (!recorderState.active || tabId !== recorderState.tabId) return;
@@ -849,11 +878,14 @@ export function registerRecorderListeners() {
 
   if (chrome?.tabs?.onRemoved?.addListener) {
     chrome.tabs.onRemoved.addListener((tabId) => {
+      if (recorderState.hydrated && !recorderState.active && recorderState.tabId !== tabId) return;
       hydrateRecorderSession()
         .then(async () => {
-          if (recorderState.active && tabId === recorderState.tabId) {
+          if (tabId === recorderState.tabId) {
+            const wasActive = recorderState.active;
             recorderState.active = false;
-            updateRecorderBadge(false);
+            recorderState.tabId = null;
+            if (wasActive) updateRecorderBadge(false);
             await persistRecorderSession();
           }
         })

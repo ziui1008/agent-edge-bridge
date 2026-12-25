@@ -2126,7 +2126,7 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
       expiresAt: now + ttlMs,
     };
     tabLeases.set(leaseKey, lease);
-    rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, clientId, browser).catch(() => {});
+    rpc('tab.keepAwake', { tabId, keepAwake: true }, 3000, 0, effClientId || clientId, effClientId ? '' : browser).catch(() => {});
     const shouldGroup =
       params.group === true ||
       (params.group !== false && (AUTO_TAB_GROUP || !!targetEntry?.autoTabGroup));
@@ -2150,9 +2150,11 @@ async function handleBridgeRpc(method, params = {}, { timeoutMs = 60_000, waitCo
           effClientId ? '' : browser,
         );
         if (gRes && gRes.grouped && gRes.groupId != null) {
-          lease.groupId = gRes.groupId;
-          if (gRes.title) lease.groupTitle = gRes.title;
-          if (gRes.color) lease.groupColor = gRes.color;
+          if (tabLeases.get(leaseKey) === lease) {
+            lease.groupId = gRes.groupId;
+            if (gRes.title) lease.groupTitle = gRes.title;
+            if (gRes.color) lease.groupColor = gRes.color;
+          }
           groupInfo = {
             groupId: gRes.groupId,
             ...(gRes.title ? { title: gRes.title } : {}),

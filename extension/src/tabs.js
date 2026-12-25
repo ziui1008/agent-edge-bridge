@@ -217,8 +217,10 @@ export async function waitForTabComplete(tabId, timeoutMs = 15000, { waitForRelo
       return startAt > 0 && Date.now() - startAt >= 250 && !t.frozen;
     };
 
+    let inspecting = false;
     const inspect = async () => {
-      if (settled) return;
+      if (settled || inspecting) return;
+      inspecting = true;
       try {
         const t = await checkNow();
         if (!t) {
@@ -232,6 +234,8 @@ export async function waitForTabComplete(tabId, timeoutMs = 15000, { waitForRelo
         }
       } catch (e) {
         done(e);
+      } finally {
+        inspecting = false;
       }
     };
 

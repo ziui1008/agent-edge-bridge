@@ -632,8 +632,8 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
     return map;
   }
 
-  function getSameTagSiblings(parent, tagName) {
-    if (!parent) return null;
+  function getSameTagSiblingInfo(parent, el) {
+    if (!parent || !el) return null;
     let byTag = sibTagCache.get(parent);
     if (!byTag) {
       byTag = new Map();
@@ -642,27 +642,38 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
         for (let i = 0; i < kids.length; i++) {
           const c = kids[i];
           if (!c || c.nodeType !== 1) continue;
-          let arr = byTag.get(c.tagName);
-          if (!arr) {
-            arr = [];
-            byTag.set(c.tagName, arr);
+          let info = byTag.get(c.tagName);
+          if (!info) {
+            info = { count: 0, indexByEl: new Map() };
+            byTag.set(c.tagName, info);
           }
-          arr.push(c);
+          info.count++;
+          info.indexByEl.set(c, info.count);
         }
       } else {
+        const lists = new Map();
         for (let c = parent.lastElementChild; c; c = c.previousElementSibling) {
-          let arr = byTag.get(c.tagName);
+          let arr = lists.get(c.tagName);
           if (!arr) {
             arr = [];
-            byTag.set(c.tagName, arr);
+            lists.set(c.tagName, arr);
           }
           arr.push(c);
         }
-        for (const arr of byTag.values()) arr.reverse();
+        for (const [tn, arr] of lists.entries()) {
+          const indexByEl = new Map();
+          const count = arr.length;
+          for (let i = 0; i < count; i++) {
+            indexByEl.set(arr[count - 1 - i], i + 1);
+          }
+          byTag.set(tn, { count, indexByEl });
+        }
       }
       sibTagCache.set(parent, byTag);
     }
-    return byTag.get(tagName) || null;
+    const info = byTag.get(el.tagName);
+    if (!info) return null;
+    return { count: info.count, nth: info.indexByEl.get(el) || 1 };
   }
 
   function uniqueSelector(el, rootDoc) {
@@ -694,10 +705,9 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
         parts.unshift('#' + cssEscapeIdent(cur.id));
         break;
       }
-      const same = getSameTagSiblings(cur.parentElement || cur.parentNode, cur.tagName);
-      if (same && same.length > 1) {
-        const idx = same.indexOf(cur);
-        parts.unshift(`${t}:nth-of-type(${idx >= 0 ? idx + 1 : 1})`);
+      const sibInfo = getSameTagSiblingInfo(cur.parentElement || cur.parentNode, cur);
+      if (sibInfo && sibInfo.count > 1) {
+        parts.unshift(`${t}:nth-of-type(${sibInfo.nth})`);
       } else {
         parts.unshift(t);
       }
@@ -738,11 +748,13 @@ export function pageSnapshotFunc(maxItems, viewportOnly, filterText, drawMarks, 
 
   function collectLabelText(labelEl) {
     let out = '';
+    let visited = 0;
     const stack = [];
     const kids = labelEl.childNodes || [];
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    while (stack.length) {
+    while (stack.length && visited < 256 && out.length < 320) {
       const n = stack.pop();
+      visited++;
       if (n.nodeType === 3) {
         out += n.nodeValue || '';
       } else if (n.nodeType === 1) {
@@ -1341,11 +1353,13 @@ export function pageSnapshotChildFrameFunc(maxItems, viewportOnly, filterText, l
   }
   function collectLabelText(labelEl) {
     let out = '';
+    let visited = 0;
     const stack = [];
     const kids = labelEl.childNodes || [];
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    while (stack.length) {
+    while (stack.length && visited < 256 && out.length < 320) {
       const n = stack.pop();
+      visited++;
       if (n.nodeType === 3) out += n.nodeValue || '';
       else if (n.nodeType === 1) {
         const tn = n.tagName;
@@ -1845,11 +1859,13 @@ export function pageLocateFunc(target, mode, clear, locator) {
 
   function collectLabelText(labelEl) {
     let out = '';
+    let visited = 0;
     const stack = [];
     const kids = labelEl.childNodes || [];
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    while (stack.length) {
+    while (stack.length && visited < 256 && out.length < 320) {
       const n = stack.pop();
+      visited++;
       if (n.nodeType === 3) out += n.nodeValue || '';
       else if (n.nodeType === 1) {
         const tn = n.tagName;

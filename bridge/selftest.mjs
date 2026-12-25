@@ -6147,11 +6147,13 @@ try {
         });
         healthyWs.sendJson({ type: 'hello', version: PKG_VERSION, clientId: 'cid-f20-ok', ua: 'Mozilla/5.0 Edg/135.0.0.0' });
 
+        let hungRpcFrames = 0;
         hungWs = await wsHandshake(fWsPort, { origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', rawOrigin: true });
         hungWs.setOnFrame((fr) => {
           if (fr.opcode !== 0x1) return;
           const m = JSON.parse(fr.payload.toString('utf8'));
           if (m.type === 'ping') hungWs.sendJson({ type: 'pong', t: Date.now() });
+          if (m.id && m.method === 'tabs.list') hungRpcFrames++;
           // 故意不回复任何 RPC，模拟挂死扩展
         });
         hungWs.sendJson({ type: 'hello', version: PKG_VERSION, clientId: 'cid-f20-hung', ua: 'Mozilla/5.0 Chrome/135.0.0.0' });
@@ -6227,6 +6229,7 @@ try {
         );
 
         // F14: 单连接 512 上限打满 cid-f20-hung 后第 513 个立即返回 503 RPC_QUEUE_FULL，且健康备扩展 cid-f20-ok 并发 200 不受饿死
+        hungRpcFrames = 0;
         const floodPromises = [];
         for (let i = 0; i < 512; i++) {
           floodPromises.push(
@@ -6236,7 +6239,10 @@ try {
             }).catch(() => ({ status: 0, text: '' })),
           );
         }
-        await sleep(160);
+        const f14WaitDeadline = Date.now() + 5000;
+        while (hungRpcFrames < 512 && Date.now() < f14WaitDeadline) {
+          await sleep(15);
+        }
         const f14Overflow = await httpReq(fHttpPort, 'POST', '/v2/rpc', {
           headers: authH,
           body: { clientId: 'cid-f20-hung', method: 'tabs.list', params: {}, timeoutMs: 3000 },
@@ -7514,6 +7520,76 @@ try {
       'Snapshot 3.0 重复键与 :nth-of-type 列表内容优先桶匹配消除头插/头删级联误报',
       `static=${dupPrependStatic.added.length}/${dupPrependStatic.changed.length}/${dupPrependStatic.unchangedCount} shiftAdded=${dupPrependShift.added.map((x) => x.text)} delRem=${dupDeleteTop.removed.map((x) => x.text)} nth=${nthPrepend.added.map((x) => x.text)}/${nthPrepend.unchangedCount}`,
     );
+
+    // 23.6 稳定性与性能回归：recorder 持久化合并写 + ws-client 硬背压零序列化短路
+    {
+      const prevChrome236 = globalThis.chrome;
+      try {
+        let storageWrites = 0;
+        const mem236 = {};
+        globalThis.chrome = {
+          storage: {
+            session: {
+              async get(k) {
+                return { [k]: mem236[k] };
+              },
+              async set(obj) {
+                storageWrites++;
+                await sleep(25);
+                Object.assign(mem236, obj);
+              },
+            },
+          },
+        };
+        recMod23.recorderState.hydrated = true;
+        recMod23.recorderState.active = true;
+        recMod23.recorderState.tabId = 404;
+        recMod23.recorderState.steps = [];
+        await Promise.all([
+          recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#b1' }, 404),
+          recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#b2' }, 404),
+          recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#b3' }, 404),
+          recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#b4' }, 404),
+          recMod23.handleRecorderPageEvent({ action: 'dom_click', selector: '#b5' }, 404),
+        ]);
+        const savedStepsCount = mem236.ae_recorder_state?.steps?.length || 0;
+        recMod23.recorderState.active = false;
+        recMod23.recorderState.tabId = null;
+        recMod23.recorderState.steps = [];
+
+        const wsMod236 = await import(new URL('../extension/src/ws-client.js', import.meta.url).href);
+        const stateMod236 = await import(new URL('../extension/src/state.js', import.meta.url).href);
+        const prevSock = stateMod236.wsState.socket;
+        const prevWsGlobal = globalThis.WebSocket;
+        let toJsonCalled = false;
+        try {
+          if (!globalThis.WebSocket) globalThis.WebSocket = { OPEN: 1 };
+          const fakeSock = { readyState: globalThis.WebSocket.OPEN, bufferedAmount: 40 * 1024 * 1024, send() {} };
+          stateMod236.wsState.socket = fakeSock;
+          const sentUnderHardBp = wsMod236.send(
+            {
+              id: 'bp-skip-json',
+              toJSON() {
+                toJsonCalled = true;
+                return { id: 'bp-skip-json' };
+              },
+            },
+            fakeSock,
+          );
+          assert(
+            storageWrites <= 2 && savedStepsCount === 5 && sentUnderHardBp === false && toJsonCalled === false,
+            'recorder 高频持久化合并写与 ws-client 硬背压前零序列化短路回归通过',
+            `writes=${storageWrites} saved=${savedStepsCount} sent=${sentUnderHardBp} toJson=${toJsonCalled}`,
+          );
+        } finally {
+          stateMod236.wsState.socket = prevSock;
+          if (prevWsGlobal === undefined) delete globalThis.WebSocket;
+          else globalThis.WebSocket = prevWsGlobal;
+        }
+      } finally {
+        globalThis.chrome = prevChrome236;
+      }
+    }
   }
 
   if (mainBridge) {

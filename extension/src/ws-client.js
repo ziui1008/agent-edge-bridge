@@ -101,6 +101,10 @@ export function clearTimers() {
     clearTimeout(wsState.connectTimer);
     wsState.connectTimer = null;
   }
+  if (wsState.helloTimer) {
+    clearTimeout(wsState.helloTimer);
+    wsState.helloTimer = null;
+  }
 }
 
 const MAX_OUTGOING_WS_CHARS = 24 * 1024 * 1024;
@@ -111,12 +115,12 @@ export function send(obj, targetSock = null) {
   const sock = targetSock || wsState.socket;
   if (!sock || sock !== wsState.socket || sock.readyState !== WebSocket.OPEN) return false;
   try {
-    const raw = JSON.stringify(obj);
     const buffered = Number(sock.bufferedAmount || 0);
-    const isRpcReply = !!(obj && obj.id != null);
     if (buffered > HARD_BUFFERED_AMOUNT_BYTES) {
       return false;
     }
+    const raw = JSON.stringify(obj);
+    const isRpcReply = !!(obj && obj.id != null);
     if (isRpcReply && raw.length > 4096 && buffered > MAX_BUFFERED_AMOUNT_BYTES) {
       sock.send(
         JSON.stringify({
@@ -272,11 +276,10 @@ export function connect() {
   }, CONNECT_HANDSHAKE_TIMEOUT_MS);
 
   let helloSent = false;
-  let helloFallbackTimer = null;
   const clearHelloFallback = () => {
-    if (helloFallbackTimer) {
-      clearTimeout(helloFallbackTimer);
-      helloFallbackTimer = null;
+    if (wsState.helloTimer) {
+      clearTimeout(wsState.helloTimer);
+      wsState.helloTimer = null;
     }
   };
   const sendHelloForSock = async (nonce = '') => {
@@ -322,12 +325,12 @@ export function connect() {
     wsState.lastPongAt = now;
     wsState.lastTickAt = now;
     log('connected to bridge at', wsState.wsUrl);
+    clearTimers();
     // 等待桥端首帧 auth.challenge（回环通常 <1ms）；若对接旧版桥则 300ms 后自动降级发送普通 hello
-    helloFallbackTimer = setTimeout(() => {
-      helloFallbackTimer = null;
+    wsState.helloTimer = setTimeout(() => {
+      wsState.helloTimer = null;
       sendHelloForSock('');
     }, 300);
-    clearTimers();
     const timer = setInterval(() => {
       if (wsState.socket !== sock) {
         clearInterval(timer);

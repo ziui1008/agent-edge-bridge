@@ -24,6 +24,7 @@ export const wsState = {
   reconnectTimer: null,
   reconnectAttempt: 0,
   connectTimer: null,
+  helloTimer: null,
   wakeProbeTimer: null,
   pingTimer: null,
   lastError: '',
